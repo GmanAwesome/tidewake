@@ -24,7 +24,7 @@ Legend: `[x]` done, `[~]` in progress, `[ ]` not started.
 
 - [x] Axial hex grid maths (pointy-top `q, r`, floor chunking, 500 layers, 16×16)
 - [x] Column storage, edits, chunk streaming, unload margin (edits are saved and reapplied when a chunk streams back)
-- [~] v6 generator only (v1–v5 are not ported)
+- [x] v6 generator only. Versions v1–v5 are dropped on purpose: old skies are not loaded
   - [x] Seed temperament and slider settings (matches Python MT19937)
   - [x] Main island scales (huge, large, medium, small) and skerries, checked against Python columns
   - [x] Sky tiers (`skytiers.py`) stacked through the column
@@ -100,6 +100,6 @@ Legend: `[x]` done, `[~]` in progress, `[ ]` not started.
 
 ## Notes
 
-- Saves from 1.4.x are not loaded. Generator versions v1–v5 are not ported.
+- Saves from 1.4.x are not loaded. Generator versions v1–v5 are dropped on purpose; there is no backward compatibility.
 - Players need nothing installed: the Windows build is one statically linked exe.
 - Do not publish a GitHub release from this port. The owner's assistant publishes releases.

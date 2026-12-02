@@ -53,62 +53,131 @@ struct Site {
     seed: u64,
 }
 
-fn rng_for(gen: &Generator, a: i64, b: i64, tag: i64) -> PyRng {
-    PyRng::seed_u64(hash_ints(gen.h, &[a, b, tag]))
-}
-
-fn pick_kind(rng: &mut PyRng) -> &'static Kind {
-    let tot: u32 = KINDS.iter().map(|k| k.weight).sum();
-    let mut pick = (rng.random() * tot as f64) as u32;
-    for k in KINDS {
-        if pick < k.weight {
-            return k;
-        }
-        pick -= k.weight;
+fn shuffle<T>(rng: &mut PyRng, xs: &mut [T]) {
+    for i in (1..xs.len()).rev() {
+        let j = rng.randbelow(i as u64 + 1) as usize;
+        xs.swap(i, j);
     }
-    KINDS.last().unwrap()
 }
 
+fn median_i32(vals: &[i32]) -> i32 {
+    if vals.is_empty() {
+        return 120;
+    }
+    let mut xs = vals.to_vec();
+    xs.sort_unstable();
+    let n = xs.len();
+    if n % 2 == 1 {
+        xs[n / 2]
+    } else {
+        ((xs[n / 2 - 1] as i64 + xs[n / 2] as i64) / 2) as i32
+    }
+}
+
+/// `grand.site`. The RNG is `random.Random(f"grand|{h}|{rq}|{rr}")`.
 fn grand_site(gen: &Generator, rq: i32, rr: i32) -> Option<Site> {
-    let mut rng = rng_for(gen, rq as i64, rr as i64, 0x6A4D);
+    let mut rng = PyRng::seed_py_str(&format!("grand|{}|{rq}|{rr}", gen.h));
     if rng.random() >= GRAND_CHANCE {
         return None;
     }
-    let kind = pick_kind(&mut rng);
+    let tot: f64 = KINDS.iter().map(|k| k.weight as f64).sum();
+    let mut pick = rng.uniform(0.0, tot);
+    let mut kind = KINDS.last().unwrap();
+    for k in KINDS {
+        if pick < k.weight as f64 {
+            kind = k;
+            break;
+        }
+        pick -= k.weight as f64;
+    }
+    let seed = rng.getrandbits(48);
     let span = GRAND_REGION as i64 * CHUNK as i64;
     let q0 = rq as i64 * span;
     let r0 = rr as i64 * span;
-    let seed = rng.random().to_bits();
+    let fp = kind.footprint as f64;
     let lo = kind.footprint + 4;
     let hi = span - kind.footprint - 4;
+    let mut qs = Vec::with_capacity(196);
+    let mut rs = Vec::with_capacity(196);
+    for i in 0..14 {
+        for j in 0..14 {
+            let base_q = q0 + lo + (hi - lo) * i / 13;
+            let base_r = r0 + lo + (hi - lo) * j / 13;
+            qs.push(base_q + rng.randint(-3, 3) as i64);
+            rs.push(base_r + rng.randint(-3, 3) as i64);
+        }
+    }
+    let cols: Vec<_> = qs.iter().zip(&rs).map(|(q, r)| gen.sample(*q, *r)).collect();
     if kind.sky {
-        for _ in 0..24 {
-            let q = q0 + lo + rng.randint(0, (hi - lo).max(1) as i32) as i64;
-            let r = r0 + lo + rng.randint(0, (hi - lo).max(1) as i32) as i64;
-            let c = gen.sample(q, r);
-            if c.land {
+        let mut open: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| !c.land).map(|(i, _)| i).collect();
+        shuffle(&mut rng, &mut open);
+        let tops: Vec<i32> = cols.iter().filter(|c| c.land && !c.skerry).map(|c| c.top).collect();
+        let ref_top = median_i32(&tops);
+        for i in open.into_iter().take(24) {
+            let (q, r) = (qs[i], rs[i]);
+            let mut blocked = false;
+            for k in 0..16 {
+                let ang = k as f64 / 16.0 * std::f64::consts::TAU;
+                for d in [fp * 0.35, fp * 0.7, fp] {
+                    let qq = q + (ang.cos() * d) as i64;
+                    let rr = r + (ang.sin() * d) as i64;
+                    if gen.sample(qq, rr).land {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+            }
+            if blocked {
                 continue;
             }
-            let y = (80 + rng.randint(0, 180)).clamp(40, LAYERS - 90);
+            let y = (ref_top + rng.randint(18, 70)).clamp(crate::config::CLOUD_SEA + 60, LAYERS - 90);
             return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: true, seed });
         }
         return None;
     }
-    for _ in 0..20 {
-        let q = q0 + lo + rng.randint(0, (hi - lo).max(1) as i32) as i64;
-        let r = r0 + lo + rng.randint(0, (hi - lo).max(1) as i32) as i64;
-        let c = gen.sample(q, r);
-        if c.land && !c.skerry && !c.pool && c.e > 0.12 {
-            return Some(Site {
-                kind: kind.name,
-                q,
-                r,
-                y: c.top + 1,
-                footprint: kind.footprint,
-                sky: false,
-                seed,
-            });
+    let mut ok: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.land && !c.skerry && c.e > 0.18 && !c.pool)
+        .map(|(i, _)| i)
+        .collect();
+    shuffle(&mut rng, &mut ok);
+    for i in ok.into_iter().take(16) {
+        let (q, r) = (qs[i], rs[i]);
+        let mut pts = vec![(q, r)];
+        for k in 0..12 {
+            let ang = k as f64 / 12.0 * std::f64::consts::TAU;
+            for d in [fp * 0.3, fp * 0.6] {
+                pts.push((q + (ang.cos() * d) as i64, r + (ang.sin() * d) as i64));
+            }
         }
+        let ring: Vec<_> = pts.iter().map(|(a, b)| gen.sample(*a, *b)).collect();
+        let inner = &ring[..13];
+        if !inner.iter().all(|c| c.land) {
+            continue;
+        }
+        let land_n = ring.iter().filter(|c| c.land).count();
+        if (land_n as f64) / (ring.len() as f64) < 0.8 {
+            continue;
+        }
+        if inner.iter().any(|c| c.pool) {
+            continue;
+        }
+        let tops: Vec<i32> = ring.iter().filter(|c| c.land).map(|c| c.top).collect();
+        if tops.iter().copied().max().unwrap_or(0) - tops.iter().copied().min().unwrap_or(0) > 22 {
+            continue;
+        }
+        let y = median_i32(&tops);
+        if kind.name == "megaspire" && y > LAYERS - 150 {
+            continue;
+        }
+        if kind.name == "world_tree" && y > LAYERS - 140 {
+            continue;
+        }
+        return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: false, seed });
     }
     None
 }
@@ -451,6 +520,34 @@ pub fn stamp(gen: &Generator, chunk: &mut Chunk) {
 mod tests {
     use super::*;
     use crate::settings::Settings;
+
+    #[test]
+    fn grand_sites_match_python_seed_7() {
+        let g = Generator::new(7, Settings::default());
+        assert_eq!(g.h, 8473036570567321735);
+        let want = [
+            (-1, 0, Some(("watchtower", -197i64, 60i64, 384i32, 93454979795313u64))),
+            (-1, 2, Some(("hot_air_balloon", -146, 512, 120, 157560964299357))),
+            (0, 0, Some(("floating_fortress", 169, 45, 410, 233790472110676))),
+            (0, 2, Some(("colossus", 29, 556, 351, 97673031731446))),
+            (1, 2, Some(("hot_air_balloon", 290, 567, 236, 17350678070007))),
+            (2, -1, Some(("sky_city", 566, -58, 266, 179419818816197))),
+            (2, 1, Some(("sky_city", 601, 369, 320, 135296188475988))),
+            (0, 1, None),
+            (-1, -1, None),
+        ];
+        for (rq, rr, expect) in want {
+            let got = grand_site(&g, rq, rr);
+            match expect {
+                None => assert!(got.is_none(), "{rq},{rr} {:?}", got.as_ref().map(|s| s.kind)),
+                Some((kind, q, r, y, seed)) => {
+                    let s = got.unwrap_or_else(|| panic!("missing {rq},{rr}"));
+                    assert_eq!(s.kind, kind, "{rq},{rr}");
+                    assert_eq!((s.q, s.r, s.y, s.seed), (q, r, y, seed), "{kind}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn grand_kinds_are_varied_and_small_builds_skip_them() {

@@ -12,6 +12,29 @@ pub struct PyRng {
 }
 
 impl PyRng {
+    /// `random.Random(text)` version-2 seeding: UTF-8 bytes, SHA-512, then the MT key.
+    pub fn seed_py_str(text: &str) -> Self {
+        use sha2::{Digest, Sha512};
+        let raw = text.as_bytes();
+        let mut hasher = Sha512::new();
+        hasher.update(raw);
+        let digest = hasher.finalize();
+        let mut blob = Vec::with_capacity(raw.len() + digest.len());
+        blob.extend_from_slice(raw);
+        blob.extend_from_slice(&digest);
+        let start = blob.iter().position(|b| *b != 0).unwrap_or(0);
+        let be = &blob[start..];
+        let mut le = be.to_vec();
+        le.reverse();
+        while le.len() % 4 != 0 {
+            le.push(0);
+        }
+        let words: Vec<u32> = le.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut rng = Self { mt: [0; N], index: N };
+        rng.init_by_array(&words);
+        rng
+    }
+
     pub fn seed_u64(seed: u64) -> Self {
         let mut rng = Self { mt: [0; N], index: N };
         if seed == 0 {
@@ -104,13 +127,15 @@ impl PyRng {
         a + (b - a) * self.random()
     }
 
-    fn getrandbits(&mut self, k: u32) -> u64 {
+    pub fn getrandbits(&mut self, k: u32) -> u64 {
         if k == 0 {
             return 0;
         }
         if k <= 32 {
             return (self.gen_u32() >> (32 - k)) as u64;
         }
+        // CPython fills little-endian 32-bit words. A short final word keeps
+        // the high bits of the next MT output (`genrand >> (32 - bits)`).
         let mut v = 0u64;
         let mut left = k;
         let mut shift = 0;
@@ -124,7 +149,7 @@ impl PyRng {
         v
     }
 
-    fn randbelow(&mut self, n: u64) -> u64 {
+    pub fn randbelow(&mut self, n: u64) -> u64 {
         let k = 64 - n.leading_zeros();
         loop {
             let r = self.getrandbits(k);
@@ -172,6 +197,18 @@ mod tests {
             let got = rng.random();
             assert!((got - want).abs() < 1e-12, "{seed} {got}");
         }
+    }
+
+    #[test]
+    fn string_seed_matches_random_grand() {
+        let mut rng = PyRng::seed_py_str("grand|7|0|0");
+        let got = rng.random();
+        assert!((got - 0.44358290682637624).abs() < 1e-12, "{got}");
+        let mut rng = PyRng::seed_py_str("grand|7|0|0");
+        assert_eq!(rng.getrandbits(48), 262862493623845);
+        let mut rng = PyRng::seed_py_str("grand|7|0|0");
+        let _ = rng.random();
+        assert_eq!(rng.getrandbits(48), 841006031549);
     }
 
     #[test]
