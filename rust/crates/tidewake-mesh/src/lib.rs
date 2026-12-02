@@ -29,6 +29,42 @@ pub struct CpuMesh {
     pub idx: Vec<u32>,
 }
 
+/// What a section mesh carries. Opaque is the solid world. Cutout and
+/// translucent stay empty until plants and water get their own passes.
+pub struct MeshData {
+    pub opaque: CpuMesh,
+    pub cutout: CpuMesh,
+    pub translucent: CpuMesh,
+    pub lights: Vec<[f32; 4]>,
+}
+
+/// 16-byte vertex for the Python shade/tone path. The live pipeline still
+/// uploads `Vert` until the shader reads this layout.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PackVert {
+    pub pos: [i16; 3],
+    pub face: u8,
+    pub ao: u8,
+    pub uv: [u16; 2],
+    /// High nibble sky light, low nibble emit.
+    pub light: u8,
+    /// Bit 0: sway.
+    pub flags: u8,
+    pub _pad: u16,
+}
+
+impl MeshData {
+    pub fn from_opaque(opaque: CpuMesh) -> Self {
+        Self {
+            opaque,
+            cutout: CpuMesh { verts: Vec::new(), idx: Vec::new() },
+            translucent: CpuMesh { verts: Vec::new(), idx: Vec::new() },
+            lights: Vec::new(),
+        }
+    }
+}
+
 fn value_noise(x: f32, z: f32) -> f32 {
     let x0 = x.floor() as i64;
     let z0 = z.floor() as i64;

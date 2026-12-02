@@ -2254,6 +2254,9 @@ dependencies = [
  "pollster",
  "rodio",
  "tidewake-core",
+ "tidewake-mesh",
+ "tidewake-render",
+ "tidewake-ui",
  "wgpu",
  "winit",
  "winres",
@@ -2266,6 +2269,35 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "tidewake-mesh"
+version = "2.1.0"
+dependencies = [
+ "bytemuck",
+ "tidewake-core",
+]
+
+[[package]]
+name = "tidewake-render"
+version = "2.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "pollster",
+ "tidewake-mesh",
+ "tidewake-ui",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "tidewake-ui"
+version = "2.1.0"
+dependencies = [
+ "bytemuck",
+ "fontdue",
 ]
 
 [[package]]

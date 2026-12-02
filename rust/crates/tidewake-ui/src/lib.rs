@@ -1,4 +1,12 @@
-//! Bitmap text from the repo's own Tidewake fonts.
+//! Bitmap text and buttons. A button is both the quad that is drawn and the
+//! rectangle that is clicked, so the two cannot drift apart.
+
+/// Read-only numbers the HUD is allowed to see.
+pub struct PlayerView {
+    pub health: f32,
+    pub food: f32,
+    pub selected: usize,
+}
 
 use std::collections::HashMap;
 

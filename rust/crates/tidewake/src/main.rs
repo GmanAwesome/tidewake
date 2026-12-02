@@ -6,10 +6,7 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod figure;
-mod gpu;
-mod mesh;
 mod music;
-mod text;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,10 +36,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use gpu::{FrameUni, Gpu, GpuMesh};
-use text::{Button, Fonts, Writer};
-const VIEW: i32 = 5;
-const LOD_AT: i32 = 3;
+use tidewake_render::{FrameUni, Gpu, GpuMesh};
+use tidewake_ui::{Button, Fonts, Writer};
 const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
 
@@ -143,6 +138,18 @@ struct Game {
     dev: bool,
     show_debug: bool,
     hide_hud: bool,
+    jobs: Vec<ColumnJob>,
+    world_version: u64,
+    cache: tidewake_core::cache::ChunkCache,
+    acc: f32,
+    prev_feet: (f64, f64, f64),
+    render_feet: (f64, f64, f64),
+}
+
+struct ColumnJob {
+    key: (i32, i32),
+    version: u64,
+    handle: std::thread::JoinHandle<Chunk>,
 }
 
 #[derive(Clone, Copy)]
@@ -234,6 +241,12 @@ impl Game {
             dev: false,
             show_debug: false,
             hide_hud: false,
+            jobs: Vec::new(),
+            world_version: 1,
+            cache: tidewake_core::cache::ChunkCache::new(48),
+            acc: 0.0,
+            prev_feet: (0.0, 40.0, 0.0),
+            render_feet: (0.0, 40.0, 0.0),
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -260,6 +273,8 @@ impl Game {
     fn begin(&mut self, tutorial: bool, seed: i64) {
         self.tutorial = tutorial;
         self.chunks.clear();
+        self.jobs.clear();
+        self.world_version = self.world_version.wrapping_add(1);
         self.menu_world = false;
         self.load_frac = 0.0;
         self.load_err = None;
@@ -341,6 +356,17 @@ impl Game {
         } else {
             self.time += dt;
         }
+        self.acc += dt;
+        let mut sim_steps = 0;
+        while self.acc >= 1.0 / 60.0 && sim_steps < 5 {
+            self.acc -= 1.0 / 60.0;
+            sim_steps += 1;
+        }
+        if self.screen == Screen::Play && sim_steps > 0 {
+            self.prev_feet = (self.player.x, self.player.y, self.player.z);
+        }
+        for _ in 0..sim_steps {
+            let dt = 1.0 / 60.0;
         if !menu {
         if self.screen == Screen::Play && self.load_err.is_none() {
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
@@ -460,42 +486,39 @@ impl Game {
             });
         }
         }
+        }
+        let alpha = (self.acc * 60.0).clamp(0.0, 1.0) as f64;
+        self.render_feet = (
+            self.prev_feet.0 + (self.player.x - self.prev_feet.0) * alpha,
+            self.prev_feet.1 + (self.player.y - self.prev_feet.1) * alpha,
+            self.prev_feet.2 + (self.player.z - self.prev_feet.2) * alpha,
+        );
 
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
-        let mut want = Vec::new();
-        for a in (cq - VIEW)..=(cq + VIEW) {
-            for b in (cr - VIEW)..=(cr + VIEW) {
-                if (a - cq).abs().max((b - cr).abs()) <= VIEW {
-                    want.push((a, b));
-                }
-            }
-        }
-        want.sort_by_key(|(a, b)| (a - cq).abs().max((b - cr).abs()));
+        self.poll_jobs();
+        let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z);
         let mut made = 0;
         for key in &want {
-            if self.chunks.contains_key(key) {
+            if self.chunks.contains_key(key) || self.jobs.iter().any(|job| job.key == *key) {
                 continue;
             }
             if made >= GEN_PER_FRAME {
                 break;
             }
-            let t = Instant::now();
-            let cpu = self.make_chunk(key.0, key.1);
-            self.gen_ms = t.elapsed().as_secs_f64() as f32 * 1000.0;
-            if self.load_err.is_some() {
-                break;
+            if let Some(cpu) = self.cache.clone_of(key.0, key.1) {
+                self.insert_ready(*key, cpu);
+                continue;
             }
-            let lod = (key.0 - cq).abs().max((key.1 - cr).abs()) >= LOD_AT;
-            self.chunks.insert(*key, Slot { cpu, gpu: None, lod, dirty: true });
-            for (dq, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)] {
-                if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
-                    n.dirty = true;
-                }
-            }
+            self.jobs.push(self.spawn_column(*key));
             made += 1;
         }
-        // Drop chunks that have scrolled away.
-        self.chunks.retain(|k, _| (k.0 - cq).abs().max((k.1 - cr).abs()) <= VIEW + 1);
+        let keep: std::collections::HashSet<(i32, i32)> = want.iter().copied().collect();
+        let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| !keep.contains(k)).collect();
+        for key in gone {
+            if let Some(slot) = self.chunks.remove(&key) {
+                self.cache.insert(slot.cpu);
+            }
+        }
 
         let mut uploaded = 0;
         let keys: Vec<(i32, i32)> = self.chunks.iter().filter(|(_, s)| s.dirty).map(|(k, _)| *k).collect();
@@ -503,14 +526,14 @@ impl Game {
             if uploaded >= UPLOAD_PER_FRAME {
                 break;
             }
-            let lod = (key.0 - cq).abs().max((key.1 - cr).abs()) >= LOD_AT;
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
             let owned = self.chunks.get(&key).unwrap().cpu.clone();
             let nb = |lq: i32, y: i32, lr: i32| -> u8 {
                 let (ncq, nlq) = shift(key.0, lq);
                 let (ncr, nlr) = shift(key.1, lr);
                 self.chunks.get(&(ncq, ncr)).map(|s| s.cpu.get(nlq, y, nlr)).unwrap_or(0)
             };
-            let cpu_mesh = mesh::build(&owned, &nb, lod);
+            let cpu_mesh = tidewake_mesh::build(&owned, &nb, lod);
             let gpu_mesh = if cpu_mesh.idx.is_empty() {
                 None
             } else {
@@ -595,12 +618,9 @@ impl Game {
             slot.cpu.set_meta(lq, y, lr, meta);
             slot.dirty = true;
         }
-        let edge = [(lq == 0, -1, 0), (lq == CHUNK - 1, 1, 0), (lr == 0, 0, -1), (lr == CHUNK - 1, 0, 1)];
-        for (on, dq, dr) in edge {
-            if on {
-                if let Some(n) = self.chunks.get_mut(&(cq + dq, cr + dr)) {
-                    n.dirty = true;
-                }
+        for (ncq, ncr) in tidewake_core::stream::dirty_neighbors(cq, cr, lq, lr) {
+            if let Some(n) = self.chunks.get_mut(&(ncq, ncr)) {
+                n.dirty = true;
             }
         }
         self.save.record_edit(q, r, y, mat, meta);
@@ -1018,7 +1038,7 @@ impl Game {
         }
     }
 
-    fn ui(&mut self, fw: f32, fh: f32) -> Vec<text::UiVert> {
+    fn ui(&mut self, fw: f32, fh: f32) -> Vec<tidewake_ui::UiVert> {
         let mut verts = Vec::new();
         let clicked = self.clicked;
         let (mx, my) = (self.mouse[0], self.mouse[1]);
@@ -1434,8 +1454,59 @@ impl Game {
         self.begin(false, seed);
     }
 
+    fn spawn_column(&self, key: (i32, i32)) -> ColumnJob {
+        let version = self.world_version;
+        let tutorial = self.tutorial;
+        let seed = self.save.seed;
+        let settings = self.settings;
+        let handle = std::thread::spawn(move || {
+            if tutorial {
+                tidewake_core::lesson::generate(key.0, key.1)
+            } else {
+                let gen = Generator::new(seed, settings);
+                chunk::generate(&gen, key.0, key.1)
+            }
+        });
+        ColumnJob { key, version, handle }
+    }
+
+    fn poll_jobs(&mut self) {
+        let mut i = 0;
+        while i < self.jobs.len() {
+            if !self.jobs[i].handle.is_finished() {
+                i += 1;
+                continue;
+            }
+            let job = self.jobs.remove(i);
+            let Ok(mut cpu) = job.handle.join() else { continue };
+            if job.version != self.world_version {
+                continue;
+            }
+            self.save.apply_edits(&mut cpu);
+            self.insert_ready(job.key, cpu);
+        }
+    }
+
+    fn insert_ready(&mut self, key: (i32, i32), cpu: Chunk) {
+        let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
+        let _ = (cq, cr);
+        let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+        self.chunks.insert(key, Slot { cpu, gpu: None, lod, dirty: true });
+        for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
+            if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
+                n.dirty = true;
+            }
+        }
+    }
+
     fn view_cam(&self) -> (f64, f64, f64, f32, f32) {
-        let (ex, ey, ez) = self.player.eye_pos();
+        let real = self.player.eye_pos();
+        let (ex, ey, ez) = if self.screen == Screen::Play {
+            let (x, y, z) = self.render_feet;
+            (x, y + (real.1 - self.player.y), z)
+        } else {
+            real
+        };
         let yaw = self.player.yaw;
         let pitch = self.player.pitch;
         if matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings) {
@@ -2000,7 +2071,7 @@ impl ApplicationHandler for App {
                         Some(figure::place(
                             &figure::wanderer(game.time, walking),
                             game.player.yaw,
-                            [game.player.x, game.player.y, game.player.z],
+                            [game.render_feet.0, game.render_feet.1, game.render_feet.2],
                             [cx, cy, cz],
                         ))
                     } else {
@@ -2021,8 +2092,8 @@ impl ApplicationHandler for App {
                     );
                     if backdrop {
                         let (cx, cy, cz, _, _) = game.view_cam();
-                        let cloud = mesh::cloud_sea(game.time, [cx, cy, cz]);
-                        let mut mobs = crate::mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
+                        let cloud = tidewake_mesh::cloud_sea(game.time, [cx, cy, cz]);
+                        let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
                         for mob in game.mobs.iter().filter(|m| m.alive) {
                             let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
                             let body = figure::creature(mob.kind, mob.t, walking);

@@ -17,7 +17,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Test the world core
-        run: cargo test --manifest-path rust/Cargo.toml -p tidewake-core --release
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --release
       - name: Build Tidewake.exe
         run: cargo build --release --manifest-path rust/Cargo.toml -p tidewake
       - name: Pack a single exe

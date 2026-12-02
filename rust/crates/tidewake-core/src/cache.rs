@@ -46,6 +46,10 @@ impl ChunkCache {
     pub fn contains(&self, cq: i32, cr: i32) -> bool {
         self.map.contains_key(&(cq, cr))
     }
+
+    pub fn clone_of(&mut self, cq: i32, cr: i32) -> Option<Chunk> {
+        self.get(cq, cr).cloned()
+    }
 }
 
 #[cfg(test)]

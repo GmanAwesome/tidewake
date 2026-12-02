@@ -1,11 +1,16 @@
 //! wgpu device, Lighttide clear, and the fogged hex terrain pipeline.
+//!
+//! `Gpu` is the `RenderWorld`: `upload` upserts a section mesh, `write_sky`
+//! sets the atmosphere, and `render` draws one frame.
+
+pub type RenderWorld = Gpu;
 
 use std::sync::Arc;
 
 use winit::window::Window;
 
-use crate::mesh::Vert;
-use crate::text::{UiVert, ATLAS};
+use tidewake_mesh::Vert;
+use tidewake_ui::{UiVert, ATLAS};
 
 /// Soft Lighttide sky. The Python renderer clears to a mix of horizon and zenith.
 #[allow(dead_code)]
@@ -133,7 +138,7 @@ impl Gpu {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -554,7 +559,7 @@ fn depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 fn load_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
     const W: u32 = 1024;
     const H: u32 = 3072;
-    let bytes = include_bytes!("../assets/atlas.bin");
+    let bytes = include_bytes!("../../tidewake/assets/atlas.bin");
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("texpack"),
         size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },

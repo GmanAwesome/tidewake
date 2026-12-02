@@ -4,7 +4,7 @@
 //! The glutes are stepped boxes sunk into the recessed pelvis. The front of the
 //! hips stays the smooth pelvis prism: no genitals and no frontal bulge.
 
-use crate::mesh::{CpuMesh, Vert};
+use tidewake_mesh::{CpuMesh, Vert};
 use tidewake_core::hex;
 
 const SKIN: [f32; 3] = [0.90, 0.74, 0.62];
