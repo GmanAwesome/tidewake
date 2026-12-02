@@ -7,6 +7,7 @@
 
 mod figure;
 mod music;
+mod pool;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ struct Cam {
 struct Slot {
     cpu: Chunk,
     gpu: Option<GpuMesh>,
+    /// Section meshes built on a worker. Uploaded as-is, then dropped.
+    ready: Option<tidewake_mesh::CpuMesh>,
     lod: bool,
     dirty: bool,
 }
@@ -138,20 +141,16 @@ struct Game {
     dev: bool,
     show_debug: bool,
     hide_hud: bool,
-    jobs: Vec<ColumnJob>,
+    pool: pool::Pool,
+    queued: std::collections::HashSet<(i32, i32)>,
     world_version: u64,
+    edit_version: u64,
     cache: tidewake_core::cache::ChunkCache,
     acc: f32,
     prev_feet: (f64, f64, f64),
     render_feet: (f64, f64, f64),
 }
 
-struct ColumnJob {
-    key: (i32, i32),
-    version: u64,
-    started: Instant,
-    handle: std::thread::JoinHandle<Result<Chunk, String>>,
-}
 
 #[derive(Clone, Copy)]
 enum Panel {
@@ -242,8 +241,10 @@ impl Game {
             dev: false,
             show_debug: false,
             hide_hud: false,
-            jobs: Vec::new(),
+            pool: pool::Pool::new(),
+            queued: std::collections::HashSet::new(),
             world_version: 1,
+            edit_version: 0,
             cache: tidewake_core::cache::ChunkCache::new(48),
             acc: 0.0,
             prev_feet: (0.0, 40.0, 0.0),
@@ -505,7 +506,7 @@ impl Game {
             if self.load_err.is_some() {
                 break;
             }
-            if self.chunks.contains_key(key) || self.jobs.iter().any(|job| job.key == *key) {
+            if self.chunks.contains_key(key) || self.queued.contains(key) {
                 continue;
             }
             if made >= GEN_PER_FRAME {
@@ -515,7 +516,12 @@ impl Game {
                 self.insert_ready(*key, cpu);
                 continue;
             }
-            self.jobs.push(self.spawn_column(*key));
+            let dist = tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z);
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+            let tutorial = self.tutorial && !self.menu_world;
+            let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
+            self.pool.push(dist, *key, self.world_version, self.edit_version, tutorial, seed, self.settings, lod);
+            self.queued.insert(*key);
             made += 1;
         }
         let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
@@ -528,19 +534,30 @@ impl Game {
         }
 
         let mut uploaded = 0;
-        let keys: Vec<(i32, i32)> = self.chunks.iter().filter(|(_, s)| s.dirty).map(|(k, _)| *k).collect();
+        let keys: Vec<(i32, i32)> = self.chunks.iter().filter(|(_, s)| s.dirty || s.ready.is_some()).map(|(k, _)| *k).collect();
         for key in keys {
             if uploaded >= UPLOAD_PER_FRAME {
                 break;
             }
             let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+            if let Some(ready) = self.chunks.get_mut(&key).and_then(|s| s.ready.take()) {
+                let gpu_mesh = if ready.idx.is_empty() { None } else { Some(gpu.upload(&ready.verts, &ready.idx)) };
+                if let Some(slot) = self.chunks.get_mut(&key) {
+                    slot.gpu = gpu_mesh;
+                    slot.lod = lod;
+                    slot.dirty = false;
+                }
+                uploaded += 1;
+                continue;
+            }
             let owned = self.chunks.get(&key).unwrap().cpu.clone();
             let nb = |lq: i32, y: i32, lr: i32| -> u8 {
                 let (ncq, nlq) = shift(key.0, lq);
                 let (ncr, nlr) = shift(key.1, lr);
                 self.chunks.get(&(ncq, ncr)).map(|s| s.cpu.get(nlq, y, nlr)).unwrap_or(0)
             };
-            let cpu_mesh = tidewake_mesh::build(&owned, &nb, lod);
+            let parts = tidewake_mesh::mesh_solid_sections(&owned, &nb, lod);
+            let cpu_mesh = tidewake_mesh::combine(parts.into_iter().map(|(_, data)| data).collect());
             let gpu_mesh = if cpu_mesh.idx.is_empty() {
                 None
             } else {
@@ -574,9 +591,11 @@ impl Game {
 
     fn forget_world(&mut self) {
         self.chunks.clear();
-        self.jobs.clear();
+        self.queued.clear();
         self.cache.clear();
         self.world_version = self.world_version.wrapping_add(1);
+        self.edit_version = self.edit_version.wrapping_add(1);
+        self.pool.retarget(self.world_version, self.edit_version);
     }
 
     fn ensure_menu_world(&mut self) {
@@ -621,6 +640,8 @@ impl Game {
             }
         }
         self.save.record_edit(q, r, y, mat, meta);
+        self.edit_version = self.edit_version.wrapping_add(1);
+        self.pool.set_versions(self.world_version, self.edit_version);
     }
 
     fn dig(&mut self, dt: f32) {
@@ -1451,49 +1472,24 @@ impl Game {
         self.begin(false, seed);
     }
 
-    fn spawn_column(&self, key: (i32, i32)) -> ColumnJob {
-        let version = self.world_version;
-        // The menu backdrop is seed 11 on `self.gen`. In a sky, use that sky's seed.
-        let tutorial = self.tutorial && !self.menu_world;
-        let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
-        let settings = self.settings;
-        let handle = std::thread::spawn(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if tutorial {
-                    tidewake_core::lesson::generate(key.0, key.1)
-                } else {
-                    let gen = Generator::new(seed, settings);
-                    chunk::generate(&gen, key.0, key.1)
-                }
-            }))
-            .map_err(|_| "This sky failed to grow.".to_string())
-        });
-        ColumnJob { key, version, started: Instant::now(), handle }
-    }
-
     fn poll_jobs(&mut self) {
-        let mut i = 0;
-        while i < self.jobs.len() {
-            if !self.jobs[i].handle.is_finished() {
-                i += 1;
-                continue;
-            }
-            let job = self.jobs.remove(i);
+        for job in self.pool.drain() {
+            self.queued.remove(&job.key);
             self.gen_ms = job.started.elapsed().as_secs_f32() * 1000.0;
-            let joined = job.handle.join();
-            if job.version != self.world_version {
+            if job.skipped || job.version != self.world_version {
                 continue;
             }
-            match joined {
-                Ok(Ok(mut cpu)) => {
+            match job.result {
+                Ok((mut cpu, mesh)) => {
                     self.save.apply_edits(&mut cpu);
                     self.insert_ready(job.key, cpu);
+                    if let Some(slot) = self.chunks.get_mut(&job.key) {
+                        slot.ready = Some(mesh);
+                        slot.dirty = false;
+                    }
                 }
-                Ok(Err(msg)) => {
+                Err(msg) => {
                     self.load_err = Some(format!("{msg} Esc returns to the title."));
-                }
-                Err(_) => {
-                    self.load_err = Some("This sky failed to grow. Esc returns to the title.".into());
                 }
             }
         }
@@ -1503,7 +1499,7 @@ impl Game {
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let _ = (cq, cr);
         let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
-        self.chunks.insert(key, Slot { cpu, gpu: None, lod, dirty: true });
+        self.chunks.insert(key, Slot { cpu, gpu: None, ready: None, lod, dirty: true });
         for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
             if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
                 n.dirty = true;

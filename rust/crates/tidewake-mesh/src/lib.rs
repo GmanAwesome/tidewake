@@ -54,6 +54,17 @@ pub struct PackVert {
     pub _pad: u16,
 }
 
+pub fn combine(parts: Vec<MeshData>) -> CpuMesh {
+    let mut verts = Vec::new();
+    let mut idx = Vec::new();
+    for data in parts {
+        let base = verts.len() as u32;
+        verts.extend(data.opaque.verts);
+        idx.extend(data.opaque.idx.into_iter().map(|i| i + base));
+    }
+    CpuMesh { verts, idx }
+}
+
 impl MeshData {
     pub fn from_opaque(opaque: CpuMesh) -> Self {
         Self {
@@ -181,6 +192,20 @@ fn brighten(col: [f32; 3], emit: f32, p: [f32; 3], lamps: &[Lamp]) -> [f32; 3] {
 }
 
 pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
+    build_span(chunk, neighbors, lod, 0, tidewake_core::config::LAYERS)
+}
+
+/// Mesh only the non-air 16-layer sections. Empty air is not scanned.
+pub fn mesh_solid_sections(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> Vec<(i32, MeshData)> {
+    chunk.solid_sections().into_iter().filter_map(|sy| {
+        let y0 = sy * 16;
+        let y1 = (y0 + 16).min(tidewake_core::config::LAYERS);
+        let cpu = build_span(chunk, neighbors, lod, y0, y1);
+        if cpu.idx.is_empty() { None } else { Some((sy, MeshData::from_opaque(cpu))) }
+    }).collect()
+}
+
+fn build_span(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool, y_lo: i32, y_hi: i32) -> CpuMesh {
     let mut verts = Vec::new();
     let mut idx = Vec::new();
     let q0 = chunk.cq as i64 * CHUNK as i64;
@@ -189,6 +214,13 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
     let corners = hex::corners();
     let layer = LAYER as f32;
     let lamps = if lod { Vec::new() } else { collect_lamps(chunk) };
+    let sample = |lq: i32, y: i32, lr: i32| -> u8 {
+        if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) && (0..tidewake_core::config::LAYERS).contains(&y) {
+            chunk.get(lq, y, lr)
+        } else {
+            neighbors(lq, y, lr)
+        }
+    };
 
     for lq in 0..CHUNK {
         for lr in 0..CHUNK {
@@ -196,8 +228,8 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
             let dx = (cx - ox) as f32;
             let dz = (cz - oz) as f32;
             if lod {
-                let mut y = 0;
-                while y < tidewake_core::config::LAYERS {
+                let mut y = y_lo;
+                while y < y_hi.min(tidewake_core::config::LAYERS) {
                     let id = chunk.get(lq, y, lr);
                     if !draw_id(id) {
                         y += 1;
@@ -205,7 +237,7 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
                     }
                     let y0 = y;
                     let mut y1 = y;
-                    while y + 1 < tidewake_core::config::LAYERS && chunk.get(lq, y + 1, lr) == id {
+                    while y + 1 < y_hi.min(tidewake_core::config::LAYERS) && chunk.get(lq, y + 1, lr) == id {
                         y += 1;
                         y1 = y;
                     }
@@ -213,7 +245,7 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
                     prism(&mut verts, &mut idx, &corners, dx, dz, y0, y1, layer, id, id);
                 }
             } else {
-                for y in 0..tidewake_core::config::LAYERS {
+                for y in y_lo..y_hi.min(tidewake_core::config::LAYERS) {
                     let id = chunk.get(lq, y, lr);
                     if !draw_id(id) {
                         continue;
@@ -229,8 +261,8 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
                     let yt = yb + top_h * layer;
                     let top_c = brighten(mat.top, mat.emit, [dx, yt, dz], &lamps);
                     let side_c = brighten(mat.side, mat.emit * 0.6, [dx, (yb + yt) * 0.5, dz], &lamps);
-                    let up = neighbors(lq, y + 1, lr);
-                    let dn = neighbors(lq, y - 1, lr);
+                    let up = sample(lq, y + 1, lr);
+                    let dn = sample(lq, y - 1, lr);
                     if top_h < 1.0 || !hides_face(up, id) {
                         cap(&mut verts, &mut idx, &corners, dx, dz, yt, true, top_c, id, 0.0);
                     }
@@ -238,7 +270,7 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
                         cap(&mut verts, &mut idx, &corners, dx, dz, yb, false, side_c, id, 1.0);
                     }
                     for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
-                        let nid = neighbors(lq + dq, y, lr + dr);
+                        let nid = sample(lq + dq, y, lr + dr);
                         if top_h >= 1.0 && hides_face(nid, id) {
                             continue;
                         }

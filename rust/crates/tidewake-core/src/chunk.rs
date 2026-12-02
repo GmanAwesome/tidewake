@@ -162,6 +162,15 @@ impl Chunk {
         self.sections.iter().filter(|s| s.is_some()).count()
     }
 
+    /// Section indices that contain something other than air.
+    pub fn solid_sections(&self) -> Vec<i32> {
+        self.sections.iter().enumerate().filter_map(|(i, section)| {
+            let section = section.as_ref()?;
+            let air = matches!(section.blocks, Store::Uniform(0));
+            if air { None } else { Some(i as i32) }
+        }).collect()
+    }
+
     pub fn blank(cq: i32, cr: i32) -> Self {
         Self {
             cq,
