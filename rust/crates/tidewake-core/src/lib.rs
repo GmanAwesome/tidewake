@@ -3,6 +3,7 @@
 //! The Python package remains the spec. This crate has no window and no GPU.
 
 pub mod biomes;
+pub mod cache;
 pub mod chunk;
 pub mod columns;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod path;
 pub mod pyrandom;
 pub mod save;
 pub mod settings;
+pub mod stream;
 pub mod stations;
 pub mod showpieces;
 pub mod structures;

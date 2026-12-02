@@ -431,6 +431,6 @@ mod tests {
         assert_eq!(home.get(0, SURF, 0), mat("pearl_terrazzo"));
         assert_eq!(home.get(0, SURF + 1, 6), id::WATER);
         let grove = generate(1, 1);
-        assert!(grove.cells.iter().any(|c| *c == mat("cosmic_star")), "clocktower star");
+        assert!(grove.pack_blocks().iter().any(|c| *c == mat("cosmic_star")), "clocktower star");
     }
 }

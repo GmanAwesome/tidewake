@@ -14,13 +14,56 @@ use crate::tiers;
 
 pub const PAD: i32 = 4;
 
+const SECTION_H: i32 = 16;
+const SECTION_COUNT: usize = 32;
+const SECTION_VOL: usize = 16 * 16 * 16;
+
+#[derive(Clone)]
+enum Store {
+    Uniform(u8),
+    Dense(Box<[u8; SECTION_VOL]>),
+}
+
+impl Store {
+    fn get(&self, lq: i32, ly: i32, lr: i32) -> u8 {
+        match self {
+            Store::Uniform(v) => *v,
+            Store::Dense(d) => d[section_index(lq, ly, lr)],
+        }
+    }
+
+    fn set(&mut self, lq: i32, ly: i32, lr: i32, value: u8) {
+        if let Store::Uniform(v) = *self {
+            if v == value {
+                return;
+            }
+            let mut dense = Box::new([v; SECTION_VOL]);
+            dense[section_index(lq, ly, lr)] = value;
+            *self = Store::Dense(dense);
+            return;
+        }
+        if let Store::Dense(d) = self {
+            d[section_index(lq, ly, lr)] = value;
+        }
+    }
+}
+
+fn section_index(lq: i32, ly: i32, lr: i32) -> usize {
+    ((lq as usize) * 16 + ly as usize) * 16 + lr as usize
+}
+
+#[derive(Clone)]
+struct Section {
+    blocks: Store,
+    meta: Store,
+}
+
+/// One chunk column: 32 sections of 16×16×16, empty sections stay absent.
 #[derive(Clone)]
 pub struct Chunk {
     pub cq: i32,
     pub cr: i32,
-    pub cells: Vec<u8>,
-    /// Per-cell extra bits (door facing, crop stage). Same index as `cells`.
-    pub meta: Vec<u8>,
+    sections: [Option<Box<Section>>; SECTION_COUNT],
     pub realm: Vec<u8>,
 }
 
@@ -29,41 +72,101 @@ impl Chunk {
         ((lq as usize) * LAYERS as usize + y as usize) * CHUNK as usize + lr as usize
     }
 
+    fn section_mut(&mut self, y: i32) -> &mut Section {
+        let sy = (y / SECTION_H) as usize;
+        if self.sections[sy].is_none() {
+            self.sections[sy] = Some(Box::new(Section {
+                blocks: Store::Uniform(0),
+                meta: Store::Uniform(0),
+            }));
+        }
+        self.sections[sy].as_mut().unwrap()
+    }
+
     pub fn get(&self, lq: i32, y: i32, lr: i32) -> u8 {
         if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
             return 0;
         }
-        self.cells[Self::index(lq, y, lr)]
+        match &self.sections[(y / SECTION_H) as usize] {
+            None => 0,
+            Some(s) => s.blocks.get(lq, y % SECTION_H, lr),
+        }
     }
 
     pub fn set(&mut self, lq: i32, y: i32, lr: i32, mat: u8) {
         if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
             return;
         }
-        self.cells[Self::index(lq, y, lr)] = mat;
+        if mat == 0 && self.sections[(y / SECTION_H) as usize].is_none() {
+            return;
+        }
+        self.section_mut(y).blocks.set(lq, y % SECTION_H, lr, mat);
     }
 
     pub fn get_meta(&self, lq: i32, y: i32, lr: i32) -> u8 {
         if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
             return 0;
         }
-        self.meta[Self::index(lq, y, lr)]
+        match &self.sections[(y / SECTION_H) as usize] {
+            None => 0,
+            Some(s) => s.meta.get(lq, y % SECTION_H, lr),
+        }
     }
 
     pub fn set_meta(&mut self, lq: i32, y: i32, lr: i32, meta: u8) {
         if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
             return;
         }
-        self.meta[Self::index(lq, y, lr)] = meta;
+        if meta == 0 && self.sections[(y / SECTION_H) as usize].is_none() {
+            return;
+        }
+        self.section_mut(y).meta.set(lq, y % SECTION_H, lr, meta);
+    }
+
+    pub fn get_index(&self, ix: usize) -> u8 {
+        let chunk = CHUNK as usize;
+        let layers = LAYERS as usize;
+        let lr = (ix % chunk) as i32;
+        let y = ((ix / chunk) % layers) as i32;
+        let lq = (ix / (chunk * layers)) as i32;
+        self.get(lq, y, lr)
+    }
+
+    pub fn set_index(&mut self, ix: usize, mat: u8) {
+        let chunk = CHUNK as usize;
+        let layers = LAYERS as usize;
+        let lr = (ix % chunk) as i32;
+        let y = ((ix / chunk) % layers) as i32;
+        let lq = (ix / (chunk * layers)) as i32;
+        self.set(lq, y, lr, mat);
+    }
+
+    /// Dense block ids, for cave carving and tests. Empty sections are air.
+    pub fn pack_blocks(&self) -> Vec<u8> {
+        let n = (CHUNK * LAYERS * CHUNK) as usize;
+        let mut out = vec![0u8; n];
+        for lq in 0..CHUNK {
+            for y in 0..LAYERS {
+                for lr in 0..CHUNK {
+                    let idn = self.get(lq, y, lr);
+                    if idn != 0 {
+                        out[Self::index(lq, y, lr)] = idn;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn occupied_sections(&self) -> usize {
+        self.sections.iter().filter(|s| s.is_some()).count()
     }
 
     pub fn blank(cq: i32, cr: i32) -> Self {
-        let n = (CHUNK * LAYERS * CHUNK) as usize;
         Self {
             cq,
             cr,
-            cells: vec![0; n],
-            meta: vec![0; n],
+            sections: std::array::from_fn(|_| None),
             realm: vec![0; (CHUNK * CHUNK) as usize],
         }
     }
@@ -600,7 +703,7 @@ fn stamp_spires(gen: &Generator, chunk: &mut Chunk) {
 
 /// Open caves under a solid roof, then seal any that break the walking surface.
 fn carve_caves(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
-    let original = chunk.cells.clone();
+    let original = chunk.pack_blocks();
     let mut carved = vec![false; original.len()];
     for lq in 0..CHUNK {
         for lr in 0..CHUNK {
@@ -626,7 +729,7 @@ fn carve_caves(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
                 if gen.cave_hole(q as f64, r as f64, y as f64, d) {
                     let ix = Chunk::index(lq, y, lr);
                     carved[ix] = true;
-                    chunk.cells[ix] = 0;
+                    chunk.set_index(ix, 0);
                 }
             }
         }
@@ -679,7 +782,7 @@ fn carve_caves(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
             for y in 0..LAYERS {
                 let ix = Chunk::index(lq, y, lr);
                 if carved[ix] && (outside[ix] || top - y < 5) {
-                    chunk.cells[ix] = original[ix];
+                    chunk.set_index(ix, original[ix]);
                 }
             }
         }
@@ -692,7 +795,7 @@ fn carve_caves(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
             let r = r0 + lr as i64;
             for y in 1..LAYERS {
                 let ix = Chunk::index(lq, y, lr);
-                if !carved[ix] || chunk.cells[ix] != 0 {
+                if !carved[ix] || chunk.get_index(ix) != 0 {
                     continue;
                 }
                 let below = chunk.get(lq, y - 1, lr);
@@ -712,7 +815,7 @@ fn carve_caves(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
 fn frame_mouths(gen: &Generator, chunk: &mut Chunk, original: &[u8], q0: i64, r0: i64) {
     let mut interior = vec![false; original.len()];
     for i in 0..original.len() {
-        interior[i] = crate::materials::is_solid(original[i]) && chunk.cells[i] == 0;
+        interior[i] = crate::materials::is_solid(original[i]) && chunk.get_index(i) == 0;
     }
     let mut reach = interior.clone();
     for _ in 0..4 {
@@ -935,7 +1038,7 @@ mod tests {
         }
         assert!(holes > 0, "enclosed cave cells {holes}");
         let mut ore = 0;
-        for idn in &c.cells {
+        for idn in &c.pack_blocks() {
             if matches!(*idn, id::EMBERITE_ORE | id::VERDIGRIS_ORE | id::SILVERINE_ORE | id::AETHERITE_ORE) {
                 ore += 1;
             }
@@ -950,11 +1053,11 @@ mod tests {
         let a = generate(&g, 0, 0);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let b = generate(&g, 0, 0);
-        assert_eq!(a.cells, b.cells);
-        assert!(a.cells.iter().any(|&c| c != 0), "chunk 0,0 should contain land or a tier");
+        assert_eq!(a.pack_blocks(), b.pack_blocks());
+        assert!(a.pack_blocks().iter().any(|&c| c != 0), "chunk 0,0 should contain land or a tier");
         assert_eq!(pillar_runs(&a), 0, "chunk gen took {ms:.1} ms");
         let mut solids = 0;
-        for c in &a.cells {
+        for c in &a.pack_blocks() {
             if *c != 0 { solids += 1; }
         }
         eprintln!("chunk 0,0 solids {solids} in {ms:.1} ms");
