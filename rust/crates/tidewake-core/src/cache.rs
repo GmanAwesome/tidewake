@@ -50,6 +50,11 @@ impl ChunkCache {
     pub fn clone_of(&mut self, cq: i32, cr: i32) -> Option<Chunk> {
         self.get(cq, cr).cloned()
     }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
 }
 
 #[cfg(test)]
@@ -67,5 +72,16 @@ mod tests {
         cache.insert(Chunk::blank(2, 0));
         assert!(!cache.contains(1, 0), "oldest column leaves");
         assert!(cache.contains(0, 0), "a fresh get keeps the edited column");
+    }
+
+    #[test]
+    fn switching_worlds_never_returns_the_previous_columns() {
+        let mut cache = ChunkCache::new(8);
+        let mut sky = Chunk::blank(4, 4);
+        sky.set(2, 20, 2, 7);
+        cache.insert(sky);
+        cache.clear();
+        assert!(cache.clone_of(4, 4).is_none());
+        assert_eq!(cache.len(), 0);
     }
 }

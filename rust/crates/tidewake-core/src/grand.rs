@@ -668,7 +668,7 @@ fn colossus(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
         }
     }
     py += 3;
-    let mut blob = |cv: &mut Canvas, cx: f64, cz: f64, yy: i32, rad: f64, mat: u8| {
+    let blob = |cv: &mut Canvas, cx: f64, cz: f64, yy: i32, rad: f64, mat: u8| {
         let (a0, b0) = cell_at(cx, cz);
         for (a, b, _, _) in cv.round_cells(a0, b0, rad) {
             if yy < cut {
@@ -899,7 +899,7 @@ fn village(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
         cv.put(hq + rad, hr, g + 2, 0);
         houses.push((hq, hr, g, rad));
     }
-    for (hq, hr, g, rad) in &houses {
+    for (hq, hr, _g, rad) in &houses {
         if rng.random() < 0.5 {
             for (a, b) in ring(hq - rad - 2, *hr, 1) {
                 let gg = cv.ground(a, b);

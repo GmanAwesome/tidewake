@@ -25,6 +25,7 @@ pub const SKY_CLEAR: wgpu::Color = wgpu::Color {
 pub const FOG: [f32; 3] = [0.62, 0.78, 0.92];
 
 /// Lighttide (t = 0) through Dusktide (t = 1). One full cycle is 720 seconds.
+#[allow(dead_code)]
 pub fn tide_colors(time: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let t = ((time / 720.0) * std::f32::consts::TAU).sin().mul_add(0.5, 0.5);
     let mix = |a: [f32; 3], b: [f32; 3]| {

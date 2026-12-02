@@ -149,7 +149,8 @@ struct Game {
 struct ColumnJob {
     key: (i32, i32),
     version: u64,
-    handle: std::thread::JoinHandle<Chunk>,
+    started: Instant,
+    handle: std::thread::JoinHandle<Result<Chunk, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -272,9 +273,7 @@ impl Game {
 
     fn begin(&mut self, tutorial: bool, seed: i64) {
         self.tutorial = tutorial;
-        self.chunks.clear();
-        self.jobs.clear();
-        self.world_version = self.world_version.wrapping_add(1);
+        self.forget_world();
         self.menu_world = false;
         self.load_frac = 0.0;
         self.load_err = None;
@@ -295,6 +294,8 @@ impl Game {
         self.player.yaw = 0.4;
         self.player.pitch = -0.15;
         self.spawn = (self.player.x, self.player.y, self.player.z);
+        self.prev_feet = (self.player.x, self.player.y, self.player.z);
+        self.render_feet = self.prev_feet;
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
         self.music = music::Music::start();
@@ -362,13 +363,11 @@ impl Game {
             self.acc -= 1.0 / 60.0;
             sim_steps += 1;
         }
-        if self.screen == Screen::Play && sim_steps > 0 {
-            self.prev_feet = (self.player.x, self.player.y, self.player.z);
-        }
         for _ in 0..sim_steps {
             let dt = 1.0 / 60.0;
         if !menu {
         if self.screen == Screen::Play && self.load_err.is_none() {
+            self.prev_feet = (self.player.x, self.player.y, self.player.z);
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
             let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
             let jump_pressed = self.jump_edge;
@@ -390,6 +389,8 @@ impl Game {
                     self.player.vz = 0.0;
                     self.save.health = 20.0;
                     self.save.food = 12.0;
+                    self.prev_feet = (self.player.x, self.player.y, self.player.z);
+                    self.render_feet = self.prev_feet;
                 }
                 if self.player.landed > 0.0 {
                     self.save.health = (self.save.health - self.player.landed).max(1.0);
@@ -403,6 +404,8 @@ impl Game {
                     self.player.vx = 0.0;
                     self.player.vy = 0.0;
                     self.player.vz = 0.0;
+                    self.prev_feet = (self.player.x, self.player.y, self.player.z);
+                    self.render_feet = self.prev_feet;
                     if !self.save.dreamer {
                         self.save.health = (self.save.health - 3.0).max(1.0);
                     }
@@ -499,6 +502,9 @@ impl Game {
         let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z);
         let mut made = 0;
         for key in &want {
+            if self.load_err.is_some() {
+                break;
+            }
             if self.chunks.contains_key(key) || self.jobs.iter().any(|job| job.key == *key) {
                 continue;
             }
@@ -512,8 +518,9 @@ impl Game {
             self.jobs.push(self.spawn_column(*key));
             made += 1;
         }
-        let keep: std::collections::HashSet<(i32, i32)> = want.iter().copied().collect();
-        let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| !keep.contains(k)).collect();
+        let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
+            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z) > tidewake_core::stream::keep_radius()
+        }).collect();
         for key in gone {
             if let Some(slot) = self.chunks.remove(&key) {
                 self.cache.insert(slot.cpu);
@@ -565,12 +572,19 @@ impl Game {
         }
     }
 
+    fn forget_world(&mut self) {
+        self.chunks.clear();
+        self.jobs.clear();
+        self.cache.clear();
+        self.world_version = self.world_version.wrapping_add(1);
+    }
+
     fn ensure_menu_world(&mut self) {
         if self.menu_world {
             return;
         }
+        self.forget_world();
         self.menu_world = true;
-        self.chunks.clear();
         self.gen = Generator::new(11, self.settings);
         let (x, _y, z) = chunk::find_spawn(&self.gen);
         let (q, r) = cell_at(x, z);
@@ -580,23 +594,6 @@ impl Game {
         self.player.pitch = -0.35;
         self.sync_cam();
         self.cam.y += 6.0;
-    }
-
-    fn make_chunk(&mut self, cq: i32, cr: i32) -> Chunk {
-        let mut chunk = if self.tutorial {
-            lesson::generate(cq, cr)
-        } else {
-            let gen = &self.gen;
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chunk::generate(gen, cq, cr))) {
-                Ok(chunk) => chunk,
-                Err(_) => {
-                    self.load_err = Some("This sky failed to grow. Esc returns to the title.".into());
-                    Chunk::blank(cq, cr)
-                }
-            }
-        };
-        self.save.apply_edits(&mut chunk);
-        chunk
     }
 
     fn reach(&self) -> f64 {
@@ -1417,7 +1414,7 @@ impl Game {
                     self.write_save();
                     self.screen = Screen::Title;
                     self.menu_world = false;
-                    self.chunks.clear();
+                    self.forget_world();
                 }
             }
             Screen::Journal => {
@@ -1456,18 +1453,22 @@ impl Game {
 
     fn spawn_column(&self, key: (i32, i32)) -> ColumnJob {
         let version = self.world_version;
-        let tutorial = self.tutorial;
-        let seed = self.save.seed;
+        // The menu backdrop is seed 11 on `self.gen`. In a sky, use that sky's seed.
+        let tutorial = self.tutorial && !self.menu_world;
+        let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
         let settings = self.settings;
         let handle = std::thread::spawn(move || {
-            if tutorial {
-                tidewake_core::lesson::generate(key.0, key.1)
-            } else {
-                let gen = Generator::new(seed, settings);
-                chunk::generate(&gen, key.0, key.1)
-            }
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if tutorial {
+                    tidewake_core::lesson::generate(key.0, key.1)
+                } else {
+                    let gen = Generator::new(seed, settings);
+                    chunk::generate(&gen, key.0, key.1)
+                }
+            }))
+            .map_err(|_| "This sky failed to grow.".to_string())
         });
-        ColumnJob { key, version, handle }
+        ColumnJob { key, version, started: Instant::now(), handle }
     }
 
     fn poll_jobs(&mut self) {
@@ -1478,12 +1479,23 @@ impl Game {
                 continue;
             }
             let job = self.jobs.remove(i);
-            let Ok(mut cpu) = job.handle.join() else { continue };
+            self.gen_ms = job.started.elapsed().as_secs_f32() * 1000.0;
+            let joined = job.handle.join();
             if job.version != self.world_version {
                 continue;
             }
-            self.save.apply_edits(&mut cpu);
-            self.insert_ready(job.key, cpu);
+            match joined {
+                Ok(Ok(mut cpu)) => {
+                    self.save.apply_edits(&mut cpu);
+                    self.insert_ready(job.key, cpu);
+                }
+                Ok(Err(msg)) => {
+                    self.load_err = Some(format!("{msg} Esc returns to the title."));
+                }
+                Err(_) => {
+                    self.load_err = Some("This sky failed to grow. Esc returns to the title.".into());
+                }
+            }
         }
     }
 
@@ -1843,6 +1855,13 @@ impl ApplicationHandler for App {
         let Some(window) = self.window.clone() else { return };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+                if let Some(game) = self.game.as_mut() {
+                    game.grabbed = false;
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
@@ -2032,7 +2051,7 @@ impl ApplicationHandler for App {
                             if game.screen != Screen::Title {
                                 game.screen = Screen::Title;
                                 game.menu_world = false;
-                                game.chunks.clear();
+                                game.forget_world();
                                 game.load_err = None;
                             }
                         }

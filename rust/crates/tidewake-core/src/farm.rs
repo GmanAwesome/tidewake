@@ -29,7 +29,6 @@ pub fn grow_interval(wet: bool) -> f32 {
 
 /// Drops for a crop at this stage. Ripe plants give produce and a seed.
 pub fn harvest(mat: u8, meta: u8) -> Vec<(u16, u16)> {
-    use crate::materials::id;
     let Some((produce, n, seed)) = crop(mat) else { return Vec::new() };
     if meta >= STAGES - 1 {
         vec![(produce, n), (seed, 1)]

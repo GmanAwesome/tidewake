@@ -46,14 +46,26 @@ pub fn column_distance(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> f64 {
     (dx * dx + dz * dz).sqrt()
 }
 
+fn band(extra: f64) -> f64 {
+    (VIEW_DISTANCE as f64 + extra) * CHUNK as f64 * 1.5
+}
+
+/// Load inside this radius. Keep already-loaded columns out to `keep_radius`
+/// so a player standing on a boundary does not load and unload every frame.
+pub fn load_radius() -> f64 {
+    band(0.6)
+}
+
+pub fn keep_radius() -> f64 {
+    band(2.2)
+}
+
 pub fn columns_in_view(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> Vec<(i32, i32)> {
     let reach = VIEW_DISTANCE;
     let mut want = Vec::new();
-    for a in (cq - reach)..=(cq + reach) {
-        for b in (cr - reach)..=(cr + reach) {
-            let d = column_distance(a, b, cam_x, cam_z);
-            let limit = (reach as f64 + 0.6) * CHUNK as f64 * 1.5;
-            if d <= limit {
+    for a in (cq - reach - 1)..=(cq + reach + 1) {
+        for b in (cr - reach - 1)..=(cr + reach + 1) {
+            if column_distance(a, b, cam_x, cam_z) <= load_radius() {
                 want.push((a, b));
             }
         }
