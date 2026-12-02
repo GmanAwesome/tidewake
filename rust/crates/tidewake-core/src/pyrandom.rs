@@ -159,6 +159,14 @@ impl PyRng {
         }
     }
 
+    /// Fisher–Yates, matching `random.Random.shuffle`.
+    pub fn shuffle<T>(&mut self, xs: &mut [T]) {
+        for i in (1..xs.len()).rev() {
+            let j = self.randbelow(i as u64 + 1) as usize;
+            xs.swap(i, j);
+        }
+    }
+
     /// Inclusive, matching `random.randint`.
     pub fn randint(&mut self, a: i32, b: i32) -> i32 {
         let width = (b as i64 - a as i64 + 1) as u64;

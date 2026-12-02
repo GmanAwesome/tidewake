@@ -54,10 +54,7 @@ struct Site {
 }
 
 fn shuffle<T>(rng: &mut PyRng, xs: &mut [T]) {
-    for i in (1..xs.len()).rev() {
-        let j = rng.randbelow(i as u64 + 1) as usize;
-        xs.swap(i, j);
-    }
+    rng.shuffle(xs);
 }
 
 fn median_i32(vals: &[i32]) -> i32 {
@@ -240,150 +237,64 @@ impl Pen {
     }
 }
 
-fn build_grand(site: &Site) -> Pen {
-    let mut rng = PyRng::seed_u64(site.seed);
-    let mut p = Pen { cells: HashMap::new() };
-    let (q, r, y) = (site.q, site.r, site.y);
-    match site.kind {
-        "hot_air_balloon" => {
-            let cloth = [id::ROSE_JELLY, id::HONEY_JELLY, id::TIDE_JELLY, id::VIOLET_JELLY][rng.randint(0, 3) as usize];
-            let rad = 10 + rng.randint(0, 4) as i64;
-            for dy in 0..rad as i32 * 2 {
-                let t = dy as f64 / (rad as f64 * 2.0);
-                let slice = (rad as f64 * (1.0 - (t * 2.0 - 1.0).powi(2)).sqrt()) as i64;
-                p.disk(q, r, y + 8 + dy, slice.max(1), cloth);
-            }
-            p.col(q, r, y, y + 8, id::DARK_PLANKS);
-            p.disk(q, r, y, 3, id::PLANKS);
-            p.disk(q, r, y + 1, 2, id::PLANKS);
-            p.put(q, r, y + 6, id::LUMEN_LAMP);
-        }
-        "sky_city" => {
-            for (i, dy) in [0, 10, 18, 28].into_iter().enumerate() {
-                p.disk(q, r, y + dy, 8 - i as i64, id::PALE_STONE);
-                p.disk(q + 14, r, y + dy, 4, id::PALE_STONE);
-                for t in 1..14 {
-                    p.put(q + t, r, y + dy, id::PLANKS);
-                }
-            }
-            p.col(q, r, y, y + 36, id::STONE_BRICKS);
-            p.put(q, r, y + 36, id::LUMEN_LAMP);
-        }
-        "floating_fortress" => {
-            p.disk(q, r, y, 10, id::BASALT);
-            p.disk(q, r, y - 6, 6, id::BASALT);
-            p.walls(q, r, y + 1, 8, 6, id::BASALT_BRICKS);
-            for (dq, dr) in [(8, 0), (-8, 0), (0, 8), (0, -8)] {
-                p.col(q + dq, r + dr, y + 1, y + 12, id::BASALT_BRICKS);
-            }
-            p.col(q, r, y + 1, y + 10, id::DARK_PLANKS);
-        }
-        "world_tree" => {
-            p.col(q, r, y, y + 40, id::DARK_HEARTWOOD);
-            p.disk(q, r, y + 28, 3, id::PLANKS);
-            p.walls(q, r, y + 29, 2, 3, id::PLANKS);
-            p.disk(q, r, y + 36, 8, id::CANOPY);
-            p.disk(q, r, y + 40, 5, id::CANOPY);
-        }
-        "colossus" => {
-            // A robed figure: cloak, sleeves, hood. No body under the cloth.
-            p.disk(q, r, y, 4, id::PLINTH);
-            p.col(q, r, y + 1, y + 16, id::DUSK_CLOTH);
-            p.disk(q, r, y + 6, 3, id::DUSK_CLOTH);
-            p.col(q - 3, r, y + 8, y + 14, id::DUSK_CLOTH);
-            p.col(q + 3, r, y + 8, y + 15, id::DUSK_CLOTH);
-            p.put(q + 3, r, y + 16, id::LUMEN_LAMP);
-            p.disk(q, r, y + 17, 2, id::PALE_STONE);
-        }
-        "megaspire" => {
-            let h = 70 + rng.randint(0, 40);
-            for dy in 0..h {
-                let rad = 4 - dy / 25;
-                p.disk(q, r, y + dy, rad.max(1) as i64, id::ROSESTONE_BRICKS);
-            }
-            for (dq, dr) in hex::DIRS {
-                p.col(q + dq as i64 * 3, r + dr as i64 * 3, y, y + 18, id::ROSESTONE_BRICKS);
-            }
-        }
-        "leviathan_wreck" => {
-            for i in 0..18 {
-                let sway = ((i as f64) * 0.4).sin() as i64;
-                p.col(q + i, r + sway, y, y + 2, id::PALE_STONE);
-                if i % 3 == 0 {
-                    p.col(q + i, r + sway + 4, y, y + 5, id::PALE_STONE);
-                    p.col(q + i, r + sway - 4, y, y + 5, id::PALE_STONE);
-                }
-            }
-            p.disk(q + 16, r, y + 3, 3, id::PALE_STONE);
-        }
-        "titan_ruins" => {
-            for i in 0..6 {
-                let ang = i as f64 * std::f64::consts::TAU / 6.0;
-                let cq = q + (ang.cos() * 8.0) as i64;
-                let cr = r + (ang.sin() * 8.0) as i64;
-                let h = 8 + (i % 4) * 3;
-                p.col(cq, cr, y, y + h, id::CHALK_BRICKS);
-            }
-            for t in -6..=6 {
-                p.put(q + t, r, y + 10, id::CHALK_BRICKS);
-            }
-            p.disk(q, r, y, 3, id::MOSSY_BRICKS);
-        }
-        "village" => {
-            p.disk(q, r, y - 1, 8, id::COBBLE);
-            for (i, (dq, dr)) in hex::DIRS.into_iter().enumerate() {
-                let hq = q + dq as i64 * 5;
-                let hr = r + dr as i64 * 5;
-                p.disk(hq, hr, y - 1, 2, id::PLANKS);
-                p.walls(hq, hr, y, 2, 3, id::PLANKS);
-                p.disk(hq, hr, y + 4, 2, id::DARK_PLANKS);
-                if i == 0 {
-                    p.put(hq, hr, y, 0);
-                }
-            }
-            p.disk(q, r, y, 2, id::COBBLE);
-            p.put(q, r, y + 1, id::WATER);
-        }
-        "airship" => {
-            for i in -8..=8i64 {
-                let rad = 2 - (i.abs() / 5);
-                p.disk(q + i, r, y, rad.max(1), id::DARK_PLANKS);
-            }
-            p.walls(q, r, y + 1, 2, 3, id::PALE_PLANKS);
-            p.disk(q, r, y + 8, 5, id::SHIMMER_CLOUD);
-            p.disk(q, r, y + 12, 3, id::SHIMMER_CLOUD);
-        }
-        _ => {
-            // watchtower
-            p.col(q, r, y, y + 16, id::COBBLE);
-            p.disk(q, r, y + 14, 2, id::PLANKS);
-            p.disk(q, r, y + 17, 2, id::DARK_PLANKS);
-            p.put(q, r, y + 15, id::LUMEN_LAMP);
+fn build_grand(gen: &Generator, site: &Site) -> HashMap<(i64, i64, i32), (u8, u8)> {
+    crate::grand::build(gen, site.kind, site.seed, site.q, site.r, site.y)
+}
+
+fn stamp_built(chunk: &mut Chunk, cells: &HashMap<(i64, i64, i32), (u8, u8)>) {
+    let q0 = chunk.cq as i64 * CHUNK as i64;
+    let r0 = chunk.cr as i64 * CHUNK as i64;
+    for ((q, r, y), (mat, meta)) in cells {
+        let lq = (*q - q0) as i32;
+        let lr = (*r - r0) as i32;
+        if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) {
+            chunk.set(lq, *y, lr, *mat);
+            chunk.set_meta(lq, *y, lr, *meta);
         }
     }
-    p
 }
 
 fn build_small(name: &str, q: i64, r: i64, y: i32, door: i64) -> Pen {
     let mut p = Pen { cells: HashMap::new() };
+    let (dq, dr) = hex::DIRS[door as usize % 6];
     match name {
+        // builds144.build_shrine
         "shrine" => {
-            p.disk(q, r, y, 2, id::PLINTH);
-            p.col(q, r, y + 1, y + 4, id::PLINTH);
-            p.put(q, r, y + 5, id::CRYSTAL);
+            p.disk(q, r, y, 3, id::PEARL_TERRAZZO);
+            p.walls(q, r, y + 1, 3, 2, id::IVORY_PLASTER);
+            for (aq, ar) in hex::DIRS.iter().step_by(2) {
+                p.put(q + *aq as i64 * 3, r + *ar as i64 * 3, y + 1, 0);
+                p.put(q + *aq as i64 * 3, r + *ar as i64 * 3, y + 2, id::SKY_STAINED_GLASS);
+            }
+            p.disk(q, r, y + 3, 3, id::HONEY_PATTERNED_TILE);
+            p.put(q, r, y + 1, id::LUMEN_LAMP);
         }
+        // builds144.build_windmill
         "windmill" => {
-            p.col(q, r, y, y + 8, id::PALE_STONE);
-            p.disk(q, r, y + 9, 1, id::DARK_PLANKS);
-            for (dq, dr) in [(3, 0), (-3, 0), (0, 3), (0, -3)] {
-                p.col(q + dq, r + dr, y + 7, y + 8, id::PLANKS);
+            for i in 0..7 {
+                let mat = if i < 2 { id::PLANKS } else { id::IVORY_PLASTER };
+                p.walls(q, r, y + 1 + i, 2, 0, mat);
+                p.put(q, r, y + 1 + i, 0);
+            }
+            p.disk(q, r, y + 8, 2, id::LINEN);
+            for (aq, ar) in [(3, 0), (-3, 0), (0, 3), (0, -3), (2, 2), (-2, -2)] {
+                for k in 1..4 {
+                    p.put(q + aq * k / 2, r + ar * k / 2, y + 7, id::LINEN);
+                    p.put(q + aq * k / 2, r + ar * k / 2, y + 8, id::LINEN);
+                }
             }
         }
+        // builds144.build_lighthouse
         "lighthouse" => {
-            p.col(q, r, y, y + 14, id::PALE_STONE);
-            p.disk(q, r, y + 14, 2, id::PALE_STONE);
-            p.put(q, r, y + 15, id::LUMEN_LAMP);
-            p.disk(q, r, y + 16, 1, id::DARK_PLANKS);
+            for i in 0..10 {
+                let mat = if (i / 2) % 2 == 0 { id::IVORY_PLASTER } else { id::OCHRE_BRICKS };
+                p.walls(q, r, y + 1 + i, 2, 0, mat);
+                p.put(q, r, y + 1 + i, 0);
+            }
+            p.disk(q, r, y + 11, 2, id::BRASS);
+            p.put(q, r, y + 12, id::LUMEN_LAMP);
+            p.put(q, r, y + 13, id::COSMIC_STAR);
+            p.put(q + dq as i64 * 2, r + dr as i64 * 2, y + 1, id::DOOR);
         }
         "well" => {
             p.disk(q, r, y, 2, id::COBBLE);
@@ -391,31 +302,101 @@ fn build_small(name: &str, q: i64, r: i64, y: i32, door: i64) -> Pen {
             p.col(q + 2, r, y + 1, y + 3, id::PLANKS);
             p.col(q - 2, r, y + 1, y + 3, id::PLANKS);
         }
+        // builds145.build_clockwork_tower
         "clockwork_tower" => {
-            p.col(q, r, y, y + 22, id::BRASS);
-            p.disk(q, r, y + 10, 3, id::BRASS);
-            p.disk(q, r, y + 18, 2, id::COSMIC_STAR);
-            p.put(q, r, y + 23, id::LUMEN_LAMP);
+            for i in 0..16 {
+                let ring = if (i % 5) < 3 { id::BRASS } else { id::WROUGHT_IRON };
+                p.walls(q, r, y + 1 + i, 2, 0, ring);
+                p.put(q, r, y + 1 + i, id::LADDER);
+                if i % 5 == 4 {
+                    p.walls(q, r, y + 1 + i, 3, 0, id::PEWTER);
+                }
+            }
+            p.disk(q, r, y + 17, 2, id::PEWTER);
+            p.put(q + 2, r, y + 14, id::SNOW_PATTERNED_TILE);
+            p.put(q, r, y + 18, id::LUMEN_LAMP);
         }
+        // builds145 crystal cathedral, shortened to the nave
         "crystal_nave" => {
-            p.disk(q, r, y - 1, 6, id::POLISHED_STONE);
-            p.walls(q, r, y, 5, 6, id::GLASS);
-            p.col(q, r, y, y + 8, id::CRYSTAL);
-            for (dq, dr) in hex::DIRS {
-                p.put(q + dq as i64 * 3, r + dr as i64 * 3, y + 3, id::LUMEN_LAMP);
+            p.disk(q, r, y, 5, id::POLISHED_STONE);
+            p.walls(q, r, y + 1, 4, 6, id::GLASS);
+            for i in 0..4 {
+                p.disk(q, r, y + 7 + i, 3 - i as i64, id::VIOLET_STAINED_GLASS);
+            }
+            p.put(q, r, y + 11, id::COSMIC_STAR);
+            p.put(q + 4, r, y + 1, 0);
+        }
+        // builds145 upside castle: a cloud pad with towers hanging down
+        "hanging_keep" => {
+            p.disk(q, r, y + 18, 7, id::SHIMMER_CLOUD);
+            p.walls(q, r, y + 8, 3, 10, id::STONE_BRICKS);
+            for (aq, ar) in [(5, 0), (-5, 0), (0, 5), (0, -5)] {
+                p.col(q + aq, r + ar, y + 4, y + 18, id::CHALK_BRICKS);
+            }
+            p.disk(q, r, y + 4, 2, id::INDIGO_PATTERNED_TILE);
+        }
+        "hamlet" => {
+            p.disk(q, r, y, 6, id::PEARL_TERRAZZO);
+            p.walls(q - 3, r, y + 1, 2, 3, id::PLANKS);
+            p.walls(q + 3, r - 1, y + 1, 2, 3, id::PALE_PLANKS);
+            p.put(q - 3 + dq as i64 * 2, r, y + 1, 0);
+            p.put(q, r, y + 1, id::LUMEN_LAMP);
+            p.put(q + 1, r - 2, y + 1, id::TINKER_BENCH);
+        }
+        "market" => {
+            p.disk(q, r, y, 5, id::PEARL_TERRAZZO);
+            for (aq, ar) in [(-3, 1), (2, 2), (1, -3)] {
+                p.disk(q + aq, r + ar, y, 1, id::PLANKS);
+                p.put(q + aq, r + ar, y + 1, id::LINEN);
+                p.put(q + aq, r + ar, y + 2, id::HONEY_BANNER);
+            }
+            p.put(q, r, y + 1, id::LUMEN_LAMP);
+        }
+        "garden" => {
+            p.disk(q, r, y, 4, id::TURF);
+            p.walls(q, r, y, 5, 0, id::IVORY_PLASTER);
+            p.put(q, r, y, id::WATER);
+            p.put(q, r, y + 1, id::IVORY_PLASTER);
+            for (aq, ar) in [(2, 0), (-2, 0), (0, 2), (0, -2), (3, 1), (-3, -1)] {
+                p.put(q + aq, r + ar, y + 1, id::BLOOM);
             }
         }
-        "hanging_keep" => {
-            p.disk(q, r, y + 8, 5, id::BASALT);
-            p.walls(q, r, y + 4, 4, 4, id::BASALT_BRICKS);
-            p.col(q, r, y, y + 8, id::DARK_PLANKS);
+        "observatory" => {
+            for i in 0..4 {
+                let mat = if i < 2 { id::STONE } else { id::BRASS };
+                p.walls(q, r, y + 1 + i, 3, 0, mat);
+                p.put(q, r, y + 1 + i, 0);
+            }
+            p.disk(q, r, y + 5, 3, id::SKY_STAINED_GLASS);
+            p.disk(q, r, y + 6, 2, id::SKY_STAINED_GLASS);
+            p.disk(q, r, y + 7, 1, id::SKY_STAINED_GLASS);
+            p.put(q, r, y + 8, id::COSMIC_STAR);
+        }
+        "ruin_tower" => {
+            for i in 0..6 {
+                p.walls(q, r, y + 1 + i, 2, 0, id::STONE_BRICKS);
+            }
+            p.disk(q, r, y, 4, id::COBBLE);
+            p.put(q + 2, r, y + 3, id::VINE);
+        }
+        "balloon" => {
+            p.disk(q, r, y + 10, 6, id::ROSE_TERRAZZO);
+            p.disk(q, r, y + 14, 4, id::HONEY_TERRAZZO);
+            p.disk(q, r, y + 16, 2, id::SKY_TERRAZZO);
+            p.disk(q, r, y, 3, id::WATTLE);
+            p.col(q, r, y + 2, y + 8, id::LINEN);
+            p.put(q, r, y + 6, id::EMBER_LAMP);
+        }
+        "sky_temple" => {
+            p.disk(q, r, y, 5, id::SHIMMER_CLOUD);
+            p.walls(q, r, y + 1, 3, 5, id::IVORY_PLASTER);
+            p.disk(q, r, y + 6, 3, id::VIOLET_STAINED_GLASS);
+            p.put(q, r, y + 7, id::COSMIC_STAR);
         }
         _ => {
-            // hut, and the default house
             p.disk(q, r, y - 1, 2, id::PLANKS);
             p.walls(q, r, y, 2, 3, id::PLANKS);
             p.disk(q, r, y + 3, 2, id::DARK_PLANKS);
-            let (dq, dr) = hex::DIRS[door as usize % 6];
             p.put(q + dq as i64 * 2, r + dr as i64 * 2, y, 0);
             p.put(q + dq as i64 * 2, r + dr as i64 * 2, y + 1, 0);
         }
@@ -436,17 +417,19 @@ fn stamp_pen(chunk: &mut Chunk, pen: &Pen) {
 }
 
 fn small_name(h: u64) -> &'static str {
+    // Wonders replace about one in ten rolls, matching place_v5.
     if (h >> 22) % 10 == 0 {
         return ["clockwork_tower", "crystal_nave", "hanging_keep"][((h >> 4) % 3) as usize];
     }
     let fam = (h >> 16) % 10;
-    if fam >= 7 {
-        ["lighthouse", "windmill"][((h >> 4) % 2) as usize]
+    let table: &[&str] = if fam >= 7 {
+        &["lighthouse", "windmill", "balloon", "sky_temple"]
     } else if fam >= 5 {
-        ["shrine", "well"][((h >> 4) % 2) as usize]
+        &["shrine", "ruin_tower", "well"]
     } else {
-        "hut"
-    }
+        &["hamlet", "market", "garden", "observatory", "hut"]
+    };
+    table[((h >> 4) as usize) % table.len()]
 }
 
 /// Kinds of grand sites in a window of regions. Used by tests.
@@ -473,7 +456,7 @@ pub fn stamp(gen: &Generator, chunk: &mut Chunk) {
             if let Some(site) = grand_site(gen, a, b) {
                 if covers(&site, cq, cr) {
                     covered = true;
-                    stamp_pen(chunk, &build_grand(&site));
+                    stamp_built(chunk, &build_grand(gen, &site));
                 }
             }
         }
@@ -556,17 +539,8 @@ mod tests {
         assert!(kinds.len() >= 3, "{kinds:?}");
         assert!(kinds.contains("hot_air_balloon"), "{kinds:?}");
         // A chunk under a grand site is covered, so the small placer must not run.
-        let mut covered = 0;
-        let mut open = 0;
-        for cq in -6..6 {
-            for cr in -6..6 {
-                if grand_covers(&g, cq, cr) {
-                    covered += 1;
-                } else {
-                    open += 1;
-                }
-            }
-        }
-        assert!(covered > 0 && open > 0, "covered {covered} open {open}");
+        // The seed-7 fortress sits in chunk (10, 2). A distant chunk stays open.
+        assert!(grand_covers(&g, 10, 2));
+        assert!(!grand_covers(&g, 80, 80));
     }
 }
