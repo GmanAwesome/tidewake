@@ -112,11 +112,20 @@ impl Gpu {
         .map_err(|e| format!("request device: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
+        // Python's framebuffer is not sRGB. An *Srgb target would gamma-encode
+        // the shader's already-display colors a second time and bleach the world.
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| {
+                !f.is_srgb()
+                    && matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                    )
+            })
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
             .unwrap_or(caps.formats[0]);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -834,16 +843,21 @@ fn vs(i: Vin) -> Vout {
     let sun = normalize(u.sun.xyz);
     let ndl = max(dot(n, sun), 0.0);
     let wrap = ndl * 0.5 + 0.5;
-    let amb = mix(vec3<f32>(0.55, 0.62, 0.78), vec3<f32>(0.98, 0.97, 0.94), n.y * 0.5 + 0.5);
+    // tide.py ambients, then shaders.py shade(): amb * 0.9 plus the sun term.
+    let amb = mix(vec3<f32>(0.42, 0.44, 0.55), vec3<f32>(0.75, 0.74, 0.80), n.y * 0.5 + 0.5);
     let side = 1.0 - step(0.5, abs(n.y));
     let grad = mix(0.80, 1.0, clamp(i.uv.y, 0.0, 1.0));
     let shade = mix(1.0, grad, side);
-    let light = amb * 0.9 + vec3<f32>(1.0, 0.96, 0.88) * (ndl * 0.55 + wrap * 0.12);
+    let light = amb * 0.9 + vec3<f32>(1.0, 0.96, 0.86) * (ndl * 0.55 + wrap * 0.12);
     o.lit = i.col * light * shade;
     o.uv = i.uv;
     o.tex = i.tex;
     o.fogf = smoothstep(u.offset.w, u.fog.w, length(p));
     return o;
+}
+
+fn tone(c: vec3<f32>) -> vec3<f32> {
+    return c / (1.0 + max(c - vec3<f32>(0.8), vec3<f32>(0.0)) * 0.9);
 }
 
 @fragment
@@ -858,10 +872,10 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         let sample = textureSample(atlas, atlas_samp, suv);
         detail = sample.r * 2.0;
         let glow = sample.g;
-        let lit = i.lit * detail + vec3<f32>(1.05, 0.92, 0.62) * glow;
+        let lit = tone(i.lit * detail + vec3<f32>(1.05, 0.92, 0.62) * glow);
         return vec4<f32>(mix(lit, u.fog.xyz, i.fogf * (1.0 - glow * 0.65)), 1.0);
     }
-    let lit = i.lit * detail;
+    let lit = tone(i.lit * detail);
     return vec4<f32>(mix(lit, u.fog.xyz, i.fogf), 1.0);
 }
 "#;

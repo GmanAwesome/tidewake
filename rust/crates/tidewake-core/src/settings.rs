@@ -2,6 +2,21 @@
 
 pub const GENERATOR_VERSION: i32 = 6;
 
+pub const LABELS: [&str; 12] = [
+    "Island size",
+    "Island thickness",
+    "Sky density",
+    "Terrain roughness",
+    "Mountain height",
+    "Flatness",
+    "Cave amount",
+    "Cave size",
+    "Water",
+    "Biome size",
+    "Tree density",
+    "Glimmer rarity",
+];
+
 pub const KEYS: [&str; 12] = [
     "island_size",
     "island_thickness",

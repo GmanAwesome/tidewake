@@ -276,18 +276,18 @@ mod winding {
         let ny = e1[2] * e2[0] - e1[0] * e2[2];
         assert!(ny > 0.0, "top fan is CCW from above, ny {ny}");
 
-        // side() quad [bottom d, top d, top d+1, bottom d+1], first tri 0,1,2
-        let d = 0usize;
-        let i1 = 1usize;
-        let ba = p(d, 0.0);
-        let ta = p(d, 1.0);
+        // side(0) is the edge between corner 5 and corner 0, facing neighbor 0.
+        let i0 = 5usize;
+        let i1 = 0usize;
+        let ba = p(i0, 0.0);
+        let ta = p(i0, 1.0);
         let tb = p(i1, 1.0);
         let e1 = [ta[0] - ba[0], ta[1] - ba[1], ta[2] - ba[2]];
         let e2 = [tb[0] - ba[0], tb[1] - ba[1], tb[2] - ba[2]];
         let nx = e1[1] * e2[2] - e1[2] * e2[1];
         let nz = e1[0] * e2[1] - e1[1] * e2[0];
-        let mid_x = (corners[d].0 + corners[i1].0) as f32 * 0.5;
-        let mid_z = (corners[d].1 + corners[i1].1) as f32 * 0.5;
+        let mid_x = (corners[i0].0 + corners[i1].0) as f32 * 0.5;
+        let mid_z = (corners[i0].1 + corners[i1].1) as f32 * 0.5;
         assert!(nx * mid_x + nz * mid_z > 0.0, "side faces out ({nx}, {nz}) vs ({mid_x}, {mid_z})");
         let _ = cross_y;
     }
@@ -320,11 +320,13 @@ fn cap(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], dx:
 }
 
 fn side(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], dx: f32, dz: f32, yb: f32, yt: f32, d: usize, col: [f32; 3], mat: u8) {
-    let i1 = (d + 1) % 6;
-    let a = [dx + corners[d].0 as f32, yb, dz + corners[d].1 as f32];
+    // The edge between corner d-1 and corner d faces neighbor d, same as mesher._faces_side.
+    let i0 = (d + 5) % 6;
+    let i1 = d;
+    let a = [dx + corners[i0].0 as f32, yb, dz + corners[i0].1 as f32];
     let b = [dx + corners[i1].0 as f32, yb, dz + corners[i1].1 as f32];
     let c = [dx + corners[i1].0 as f32, yt, dz + corners[i1].1 as f32];
-    let e = [dx + corners[d].0 as f32, yt, dz + corners[d].1 as f32];
+    let e = [dx + corners[i0].0 as f32, yt, dz + corners[i0].1 as f32];
     let n = {
         let ex = b[0] - a[0];
         let ez = b[2] - a[2];

@@ -1105,9 +1105,10 @@ impl Game {
                         let x = panel.x + 28.0 + col as f32 * (panel.w * 0.48);
                         let y = panel.y + 176.0 + row as f32 * 42.0;
                         let key = tidewake_core::settings::KEYS[i];
+                        let label = tidewake_core::settings::LABELS[i];
                         let on = self.slider % 12 == i;
                         ui.rect(x, y, panel.w * 0.44, 34.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [0.97, 0.95, 0.98, 1.0] });
-                        ui.text(1, &format!("{key}    {}", self.settings.get(key)), x + 10.0, y + 24.0, 13.0, ink, false);
+                        ui.text(1, &format!("{label}    {}", self.settings.get(key)), x + 10.0, y + 24.0, 13.0, ink, false);
                     }
                     ui.text(1, "Arrows pick a slider and change it. Enter dreams the sky.", panel.x + 28.0, panel.y + panel.h - 78.0, 13.0, muted, false);
                     pill(&mut ui, dream, "Dream it", true);
@@ -1289,7 +1290,7 @@ impl Game {
                             ui.text(1, "sleeping spires wait past the next island", fw * 0.5, 52.0, 12.0, [1.0, 1.0, 1.0, 0.85], true);
                         }
                         if self.time < 40.0 && !self.show_debug {
-                            ui.text(1, "Hold left click: mine   ·   Right click: place / use   ·   E backpack   ·   J journal   ·   F4 dev mode", 14.0, from_bottom(fh, 108.0, 0.0), 12.0, [1.0, 1.0, 1.0, 0.8], false);
+                            ui.text(1, "Hold left click: mine   ·   Right click: place / use   ·   E backpack   ·   J journal   ·   F4 dev mode", 14.0, from_bottom(fh, 156.0, 0.0), 11.0, [1.0, 1.0, 1.0, 0.8], false);
                         }
                         if self.show_debug {
                             let (x, y, z) = self.player.eye_pos();

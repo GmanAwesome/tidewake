@@ -62,7 +62,8 @@ pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
     prisms(&mut mesh, &[0.0], &[0.02], 0.72 + bob, 1.10 + bob, 0.22, skin, side);
     prisms(&mut mesh, &[0.0], &[0.02], 0.62 + bob, 0.78 + bob, 0.20, skin, side);
     prisms(&mut mesh, &[0.0], &[-0.02], 0.46 + bob, 0.72 + bob, 0.18, skin, side);
-    prisms(&mut mesh, &[-0.14, 0.14], &[0.02], 0.48 + bob, 0.70 + bob, 0.08, skin, side);
+    // Hip hexes sit inside the pelvis so their points do not flare into a skirt.
+    prisms(&mut mesh, &[-0.10, 0.10], &[0.02], 0.48 + bob, 0.70 + bob, 0.055, skin, side);
     // head, hair, eyes, mouth
     prisms(&mut mesh, &[0.0], &[0.00], 1.10 + bob, 1.36 + bob, 0.16, skin, scale(skin, 0.92));
     prisms(&mut mesh, &[0.0], &[0.08], 1.26 + bob, 1.46 + bob, 0.17, HAIR, HAIR);
@@ -73,9 +74,9 @@ pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
     prisms(&mut mesh, &[-0.30, 0.30], &[0.02 + swing, 0.02 - swing], 0.72 + bob, 1.05 + bob, 0.06, skin, side);
     // glutes: stepped boxes per side, sunk into the pelvis. A gap at x = 0 is
     // the cleft. Lower boxes taper into the thighs. Nothing else is added in front.
-    prisms(&mut mesh, &[-0.06, 0.06], &[0.18, 0.18], 0.60 + bob, 0.73 + bob, 0.08, scale(skin, 1.05), scale(skin, 1.00));
-    prisms(&mut mesh, &[-0.07, 0.07], &[0.17, 0.17], 0.52 + bob, 0.68 + bob, 0.09, scale(skin, 1.02), scale(skin, 0.96));
-    prisms(&mut mesh, &[-0.065, 0.065], &[0.12, 0.12], 0.46 + bob, 0.56 + bob, 0.07, scale(skin, 0.93), scale(skin, 0.88));
+    prisms(&mut mesh, &[-0.05, 0.05], &[0.16, 0.16], 0.60 + bob, 0.73 + bob, 0.065, scale(skin, 1.05), scale(skin, 1.00));
+    prisms(&mut mesh, &[-0.055, 0.055], &[0.155, 0.155], 0.52 + bob, 0.68 + bob, 0.07, scale(skin, 1.02), scale(skin, 0.96));
+    prisms(&mut mesh, &[-0.05, 0.05], &[0.12, 0.12], 0.46 + bob, 0.56 + bob, 0.055, scale(skin, 0.93), scale(skin, 0.88));
     prisms(&mut mesh, &[0.0], &[0.12], 0.52 + bob, 0.70 + bob, 0.035, scale(skin, 0.86), scale(skin, 0.84));
     mesh
 }
