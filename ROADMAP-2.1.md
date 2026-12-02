@@ -69,12 +69,12 @@ Legend: `[x]` done, `[~]` in progress, `[ ]` not started.
 - [x] Survival: food drains while walking, hunger hurts, eating heals, food above 16 regenerates health
 - [x] Doors (two cells, right-click opens), ladders and vines climb, beds set the waking spot and skip dusk, chests store 27 slots
 - [x] Fishing (rod, wait, bite window, reel) and farming (hoe, seeds, four growth stages, harvest)
-- [x] Creatures wander (woolhops, pebblebeaks, mossbacks, islekits, fairies, sky jellies). Gloomlings fade when the tide is light
+- [x] Creature behaviour from entities.py: shy radii, hostile dusk chase, gloomlings fade in the light, fliers cruise above the cloud sea
 - [x] Glimmer motes, waystone cost 1, Tidewell gifts at 2–4 (Mote Sense through Brightwake)
 - [x] Spires (a full offering ring wakes the spire: Glide, then Updraft, then Tidecall on T) and the Path
 - [x] Tides (Lighttide / Dusktide colours and names from tide.py; gloomlings follow dusk)
 - [x] Lesson island ("Learn to play") uses the 1.4.6 land, path, stations and showpieces (plaza, clocktower, bazaar, hall, conservatory, monument, bounce park, observatory, grove, follies, maze, windmill, castle, gallery)
-- [ ] The 1.4.6 showpiece builds and the friendly cast on that island
+- [x] The 1.4.6 showpiece builds and the friendly cast (Willow through Lumen, plus the peaceful lesson creatures)
 - [x] Commands (`/give`, `/fly`, `/dreamer`, `/tide`) and Dreamer mode
 
 ## Shell

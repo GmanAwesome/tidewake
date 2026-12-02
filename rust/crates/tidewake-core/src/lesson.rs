@@ -8,6 +8,7 @@ use crate::config::CHUNK;
 use crate::hex::{hex_distance, hex_line, DIRS};
 use crate::materials::{id_named, id};
 use crate::showpieces::{self, SURF};
+pub use crate::showpieces::SURF as SURFACE;
 
 const BOT: i32 = 42;
 
@@ -369,6 +370,46 @@ fn bridge(chunk: &mut Chunk) {
     paint(chunk, 8, -48, SURF + 2, mat("sky_crystal_lamp"));
     paint(chunk, 8, -38, SURF, plank);
     paint(chunk, 8, -48, SURF, plank);
+}
+
+/// The eight guides from `tutorial.NPCS`, with the first thing each one says.
+pub fn guides() -> [(&'static str, &'static str, i64, i64); 8] {
+    [
+        ("Willow", "Welcome. Walk with W A S D, look with the mouse, and follow the tiled path.", 6, 2),
+        ("Bram", "Hold left click on a tree to gather wood. Stone needs a pick.", 34, -8),
+        ("Tess", "Press C to craft. Heartwood becomes planks, and planks become a bench.", 58, 8),
+        ("Cole", "Right-click the kiln. Fuel goes underneath, and what you cook goes on the left.", 60, 32),
+        ("Mira", "Right-click to place a block. A door needs two empty cells, then right-click to open it.", 38, 52),
+        ("Finn", "Take the fishing rod. Right-click the pool, wait for the dip, then reel.", 6, 54),
+        ("Sela", "A hoe tills turf or loam. Plant the seeds, then wait. A pool nearby helps.", -26, 38),
+        ("Lumen", "Walk into a mote to catch Glimmer. A waystone costs 1. The Tidewell spends 2 to 4.", 6, -32),
+    ]
+}
+
+/// Peaceful lesson creatures from `tutorial_builds.MOBS`: kind, q, r, hover layers, tether.
+pub fn cast() -> [(&'static str, i64, i64, f64, f64); 20] {
+    [
+        ("woolhop", 2, 30, 0.0, 8.0),
+        ("woolhop", 6, 28, 0.0, 8.0),
+        ("woolhop", 18, 40, 0.0, 8.0),
+        ("woolhop", -8, 30, 0.0, 8.0),
+        ("mossturtle", 18, 12, 0.0, 6.0),
+        ("mossturtle", 10, 18, 0.0, 6.0),
+        ("islekit", 20, 62, 0.0, 7.0),
+        ("islekit", 28, 66, 0.0, 7.0),
+        ("islekit", 24, 58, 0.0, 7.0),
+        ("crystalbeetle", 40, 20, 0.0, 6.0),
+        ("crystalbeetle", 50, 30, 0.0, 6.0),
+        ("crystalbeetle", 44, 32, 0.0, 6.0),
+        ("pebblebeak", 14, 52, 0.0, 6.0),
+        ("pebblebeak", 2, 58, 0.0, 6.0),
+        ("skyjelly", 26, 4, 10.0, 10.0),
+        ("skyjelly", 32, 10, 14.0, 10.0),
+        ("skyjelly", 18, 30, 12.0, 10.0),
+        ("fairy", 10, 34, 3.0, 5.0),
+        ("fairy", 8, 32, 4.0, 5.0),
+        ("cloudray", 30, 20, 30.0, 18.0),
+    ]
 }
 
 pub fn spawn() -> (f64, f64, f64) {

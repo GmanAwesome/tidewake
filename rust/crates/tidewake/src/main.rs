@@ -335,22 +335,40 @@ impl Game {
             self.tick_cast(dt);
             let _ = path::poll(&mut self.save.stats);
             self.sync_cam();
-            let dusk = ((self.time / 720.0) * std::f32::consts::TAU).sin().mul_add(0.5, 0.5);
-            for mob in &mut self.mobs {
-                let py = self.player.y;
-                mob.update(dt, self.player.x, self.player.z, dusk);
-                mob.y = py;
+            let dusk = tide::atmosphere(self.time).dusk;
+            let (px, py, pz) = (self.player.x, self.player.y, self.player.z);
+            let mut mobs = std::mem::take(&mut self.mobs);
+            for mob in &mut mobs {
+                mob.update(dt, self, px, py, pz, dusk, self.tutorial);
             }
+            self.mobs = mobs;
         }
         if self.screen == Screen::Play && !self.mobs_ready {
             self.mobs_ready = true;
             let (x, y, z) = (self.player.x, self.player.y, self.player.z);
-            for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
-                let ang = i as f64 * 1.05;
-                self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
+            if self.tutorial {
+                for (name, line, q, r) in lesson::guides() {
+                    let (gx, gz) = tidewake_core::hex::center(q, r);
+                    let gy = (lesson::SURFACE as f64 + 1.0) * LAYER;
+                    self.mobs.push(Mob::guide(name, line, gx, gy, gz));
+                }
+                for (kind, q, r, hover, tether) in lesson::cast() {
+                    let (mx, mz) = tidewake_core::hex::center(q, r);
+                    let my = (lesson::SURFACE as f64 + 1.0 + hover) * LAYER;
+                    let mut mob = Mob::new(kind, mx, my, mz, 0.2);
+                    mob.tether = Some(tether);
+                    mob.home = (mx, my, mz);
+                    mob.cruise_y = my;
+                    self.mobs.push(mob);
+                }
+            } else {
+                for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
+                    let ang = i as f64 * 1.05;
+                    self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
+                }
+                self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
+                self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
             }
-            self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
-            self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
             self.motes.clear();
             for i in 0..10 {
                 let ang = i as f64 * 0.9;
@@ -874,6 +892,16 @@ impl Game {
         }
     }
 
+    fn nearest_guide(&self) -> Option<String> {
+        let (px, pz) = (self.player.x, self.player.z);
+        self.mobs.iter().filter_map(|m| {
+            let line = m.line?;
+            let name = m.name?;
+            let d = (m.x - px).hypot(m.z - pz);
+            (d < 4.5).then(|| (d, format!("{name}: {line}")))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, s)| s)
+    }
+
     fn panel_line(&self) -> Option<String> {
         match self.panel? {
             Panel::Kiln(i) => {
@@ -927,6 +955,7 @@ impl Game {
         let paper = [0.95, 0.92, 0.86, 1.0];
         let accent = [0.36, 0.28, 0.55, 1.0];
         let panel = self.panel_line();
+        let talk = self.nearest_guide();
         {
             let mut ui = Writer { fonts: &mut self.fonts, verts: &mut verts, w: fw, h: fh };
             let bw = 280.0;
@@ -1043,6 +1072,9 @@ impl Game {
                     }
                     if let Some(cmd) = &self.command {
                         ui.text(1, &format!("/{cmd}"), 16.0, fh - 40.0, 16.0, ink, false);
+                    }
+                    if let Some(line) = talk.as_deref() {
+                        ui.text(1, line, 16.0, 136.0, 15.0, [1.0, 0.95, 0.8, 1.0], false);
                     }
                     if self.journal {
                         for (i, line) in path::lines(&self.save.stats).iter().take(8).enumerate() {
