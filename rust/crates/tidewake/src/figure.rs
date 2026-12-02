@@ -83,8 +83,8 @@ pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
 /// Move the figure so its feet sit on the player and its face (-z) looks along `yaw`.
 /// Vertices come out camera-relative, matching the terrain shader with a zero offset.
 pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
-    // yaw 0 in this port looks along +z. The face is -z, so spin an extra half turn.
-    let ang = yaw + std::f32::consts::PI;
+    // yaw 0 looks along -z, which is the face. No extra half turn.
+    let ang = yaw;
     let (s, c) = (ang.sin(), ang.cos());
     let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
     for v in &mesh.verts {
@@ -171,7 +171,8 @@ fn cap(mesh: &mut CpuMesh, ring: &[[f32; 3]; 6], y: f32, up: bool, col: [f32; 3]
     for i in 0..6 {
         let a = i;
         let b = (i + 1) % 6;
-        let (a, b) = if up { (a, b) } else { (b, a) };
+        // Same winding as the terrain caps: upward faces are counter-clockwise from above.
+        let (a, b) = if up { (b, a) } else { (a, b) };
         tri(mesh, c, [ring[a][0], y, ring[a][2]], [ring[b][0], y, ring[b][2]], n, col, col, col);
     }
 }

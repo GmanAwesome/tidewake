@@ -21,6 +21,7 @@ pub struct Glyph {
 pub struct Fonts {
     title: Font,
     body: Font,
+    bold: Font,
     pub pixels: Vec<u8>,
     glyphs: HashMap<(u8, char), Glyph>,
     pen_x: u32,
@@ -42,11 +43,17 @@ impl Fonts {
             settings,
         )
         .expect("body font");
+        let bold = Font::from_bytes(
+            include_bytes!("../../../../assets/fonts/TidewakeBold.ttf") as &[u8],
+            settings,
+        )
+        .expect("bold font");
         let mut pixels = vec![0u8; (ATLAS * ATLAS) as usize];
         pixels[0] = 255; // 1×1 white texel for solid rectangles
         Self {
             title,
             body,
+            bold,
             pixels,
             glyphs: HashMap::new(),
             pen_x: 2,
@@ -57,7 +64,11 @@ impl Fonts {
     }
 
     fn font(&self, which: u8) -> &Font {
-        if which == 0 { &self.title } else { &self.body }
+        match which {
+            0 => &self.title,
+            2 => &self.bold,
+            _ => &self.body,
+        }
     }
 
     pub fn glyph(&mut self, which: u8, ch: char, px: f32) -> Glyph {
@@ -137,6 +148,38 @@ impl Writer<'_> {
         [x / self.w * 2.0 - 1.0, 1.0 - y / self.h * 2.0]
     }
 
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, col: [f32; 4]) {
+        let uv = 0.5 / ATLAS as f32;
+        let n = 12;
+        for i in 0..n {
+            let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+            let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
+            for p in [
+                self.clip(cx, cy),
+                self.clip(cx + a0.cos() * r, cy + a0.sin() * r),
+                self.clip(cx + a1.cos() * r, cy + a1.sin() * r),
+            ] {
+                self.verts.push(UiVert { pos: p, uv: [uv, uv], col });
+            }
+        }
+    }
+
+    pub fn hexagon(&mut self, cx: f32, cy: f32, r: f32, col: [f32; 4]) {
+        let uv = 0.5 / ATLAS as f32;
+        for i in 0..6 {
+            let a0 = i as f32 * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_6;
+            let a1 = a0 + std::f32::consts::FRAC_PI_3;
+            let tri = [
+                self.clip(cx, cy),
+                self.clip(cx + a0.cos() * r, cy + a0.sin() * r),
+                self.clip(cx + a1.cos() * r, cy + a1.sin() * r),
+            ];
+            for p in tri {
+                self.verts.push(UiVert { pos: p, uv: [uv, uv], col });
+            }
+        }
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [f32; 4]) {
         let uv = 0.5 / ATLAS as f32;
         self.quad(x, y, w, h, uv, uv, uv, uv, col);
@@ -171,6 +214,7 @@ impl Writer<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Button {
     pub x: f32,
     pub y: f32,

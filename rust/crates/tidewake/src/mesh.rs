@@ -89,6 +89,61 @@ pub fn cloud_sea(time: f32, cam: [f64; 3]) -> CpuMesh {
     CpuMesh { verts, idx }
 }
 
+struct Lamp {
+    x: f32,
+    y: f32,
+    z: f32,
+    rgb: [f32; 3],
+    e: f32,
+}
+
+fn collect_lamps(chunk: &Chunk) -> Vec<Lamp> {
+    let mut out = Vec::new();
+    let q0 = chunk.cq as i64 * CHUNK as i64;
+    let r0 = chunk.cr as i64 * CHUNK as i64;
+    let (ox, oz) = center(q0, r0);
+    for lq in 0..CHUNK as i32 {
+        for lr in 0..CHUNK as i32 {
+            let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
+            let dx = (cx - ox) as f32;
+            let dz = (cz - oz) as f32;
+            for y in 0..tidewake_core::config::LAYERS {
+                let id = chunk.get(lq, y, lr);
+                let mat = materials::get(id);
+                if mat.emit > 0.4 && out.len() < 48 {
+                    out.push(Lamp {
+                        x: dx,
+                        y: (y as f32 + 0.5) * LAYER as f32,
+                        z: dz,
+                        rgb: mat.top,
+                        e: mat.emit,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Self-glow plus nearby lamps. A lantern lights the faces around it.
+fn brighten(col: [f32; 3], emit: f32, p: [f32; 3], lamps: &[Lamp]) -> [f32; 3] {
+    let mut c = [col[0] + emit * 0.35, col[1] + emit * 0.28, col[2] + emit * 0.18];
+    for lamp in lamps {
+        let dx = p[0] - lamp.x;
+        let dy = p[1] - lamp.y;
+        let dz = p[2] - lamp.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if !(0.04..64.0).contains(&d2) {
+            continue;
+        }
+        let f = (1.0 - d2.sqrt() / 8.0).max(0.0).powi(2) * lamp.e;
+        c[0] += lamp.rgb[0] * f;
+        c[1] += lamp.rgb[1] * f;
+        c[2] += lamp.rgb[2] * f;
+    }
+    c
+}
+
 pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
     let mut verts = Vec::new();
     let mut idx = Vec::new();
@@ -97,6 +152,7 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
     let (ox, oz) = center(q0, r0);
     let corners = hex::corners();
     let layer = LAYER as f32;
+    let lamps = if lod { Vec::new() } else { collect_lamps(chunk) };
 
     for lq in 0..CHUNK {
         for lr in 0..CHUNK {
@@ -127,27 +183,30 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
                         continue;
                     }
                     let mat = materials::get(id);
+                    let yb = y as f32 * layer;
                     if mat.kind == materials::KIND_DECO {
-                        part(&mut verts, &mut idx, dx, dz, y as f32 * layer, layer, mat.top, id);
+                        let col = brighten(mat.top, mat.emit, [dx, yb + layer * 0.4, dz], &lamps);
+                        part(&mut verts, &mut idx, dx, dz, yb, layer, col, id);
                         continue;
                     }
                     let top_h = if mat.kind == materials::KIND_SLAB { 0.5 } else { 1.0 };
-                    let yb = y as f32 * layer;
                     let yt = yb + top_h * layer;
+                    let top_c = brighten(mat.top, mat.emit, [dx, yt, dz], &lamps);
+                    let side_c = brighten(mat.side, mat.emit * 0.6, [dx, (yb + yt) * 0.5, dz], &lamps);
                     let up = neighbors(lq, y + 1, lr);
                     let dn = neighbors(lq, y - 1, lr);
                     if top_h < 1.0 || !hides_face(up, id) {
-                        cap(&mut verts, &mut idx, &corners, dx, dz, yt, true, mat.top, id, 0.0);
+                        cap(&mut verts, &mut idx, &corners, dx, dz, yt, true, top_c, id, 0.0);
                     }
                     if !hides_face(dn, id) {
-                        cap(&mut verts, &mut idx, &corners, dx, dz, yb, false, mat.side, id, 1.0);
+                        cap(&mut verts, &mut idx, &corners, dx, dz, yb, false, side_c, id, 1.0);
                     }
                     for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
                         let nid = neighbors(lq + dq, y, lr + dr);
                         if top_h >= 1.0 && hides_face(nid, id) {
                             continue;
                         }
-                        side(&mut verts, &mut idx, &corners, dx, dz, yb, yt, d, mat.side, id);
+                        side(&mut verts, &mut idx, &corners, dx, dz, yb, yt, d, side_c, id);
                     }
                 }
             }
@@ -194,6 +253,46 @@ fn prism(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], d
     }
 }
 
+#[cfg(test)]
+mod winding {
+    use super::*;
+
+    fn cross_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        e1[2] * e2[0] - e1[0] * e2[2]
+    }
+
+    #[test]
+    fn top_and_side_triangles_face_outward() {
+        let corners = hex::corners();
+        let p = |i: usize, y: f32| [corners[i].0 as f32, y, corners[i].1 as f32];
+        // cap() walks corners backwards for the top: (0, 5, 4).
+        let a = p(0, 1.0);
+        let b = p(5, 1.0);
+        let c = p(4, 1.0);
+        let e1 = [b[0] - a[0], 0.0, b[2] - a[2]];
+        let e2 = [c[0] - a[0], 0.0, c[2] - a[2]];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        assert!(ny > 0.0, "top fan is CCW from above, ny {ny}");
+
+        // side() quad [bottom d, top d, top d+1, bottom d+1], first tri 0,1,2
+        let d = 0usize;
+        let i1 = 1usize;
+        let ba = p(d, 0.0);
+        let ta = p(d, 1.0);
+        let tb = p(i1, 1.0);
+        let e1 = [ta[0] - ba[0], ta[1] - ba[1], ta[2] - ba[2]];
+        let e2 = [tb[0] - ba[0], tb[1] - ba[1], tb[2] - ba[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let mid_x = (corners[d].0 + corners[i1].0) as f32 * 0.5;
+        let mid_z = (corners[d].1 + corners[i1].1) as f32 * 0.5;
+        assert!(nx * mid_x + nz * mid_z > 0.0, "side faces out ({nx}, {nz}) vs ({mid_x}, {mid_z})");
+        let _ = cross_y;
+    }
+}
+
 fn hex_uv(dx: f32, dz: f32) -> [f32; 2] {
     [0.5 + dx / 1.7320508, 0.5 + dz * 0.5]
 }
@@ -208,7 +307,9 @@ fn cap(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], dx:
         p[i] = [dx + ox, y, dz + oz];
         uv[i] = hex_uv(ox, oz);
     }
-    let order = if up { [0, 1, 2, 3, 4, 5] } else { [0, 5, 4, 3, 2, 1] };
+    // Corners increase clockwise when seen from above, so the upward cap
+    // walks them backwards. wgpu culls clockwise faces.
+    let order = if up { [0, 5, 4, 3, 2, 1] } else { [0, 1, 2, 3, 4, 5] };
     let b = verts.len() as u32;
     for i in order {
         verts.push(Vert { pos: p[i], nrm: n, col, uv: uv[i], tex: [mat as f32, side_flag] });

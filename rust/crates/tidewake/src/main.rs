@@ -1,4 +1,9 @@
 //! Tidewake 2.1. Fly a generated v6 sky: hex islands, fog, near and far meshes.
+//!
+//! Release builds on Windows are a windowed app: double-clicking Tidewake.exe
+//! does not open a console. Panics are written to tidewake-error.log.
+
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod figure;
 mod gpu;
@@ -10,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
 use tidewake_core::config::{CHUNK, FOV_DEG, LAYER, REACH, VERSION};
@@ -29,7 +34,7 @@ use tidewake_core::path;
 use tidewake_core::settings::Settings;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -47,7 +52,11 @@ struct Keys {
     s: bool,
     d: bool,
     up: bool,
+    /// C, and Shift while flying: move down.
     down: bool,
+    /// Shift: crouch on the ground. Also stops a right-click from using a block.
+    crouch: bool,
+    /// Ctrl: sprint.
     fast: bool,
     mine: bool,
     place: bool,
@@ -77,6 +86,8 @@ enum Screen {
     Loading,
     Play,
     Pause,
+    Journal,
+    Backpack,
 }
 
 struct Game {
@@ -120,8 +131,18 @@ struct Game {
     slider: usize,
     cast: Option<fish::Cast>,
     command: Option<String>,
-    journal: bool,
+    menu_from: Screen,
+    journal_tab: usize,
+    look_sens: f32,
+    invert_y: bool,
     crops: Vec<(i64, i64, i32, f32)>,
+    /// Title and menus show a live generated sky behind the buttons.
+    menu_world: bool,
+    load_frac: f32,
+    /// F4. Flying (F) is only available once this is on, matching 1.4.6.
+    dev: bool,
+    show_debug: bool,
+    hide_hud: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +187,7 @@ impl Game {
         let mut game = Self {
             gen: Generator::new(7, Settings::default()),
             cam: Cam { x: 0.0, y: 40.0, z: 0.0, yaw: 0.4, pitch: 0.0 },
-            keys: Keys { w: false, a: false, s: false, d: false, up: false, down: false, fast: false, mine: false, place: false },
+            keys: Keys { w: false, a: false, s: false, d: false, up: false, down: false, crouch: false, fast: false, mine: false, place: false },
             grabbed: false,
             chunks: HashMap::new(),
             last: Instant::now(),
@@ -203,13 +224,35 @@ impl Game {
             slider: 0,
             cast: None,
             command: None,
-            journal: false,
+            menu_from: Screen::Title,
+            journal_tab: 0,
+            look_sens: 1.0,
+            invert_y: false,
             crops: Vec::new(),
+            menu_world: false,
+            load_frac: 0.0,
+            dev: false,
+            show_debug: false,
+            hide_hud: false,
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
             Some("sky") => game.begin(false, 7),
+            _ => {
+                game.music = music::Music::menu();
+            }
+        }
+        match std::env::var("TIDEWAKE_SCREEN").ok().as_deref() {
+            Some("skies") => {
+                game.listed = save::list(&save::skies_dir());
+                game.screen = Screen::Skies;
+            }
+            Some("settings") => game.screen = Screen::Settings,
+            Some("newsky") => game.screen = Screen::NewSky,
             _ => {}
+        }
+        if std::env::var("TIDEWAKE_VIEW").ok().as_deref() == Some("third") {
+            game.cam_view = 1;
         }
         game
     }
@@ -217,6 +260,8 @@ impl Game {
     fn begin(&mut self, tutorial: bool, seed: i64) {
         self.tutorial = tutorial;
         self.chunks.clear();
+        self.menu_world = false;
+        self.load_frac = 0.0;
         self.load_err = None;
         self.screen = Screen::Loading;
         if tutorial {
@@ -237,9 +282,7 @@ impl Game {
         self.spawn = (self.player.x, self.player.y, self.player.z);
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
-        if self.music.is_none() {
-            self.music = music::Music::start();
-        }
+        self.music = music::Music::start();
         self.sync_cam();
     }
 
@@ -287,17 +330,26 @@ impl Game {
     }
 
     fn step(&mut self, gpu: &Gpu, dt: f32) {
-        if self.screen != Screen::Play && self.screen != Screen::Loading {
+        let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
+        if menu {
+            self.ensure_menu_world();
+            self.time += dt;
+            self.cam.yaw += dt * 0.12;
+            self.player.yaw = self.cam.yaw;
+        } else if !matches!(self.screen, Screen::Play | Screen::Loading | Screen::Pause | Screen::Journal | Screen::Backpack) {
             return;
+        } else {
+            self.time += dt;
         }
-        self.time += dt;
+        if !menu {
         if self.screen == Screen::Play && self.load_err.is_none() {
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
             let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
             let jump_pressed = self.jump_edge;
             self.jump_edge = false;
             let mut player = self.player.clone();
-            player.update(self, dt, fwd, strafe, self.keys.up, jump_pressed, self.keys.down, self.keys.fast);
+            let down = self.keys.down || (self.keys.crouch && self.player.drifting);
+            player.update(self, dt, fwd, strafe, self.keys.up, jump_pressed, down, self.keys.fast, self.keys.crouch);
             self.player = player;
             if !self.player.drifting {
                 let moving = self.player.vx.abs() + self.player.vz.abs() > 0.2;
@@ -407,6 +459,7 @@ impl Game {
                 }
             });
         }
+        }
 
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let mut want = Vec::new();
@@ -480,11 +533,30 @@ impl Game {
         }
         if self.screen == Screen::Loading && self.load_err.is_none() {
             let ready = self.chunks.keys().filter(|(a, b)| (a - cq).abs().max((b - cr).abs()) <= 1).count();
-            if ready >= 9 {
+            self.load_frac = (ready as f32 / 9.0).clamp(0.0, 1.0);
+            if ready >= 9 && std::env::var("TIDEWAKE_HOLD").ok().as_deref() != Some("loading") {
+                self.load_frac = 1.0;
                 self.screen = Screen::Play;
                 log::info!("sky ready, walking");
             }
         }
+    }
+
+    fn ensure_menu_world(&mut self) {
+        if self.menu_world {
+            return;
+        }
+        self.menu_world = true;
+        self.chunks.clear();
+        self.gen = Generator::new(11, self.settings);
+        let (x, _y, z) = chunk::find_spawn(&self.gen);
+        let (q, r) = cell_at(x, z);
+        let col = self.gen.sample(q, r);
+        let feet = (col.top as f64 + 1.0) * LAYER + 8.0;
+        self.player = Player::at_feet(x, feet, z);
+        self.player.pitch = -0.35;
+        self.sync_cam();
+        self.cam.y += 6.0;
     }
 
     fn make_chunk(&mut self, cq: i32, cr: i32) -> Chunk {
@@ -587,7 +659,7 @@ impl Game {
         if self.try_tool() {
             return;
         }
-        if !self.keys.down {
+        if !self.keys.crouch {
             if let Some((q, r, y)) = hit {
                 let mat = self.get(q, r, y);
                 if self.use_block(q, r, y, mat) {
@@ -950,136 +1022,292 @@ impl Game {
         let mut verts = Vec::new();
         let clicked = self.clicked;
         let (mx, my) = (self.mouse[0], self.mouse[1]);
-        let ink = [0.96, 0.94, 0.90, 1.0];
-        let muted = [0.82, 0.78, 0.90, 1.0];
-        let paper = [0.95, 0.92, 0.86, 1.0];
-        let accent = [0.36, 0.28, 0.55, 1.0];
+        let ink = [0.24, 0.22, 0.34, 1.0];
+        let muted = [0.50, 0.47, 0.60, 1.0];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let peach = [0.98, 0.64, 0.54, 1.0];
         let panel = self.panel_line();
         let talk = self.nearest_guide();
         {
             let mut ui = Writer { fonts: &mut self.fonts, verts: &mut verts, w: fw, h: fh };
-            let bw = 280.0;
-            let bh = 46.0;
-            let bx = (fw - bw) * 0.5;
             match self.screen {
                 Screen::Title => {
-                    ui.text(0, "Tidewake", fw * 0.5, fh * 0.28, 72.0, [1.0, 0.97, 0.90, 1.0], true);
-                    ui.text(1, "a sky of floating hexagon islands", fw * 0.5, fh * 0.36, 20.0, muted, true);
-                    let labels = ["Learn to play", "My Skies", "Settings"];
-                    for (i, label) in labels.iter().enumerate() {
-                        let y = fh * 0.46 + i as f32 * 58.0;
-                        let b = Button { x: bx, y, w: bw, h: bh };
-                        ui.rect(b.x, b.y, b.w, b.h, if i == 0 { [0.55, 0.42, 0.22, 1.0] } else { accent });
-                        ui.text(1, label, fw * 0.5, y + 32.0, 22.0, paper, true);
-                        if clicked && b.hit(mx, my) {
-                            // recorded below; the borrow of ui ends first
-                            let _ = i;
-                        }
+                    let cx = fw * 0.5;
+                    let ly = fh * 0.68;
+                    let crest_y = from_bottom(fh, ly + 58.0, 0.0);
+                    let word_y = from_bottom(fh, ly, 0.0);
+                    let colors = [
+                        [0.80, 0.72, 0.62, 0.96],
+                        [0.42, 0.70, 0.95, 0.96],
+                        [1.00, 0.84, 0.45, 0.96],
+                        [0.52, 0.82, 0.48, 0.96],
+                    ];
+                    for k in 0..3 {
+                        let phase = (self.time * 0.28 + k as f32 / 3.0).fract();
+                        let rad = 22.0 + 70.0 * phase;
+                        let a = (0.5 * (1.0 - phase).powf(1.2)).max(0.0);
+                        ui.hexagon(cx, from_bottom(fh, ly + 10.0, 0.0), rad, [0.98, 0.90, 0.72, a]);
                     }
-                    ui.text(1, "Tidewake 2.1", 24.0, fh - 28.0, 16.0, muted, false);
+                    for i in 0..6 {
+                        let ang = i as f32 * std::f32::consts::TAU / 6.0;
+                        let pulse = 1.0 + 0.08 * (self.time * 1.6 + i as f32 * 0.9).sin();
+                        let bob = (self.time * 1.25 + i as f32).sin() * 2.4;
+                        ui.hexagon(cx + ang.cos() * 20.0, crest_y + ang.sin() * 20.0 - bob, 11.0 * pulse, colors[i % 4]);
+                    }
+                    ui.hexagon(cx, crest_y, 12.0 * (1.0 + 0.06 * (self.time * 2.0).sin()), [1.0, 1.0, 1.0, 0.95]);
+                    ui.text(0, "Tidewake", cx, word_y, 64.0, white, true);
+                    let lw = 160.0 * (0.72 + 0.08 * (self.time * 1.1).sin());
+                    ui.rect(cx - lw * 0.5, from_bottom(fh, ly - 36.0, 2.2), lw, 2.2, [0.98, 0.86, 0.62, 0.85]);
+                    ui.text(1, "a cozy sky of hexagons, tides and sleeping spires", cx, from_bottom(fh, ly - 58.0, 0.0), 16.0, [1.0, 1.0, 1.0, 0.88], true);
+                    let labels = ["Wander", "Learn to play", "Settings", "How to play", "Leave"];
+                    for (i, (label, b)) in labels.iter().zip(title_buttons(fw, fh)).enumerate() {
+                        pill(&mut ui, b, label, i == 0);
+                    }
+                    ui.text(1, "The clouds remember everything.", cx, from_bottom(fh, 22.0, 0.0), 14.0, [1.0, 1.0, 1.0, 0.86], true);
+                    ui.text(2, "Tidewake 2.1", 16.0, from_bottom(fh, 8.0, 0.0), 13.0, [1.0, 1.0, 1.0, 0.72], false);
                 }
                 Screen::Skies => {
-                    ui.rect(fw * 0.2, fh * 0.16, fw * 0.6, fh * 0.68, [0.12, 0.09, 0.18, 0.92]);
-                    ui.text(0, "My Skies", fw * 0.5, fh * 0.24, 40.0, ink, true);
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.25]);
+                    let chrome = skies_chrome(fw, fh);
+                    paper_panel(&mut ui, chrome.panel);
+                    ui.text(0, "Your Skies", fw * 0.5, chrome.panel.y + 48.0, 32.0, ink, true);
+                    ui.text(1, "Each sky is its own endless archipelago.", fw * 0.5, chrome.panel.y + 78.0, 14.0, muted, true);
                     if self.listed.is_empty() {
-                        ui.text(1, "No skies yet. The lesson has its own button.", fw * 0.5, fh * 0.34, 18.0, muted, true);
+                        ui.text(1, "No skies yet. Dream one up!", fw * 0.5, chrome.panel.y + chrome.panel.h * 0.46, 16.0, muted, true);
                     } else {
-                        ui.text(1, "Click a sky to return to it.", fw * 0.5, fh * 0.34, 18.0, muted, true);
-                        for (i, name) in self.listed.iter().take(6).enumerate() {
-                            let y = fh * 0.40 + i as f32 * 32.0;
-                            ui.text(1, name, fw * 0.5, y, 18.0, ink, true);
+                        for (name, b) in self.listed.iter().take(6).zip(chrome.rows) {
+                            ui.rect(b.x, b.y, b.w, b.h, [1.0, 1.0, 1.0, 1.0]);
+                            ui.hexagon(b.x + 28.0, b.y + b.h * 0.5, 14.0, [0.80, 0.84, 0.96, 1.0]);
+                            ui.text(2, name, b.x + 56.0, b.y + b.h * 0.62, 16.0, ink, false);
                         }
                     }
-                    ui.rect(bx, fh * 0.48, bw, bh, accent);
-                    ui.text(1, "New Sky", fw * 0.5, fh * 0.48 + 32.0, 22.0, paper, true);
-                    ui.rect(bx, fh * 0.60, bw, bh, accent);
-                    ui.text(1, "Back", fw * 0.5, fh * 0.60 + 32.0, 22.0, paper, true);
+                    let labels = ["Enter", "New Sky", "Rename", "Let go", "Back"];
+                    for (i, (label, b)) in labels.iter().zip(chrome.actions).enumerate() {
+                        pill(&mut ui, b, label, i == 0);
+                    }
                 }
                 Screen::NewSky => {
-                    ui.rect(fw * 0.2, fh * 0.18, fw * 0.6, fh * 0.6, [0.12, 0.09, 0.18, 0.92]);
-                    ui.text(0, "New Sky", fw * 0.5, fh * 0.28, 40.0, ink, true);
-                    ui.text(1, "Type a seed. Arrows change the sky sliders.", fw * 0.5, fh * 0.34, 16.0, muted, true);
-                    let key = tidewake_core::settings::KEYS[self.slider % 12];
-                    ui.text(1, &format!("{key} {}", self.settings.get(key)), fw * 0.5, fh * 0.40, 16.0, ink, true);
-                    let shown = if self.seed_text.is_empty() { "seed".to_string() } else { self.seed_text.clone() };
-                    ui.rect(bx, fh * 0.44, bw, bh, [0.08, 0.06, 0.12, 1.0]);
-                    ui.text(1, &shown, fw * 0.5, fh * 0.44 + 32.0, 22.0, ink, true);
-                    ui.rect(bx, fh * 0.55, bw, bh, [0.55, 0.42, 0.22, 1.0]);
-                    ui.text(1, "Dream", fw * 0.5, fh * 0.55 + 32.0, 22.0, paper, true);
-                    ui.rect(bx, fh * 0.66, bw, bh, accent);
-                    ui.text(1, "Back", fw * 0.5, fh * 0.66 + 32.0, 22.0, paper, true);
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.25]);
+                    let (panel, dream, back) = newsky_chrome(fw, fh);
+                    paper_panel(&mut ui, panel);
+                    ui.text(0, "Dream a New Sky", panel.x + 28.0, panel.y + 42.0, 32.0, ink, false);
+                    ui.text(1, "Name", panel.x + 28.0, panel.y + 88.0, 12.0, muted, false);
+                    ui.rect(panel.x + 28.0, panel.y + 96.0, panel.w * 0.28, 36.0, white);
+                    ui.text(1, "My Sky", panel.x + 40.0, panel.y + 120.0, 16.0, ink, false);
+                    ui.text(1, "Seed (or empty for a surprise)", panel.x + panel.w * 0.34, panel.y + 88.0, 12.0, muted, false);
+                    ui.rect(panel.x + panel.w * 0.34, panel.y + 96.0, panel.w * 0.28, 36.0, [1.0, 1.0, 1.0, 1.0]);
+                    let shown = if self.seed_text.is_empty() { "surprise me".to_string() } else { self.seed_text.clone() };
+                    ui.text(1, &shown, panel.x + panel.w * 0.34 + 12.0, panel.y + 120.0, 16.0, ink, false);
+                    ui.text(2, "World shape", panel.x + 28.0, panel.y + 156.0, 14.0, ink, false);
+                    for i in 0..12 {
+                        let col = i % 2;
+                        let row = i / 2;
+                        let x = panel.x + 28.0 + col as f32 * (panel.w * 0.48);
+                        let y = panel.y + 176.0 + row as f32 * 42.0;
+                        let key = tidewake_core::settings::KEYS[i];
+                        let on = self.slider % 12 == i;
+                        ui.rect(x, y, panel.w * 0.44, 34.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [0.97, 0.95, 0.98, 1.0] });
+                        ui.text(1, &format!("{key}    {}", self.settings.get(key)), x + 10.0, y + 24.0, 13.0, ink, false);
+                    }
+                    ui.text(1, "Arrows pick a slider and change it. Enter dreams the sky.", panel.x + 28.0, panel.y + panel.h - 78.0, 13.0, muted, false);
+                    pill(&mut ui, dream, "Dream it", true);
+                    pill(&mut ui, back, "Back", false);
                 }
                 Screen::Settings => {
-                    ui.rect(fw * 0.2, fh * 0.18, fw * 0.6, fh * 0.64, [0.12, 0.09, 0.18, 0.92]);
-                    ui.text(0, "Settings", fw * 0.5, fh * 0.24, 40.0, ink, true);
-                    let key = tidewake_core::settings::KEYS[self.slider % 12];
-                    ui.text(1, &format!("{key}   {}", self.settings.get(key)), fw * 0.5, fh * 0.36, 22.0, ink, true);
-                    ui.text(1, "Up and down choose a slider. Left and right change it.", fw * 0.5, fh * 0.44, 16.0, muted, true);
-                    ui.rect(bx, fh * 0.62, bw, bh, accent);
-                    ui.text(1, "Back", fw * 0.5, fh * 0.62 + 32.0, 22.0, paper, true);
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.30]);
+                    let (panel, done) = settings_chrome(fw, fh);
+                    paper_panel(&mut ui, panel);
+                    ui.text(0, "Settings", fw * 0.5, panel.y + 48.0, 32.0, ink, true);
+                    let rows = [
+                        format!("Look speed    {:.0}%", self.look_sens * 100.0),
+                        format!("Invert look    {}", if self.invert_y { "on" } else { "off" }),
+                        format!("Music    {}", if self.music.is_some() { "on" } else { "off" }),
+                        "Cloud sea    on".to_string(),
+                    ];
+                    for (i, line) in rows.iter().enumerate() {
+                        let y = panel.y + 90.0 + i as f32 * 52.0;
+                        ui.rect(panel.x + 26.0, y, panel.w - 52.0, 42.0, [1.0, 1.0, 1.0, 0.9]);
+                        ui.text(1, line, panel.x + 42.0, y + 28.0, 16.0, ink, false);
+                    }
+                    ui.text(1, "Left and right change look speed. Click invert to flip it.", panel.x + 26.0, panel.y + panel.h - 90.0, 13.0, muted, false);
+                    pill(&mut ui, done, "Done", true);
                 }
                 Screen::Pause => {
-                    ui.rect(fw * 0.3, fh * 0.28, fw * 0.4, fh * 0.4, [0.12, 0.09, 0.18, 0.94]);
-                    ui.text(0, "Paused", fw * 0.5, fh * 0.36, 40.0, ink, true);
-                    ui.rect(bx, fh * 0.46, bw, bh, [0.55, 0.42, 0.22, 1.0]);
-                    ui.text(1, "Resume", fw * 0.5, fh * 0.46 + 32.0, 22.0, paper, true);
-                    ui.rect(bx, fh * 0.56, bw, bh, accent);
-                    ui.text(1, "Save and leave", fw * 0.5, fh * 0.56 + 32.0, 22.0, paper, true);
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.35]);
+                    ui.text(0, "Resting", fw * 0.5, from_bottom(fh, fh * 0.74, 0.0), 40.0, white, true);
+                    let mins = (self.save.stats.play / 60.0) as i32;
+                    ui.text(1, &format!("{}  ·  {} min wandered", self.save.name, mins), fw * 0.5, from_bottom(fh, fh * 0.74 - 40.0, 0.0), 14.0, [1.0, 1.0, 1.0, 0.9], true);
+                    let labels = ["Back to the sky", "Journal", "The Path", "Settings", "Save and leave"];
+                    for (i, (label, b)) in labels.iter().zip(rest_buttons(fw, fh)).enumerate() {
+                        pill(&mut ui, b, label, i == 0);
+                    }
+                }
+                Screen::Journal => {
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.35]);
+                    let panel = Button { x: (fw - (920.0_f32).min(fw - 30.0)) * 0.5, y: from_bottom(fh, (fh - (600.0_f32).min(fh - 30.0)) * 0.5, (600.0_f32).min(fh - 30.0)), w: (920.0_f32).min(fw - 30.0), h: (600.0_f32).min(fh - 30.0) };
+                    paper_panel(&mut ui, panel);
+                    ui.text(0, "Journal", panel.x + 30.0, panel.y + 48.0, 32.0, ink, false);
+                    let tabs = ["Basics", "Crafting", "Creatures", "Spires", "Controls"];
+                    for (i, name) in tabs.iter().enumerate() {
+                        let tw = 104.0;
+                        let tx = panel.x + panel.w - 30.0 - (tabs.len() - i) as f32 * (tw + 8.0);
+                        let b = Button { x: tx, y: panel.y + 22.0, w: tw, h: 36.0 };
+                        if i == self.journal_tab {
+                            ui.rect(b.x, b.y, b.w, b.h, peach);
+                            ui.text(2, name, b.x + b.w * 0.5, b.y + 24.0, 13.0, white, true);
+                        } else {
+                            pill(&mut ui, b, name, false);
+                        }
+                    }
+                    let body = journal_body(self.journal_tab);
+                    for (i, line) in body.iter().enumerate() {
+                        ui.text(1, line, panel.x + 34.0, panel.y + 100.0 + i as f32 * 22.0, 14.0, ink, false);
+                    }
+                    let close = Button { x: panel.x + panel.w - 170.0, y: panel.y + panel.h - 60.0, w: 140.0, h: 38.0 };
+                    pill(&mut ui, close, "Close", true);
+                }
+                Screen::Backpack => {
+                    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.35]);
+                    let pw = 640.0_f32.min(fw - 40.0);
+                    let ph = 420.0_f32.min(fh - 40.0);
+                    let panel = Button { x: (fw - pw) * 0.5, y: (fh - ph) * 0.5, w: pw, h: ph };
+                    paper_panel(&mut ui, panel);
+                    ui.text(0, "Backpack", panel.x + 26.0, panel.y + 42.0, 26.0, ink, false);
+                    ui.text(1, "Craft on the grid. Right-click uses or places. 1-9 picks a slot.", panel.x + 26.0, panel.y + 70.0, 13.0, muted, false);
+                    for i in 0..9 {
+                        let x = panel.x + 26.0 + (i % 9) as f32 * 64.0;
+                        let y = panel.y + 100.0;
+                        let on = i == self.save.selected;
+                        ui.rect(x, y, 56.0, 56.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [1.0, 1.0, 1.0, 0.7] });
+                        if let Some(s) = self.save.hotbar.get(i) {
+                            if s.count > 0 {
+                                let name = tidewake_core::craft::name_of(s.id);
+                                ui.text(1, &name.chars().take(8).collect::<String>(), x + 28.0, y + 24.0, 11.0, ink, true);
+                                ui.text(2, &format!("{}", s.count), x + 28.0, y + 44.0, 12.0, ink, true);
+                            }
+                        }
+                        ui.text(1, &format!("{}", i + 1), x + 6.0, y + 16.0, 10.0, muted, false);
+                    }
+                    ui.text(2, "Pocket craft", panel.x + 26.0, panel.y + 190.0, 14.0, ink, false);
+                    ui.text(1, "The first four slots are the 2x2 pocket. Right-click a bench for the full grid.", panel.x + 26.0, panel.y + 214.0, 13.0, muted, false);
+                    let close = Button { x: panel.x + panel.w - 170.0, y: panel.y + panel.h - 60.0, w: 140.0, h: 38.0 };
+                    pill(&mut ui, close, "Close", true);
                 }
                 Screen::Loading => {
-                    let msg = self.load_err.clone().unwrap_or_else(|| {
-                        format!("Dreaming…  {} chunks", self.chunks.len())
-                    });
-                    ui.text(0, if self.tutorial { "The Lesson" } else { "New Sky" }, fw * 0.5, fh * 0.40, 42.0, ink, true);
-                    ui.text(1, &msg, fw * 0.5, fh * 0.50, 20.0, muted, true);
-                    if self.load_err.is_some() {
-                        ui.text(1, "Esc returns to the title", fw * 0.5, fh * 0.58, 16.0, muted, true);
+                    ui.rect(0.0, 0.0, fw, fh, [0.95, 0.88, 0.86, 1.0]);
+                    ui.rect(0.0, 0.0, fw, fh * 0.5, [0.84, 0.82, 0.95, 0.55]);
+                    let colors = [
+                        [0.93, 0.45, 0.38, 1.0],
+                        [0.38, 0.62, 0.92, 1.0],
+                        [0.45, 0.78, 0.42, 1.0],
+                        [0.72, 0.52, 0.90, 1.0],
+                    ];
+                    let cx = fw * 0.5;
+                    let cy = fh * 0.42;
+                    for i in 0..7 {
+                        let a = i as f32 / 7.0 * std::f32::consts::TAU + self.time * 1.4;
+                        let on = (i as f32) / 7.0 < self.load_frac;
+                        let mut col = colors[i % 4];
+                        if !on {
+                            col[3] = 0.35;
+                        }
+                        ui.hexagon(cx + a.cos() * 46.0, cy + a.sin() * 46.0, 12.0, col);
+                    }
+                    let title = if self.tutorial { "The Lesson" } else { "New Sky" };
+                    ui.text(0, title, cx, fh * 0.58, 36.0, [0.18, 0.12, 0.28, 1.0], true);
+                    let bar_w = (fw * 0.36).max(220.0);
+                    let bar_x = (fw - bar_w) * 0.5;
+                    ui.rect(bar_x, fh * 0.64, bar_w, 16.0, [0.78, 0.74, 0.82, 1.0]);
+                    ui.rect(bar_x, fh * 0.64, bar_w * self.load_frac.clamp(0.0, 1.0), 16.0, [0.55, 0.42, 0.22, 1.0]);
+                    if let Some(err) = &self.load_err {
+                        ui.text(1, "This sky could not be built.", cx, fh * 0.72, 18.0, [0.70, 0.20, 0.24, 1.0], true);
+                        ui.text(1, err, cx, fh * 0.76, 15.0, [0.35, 0.30, 0.42, 1.0], true);
+                        ui.text(1, "Press Esc to go back to the title.", cx, fh * 0.82, 16.0, [0.18, 0.12, 0.28, 1.0], true);
+                    } else {
+                        let stage = LOAD_LINES[((self.time * 0.4) as usize) % LOAD_LINES.len()];
+                        let pct = (self.load_frac * 100.0).clamp(0.0, 100.0) as i32;
+                        ui.text(1, &format!("{stage}...  {pct}%"), cx, fh * 0.72, 18.0, [0.35, 0.30, 0.42, 1.0], true);
                     }
                 }
                 Screen::Play => {
-                    let (x, y, z) = self.player.eye_pos();
-                    let line = format!(
-                        "Tidewake {VERSION}   {:.0} fps   {:.0}, {:.0}, {:.0}   layer {:.0}   hp {:.0}   food {:.0}   {}{}",
-                        self.shown_fps,
-                        x,
-                        y,
-                        z,
-                        y / LAYER,
-                        self.save.health,
-                        self.save.food,
-                        self.save.selected_label(),
-                        if self.player.drifting { "   flying" } else { "" }
-                    );
-                    let tide_name = tide::atmosphere(self.time).name;
-                    let gift = self.glimmer.next_gift().unwrap_or("all gifts");
-                    ui.text(
-                        1,
-                        &format!("Glimmer {}   {}   G buys {gift}   motes {}", self.glimmer.motes, tide_name, self.motes.len()),
-                        16.0,
-                        70.0,
-                        14.0,
-                        muted,
-                        false,
-                    );
-                    ui.text(1, &line, 16.0, 28.0, 16.0, [1.0, 1.0, 1.0, 0.9], false);
-                    ui.text(1, "R eat   C craft   E use   F store   V take   Shift crouch   Esc leave", 16.0, 50.0, 14.0, muted, false);
-                    if let Some(line) = panel.as_deref() {
-                        ui.text(1, line, 16.0, 92.0, 15.0, [1.0, 0.95, 0.75, 1.0], false);
-                    }
-                    if self.cast.is_some() {
-                        let biting = self.cast.is_some_and(|c| c.t >= c.wait && c.t < c.wait + c.window);
-                        ui.text(1, if biting { "The bobber dips — press E" } else { "The line is out" }, 16.0, 114.0, 15.0, ink, false);
+                    ui.hexagon(fw * 0.5, fh * 0.5, 7.0, [1.0, 1.0, 1.0, 0.0]);
+                    ui.circle(fw * 0.5, fh * 0.5, 2.0, [1.0, 1.0, 1.0, 0.9]);
+                    if !self.hide_hud {
+                        let tide_name = tide::atmosphere(self.time).name;
+                        let size = 50.0;
+                        let gap = 6.0;
+                        let total = 9.0 * size + 8.0 * gap;
+                        let hx = fw * 0.5 - total * 0.5;
+                        let hy = from_bottom(fh, 14.0, size);
+                        ui.rect(hx - 8.0, hy - 8.0, total + 16.0, size + 16.0, [0.2, 0.15, 0.3, 0.30]);
+                        for k in 0..9 {
+                            let x = hx + k as f32 * (size + gap);
+                            let sel = k == self.save.selected;
+                            let y = hy - if sel { 4.0 } else { 0.0 };
+                            ui.rect(x, y, size, size, [1.0, 1.0, 1.0, if sel { 0.92 } else { 0.55 }]);
+                            if let Some(s) = self.save.hotbar.get(k) {
+                                if s.count > 0 {
+                                    let name = tidewake_core::craft::name_of(s.id);
+                                    ui.text(2, &name.chars().take(7).collect::<String>(), x + size * 0.5, y + 28.0, 11.0, ink, true);
+                                    ui.text(1, &format!("{}", s.count), x + size * 0.5, y + 42.0, 11.0, muted, true);
+                                }
+                            }
+                            ui.text(1, &format!("{}", k + 1), x + 6.0, y + 16.0, 10.0, [0.3, 0.25, 0.4, 0.7], false);
+                        }
+                        if let Some(label) = self.save.hotbar.get(self.save.selected).filter(|s| s.count > 0) {
+                            let name = tidewake_core::craft::name_of(label.id);
+                            ui.text(2, &name, fw * 0.5, hy - 18.0, 14.0, white, true);
+                        }
+                        let by = from_bottom(fh, 14.0 + size + 46.0, 0.0);
+                        for k in 0..10 {
+                            let x = hx + k as f32 * 20.0 + 8.0;
+                            let v = ((self.save.health - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
+                            ui.hexagon(x, by, 8.0, [0.3, 0.2, 0.3, 0.45]);
+                            if v > 0.0 {
+                                ui.hexagon(x, by, 7.0 * (0.55 + 0.45 * v), [1.0, 0.42, 0.52, 1.0]);
+                            }
+                        }
+                        for k in 0..10 {
+                            let x = hx + total - k as f32 * 20.0 - 8.0;
+                            let v = ((self.save.food - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
+                            ui.circle(x, by, 7.5, [0.3, 0.2, 0.3, 0.45]);
+                            if v > 0.0 {
+                                ui.circle(x, by, 6.5 * (0.55 + 0.45 * v), [1.0, 0.76, 0.40, 1.0]);
+                            }
+                        }
+                        let dx = 44.0;
+                        let dy = 44.0;
+                        ui.circle(dx, dy, 26.0, [0.2, 0.15, 0.3, 0.30]);
+                        let dusk = tide::dusk_amount(tide::phase_of(self.time));
+                        ui.circle(dx, dy, 22.0, if dusk < 0.5 { [0.98, 0.88, 0.62, 1.0] } else { [0.62, 0.58, 0.92, 1.0] });
+                        ui.text(2, tide_name, dx + 36.0, dy + 6.0, 14.0, white, false);
+                        ui.text(1, &format!("glimmer {}", self.glimmer.motes), dx + 36.0, dy + 24.0, 12.0, [1.0, 1.0, 1.0, 0.85], false);
+                        if !self.tutorial {
+                            let ww = 380.0;
+                            let wh = 26.0;
+                            ui.rect(fw * 0.5 - ww * 0.5, 12.0, ww, wh, [0.2, 0.15, 0.3, 0.28]);
+                            ui.text(1, "sleeping spires wait past the next island", fw * 0.5, 52.0, 12.0, [1.0, 1.0, 1.0, 0.85], true);
+                        }
+                        if self.time < 40.0 && !self.show_debug {
+                            ui.text(1, "Hold left click: mine   ·   Right click: place / use   ·   E backpack   ·   J journal   ·   F4 dev mode", 14.0, from_bottom(fh, 108.0, 0.0), 12.0, [1.0, 1.0, 1.0, 0.8], false);
+                        }
+                        if self.show_debug {
+                            let (x, y, z) = self.player.eye_pos();
+                            ui.text(1, &format!("{VERSION}  {:.0} fps  {:.0}, {:.0}, {:.0}  layer {:.0}", self.shown_fps, x, y, z, y / LAYER), 14.0, 78.0, 13.0, white, false);
+                        }
+                        if let Some(line) = panel.as_deref() {
+                            ui.text(2, line, fw * 0.5, fh * 0.5 - 48.0, 14.0, [1.0, 0.95, 0.75, 1.0], true);
+                        }
+                        if self.cast.is_some() {
+                            let biting = self.cast.is_some_and(|c| c.t >= c.wait && c.t < c.wait + c.window);
+                            ui.text(2, if biting { "A bite!  Right-click to reel" } else { "Waiting…  the bobber will dip" }, fw * 0.5, fh * 0.5 - 48.0, 14.0, white, true);
+                        }
+                        if let Some(line) = talk.as_deref() {
+                            ui.text(2, line, fw * 0.5, fh * 0.5 - 86.0, 14.0, white, true);
+                        }
                     }
                     if let Some(cmd) = &self.command {
-                        ui.text(1, &format!("/{cmd}"), 16.0, fh - 40.0, 16.0, ink, false);
-                    }
-                    if let Some(line) = talk.as_deref() {
-                        ui.text(1, line, 16.0, 136.0, 15.0, [1.0, 0.95, 0.8, 1.0], false);
-                    }
-                    if self.journal {
-                        for (i, line) in path::lines(&self.save.stats).iter().take(8).enumerate() {
-                            ui.text(1, line, 16.0, 140.0 + i as f32 * 18.0, 13.0, muted, false);
-                        }
+                        ui.text(1, &format!("/{cmd}"), 32.0, fh - 80.0, 16.0, ink, false);
                     }
                 }
             }
@@ -1092,60 +1320,99 @@ impl Game {
     }
 
     fn click_at(&mut self, mx: f32, my: f32, fw: f32, fh: f32) {
-        let bw = 280.0;
-        let bh = 46.0;
-        let bx = (fw - bw) * 0.5;
-        let hit = |i: usize| {
-            let y = fh * 0.46 + i as f32 * 58.0;
-            Button { x: bx, y, w: bw, h: bh }.hit(mx, my)
-        };
         match self.screen {
             Screen::Title => {
-                if hit(0) { self.begin(true, 1); }
-                else if hit(1) {
+                let buttons = title_buttons(fw, fh);
+                if buttons[0].hit(mx, my) {
                     self.listed = save::list(&save::skies_dir());
                     self.screen = Screen::Skies;
+                } else if buttons[1].hit(mx, my) {
+                    self.begin(true, 1);
+                } else if buttons[2].hit(mx, my) {
+                    self.menu_from = Screen::Title;
+                    self.screen = Screen::Settings;
+                } else if buttons[3].hit(mx, my) {
+                    self.menu_from = Screen::Title;
+                    self.journal_tab = 0;
+                    self.screen = Screen::Journal;
+                } else if buttons[4].hit(mx, my) {
+                    self.quit = true;
                 }
-                else if hit(2) { self.screen = Screen::Settings; }
             }
             Screen::Skies => {
+                let chrome = skies_chrome(fw, fh);
                 let mut hit_sky = None;
-                for (i, name) in self.listed.iter().take(6).enumerate() {
-                    let y = fh * 0.38 + i as f32 * 32.0;
-                    if (Button { x: bx, y, w: bw, h: 30.0 }).hit(mx, my) {
+                for (name, b) in self.listed.iter().take(6).zip(chrome.rows) {
+                    if b.hit(mx, my) {
                         hit_sky = Some(name.clone());
                     }
                 }
-                let neu = Button { x: bx, y: fh * 0.62, w: bw, h: bh };
-                let back = Button { x: bx, y: fh * 0.72, w: bw, h: bh };
                 if let Some(name) = hit_sky {
                     self.load_named(&name);
-                } else if neu.hit(mx, my) {
+                } else if chrome.actions[0].hit(mx, my) {
+                    if let Some(name) = self.listed.first() {
+                        let name = name.clone();
+                        self.load_named(&name);
+                    }
+                } else if chrome.actions[1].hit(mx, my) {
                     self.screen = Screen::NewSky;
                     self.seed_text.clear();
-                } else if back.hit(mx, my) {
+                } else if chrome.actions[4].hit(mx, my) {
                     self.screen = Screen::Title;
                 }
             }
             Screen::NewSky => {
-                let dream = Button { x: bx, y: fh * 0.55, w: bw, h: bh };
-                let back = Button { x: bx, y: fh * 0.66, w: bw, h: bh };
+                let (_, dream, back) = newsky_chrome(fw, fh);
                 if dream.hit(mx, my) { self.dream(); }
                 else if back.hit(mx, my) { self.screen = Screen::Skies; }
             }
             Screen::Settings => {
-                let back = Button { x: bx, y: fh * 0.62, w: bw, h: bh };
-                if back.hit(mx, my) { self.screen = Screen::Title; }
+                let (_, done) = settings_chrome(fw, fh);
+                let rows = settings_rows(fw, fh);
+                if rows[0].hit(mx, my) {
+                    self.look_sens = if self.look_sens > 1.4 { 0.6 } else { self.look_sens + 0.2 };
+                } else if rows[1].hit(mx, my) {
+                    self.invert_y = !self.invert_y;
+                } else if done.hit(mx, my) {
+                    self.screen = self.menu_from;
+                }
             }
             Screen::Pause => {
-                let resume = Button { x: bx, y: fh * 0.46, w: bw, h: bh };
-                let leave = Button { x: bx, y: fh * 0.56, w: bw, h: bh };
-                if resume.hit(mx, my) {
+                let b = rest_buttons(fw, fh);
+                if b[0].hit(mx, my) {
                     self.screen = Screen::Play;
-                } else if leave.hit(mx, my) {
+                } else if b[1].hit(mx, my) {
+                    self.menu_from = Screen::Pause;
+                    self.journal_tab = 0;
+                    self.screen = Screen::Journal;
+                } else if b[2].hit(mx, my) {
+                    self.menu_from = Screen::Pause;
+                    self.journal_tab = 3;
+                    self.screen = Screen::Journal;
+                } else if b[3].hit(mx, my) {
+                    self.menu_from = Screen::Pause;
+                    self.screen = Screen::Settings;
+                } else if b[4].hit(mx, my) {
                     self.write_save();
                     self.screen = Screen::Title;
+                    self.menu_world = false;
                     self.chunks.clear();
+                }
+            }
+            Screen::Journal => {
+                for (i, b) in journal_tabs(fw, fh).into_iter().enumerate() {
+                    if b.hit(mx, my) {
+                        self.journal_tab = i;
+                        return;
+                    }
+                }
+                if journal_close(fw, fh).hit(mx, my) {
+                    self.screen = self.menu_from;
+                }
+            }
+            Screen::Backpack => {
+                if backpack_close(fw, fh).hit(mx, my) {
+                    self.screen = Screen::Play;
                 }
             }
             _ => {}
@@ -1170,6 +1437,9 @@ impl Game {
         let (ex, ey, ez) = self.player.eye_pos();
         let yaw = self.player.yaw;
         let pitch = self.player.pitch;
+        if matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings) {
+            return (self.cam.x, self.cam.y, self.cam.z, self.cam.yaw, self.cam.pitch);
+        }
         if self.cam_view == 0 || self.screen != Screen::Play {
             return (ex, ey, ez, yaw, pitch);
         }
@@ -1198,7 +1468,7 @@ impl Game {
 
     fn draws(&self, gpu: &Gpu) -> Vec<&GpuMesh> {
         let aspect = gpu.aspect();
-        let proj = Mat4::perspective_rh(FOV_DEG.to_radians(), aspect, 0.08, 800.0);
+        let proj = wgpu_projection(FOV_DEG.to_radians(), aspect, 0.08, 800.0);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
@@ -1238,6 +1508,206 @@ impl Game {
     }
 }
 
+const LOAD_LINES: [&str; 5] = [
+    "Gathering clouds",
+    "Waking the wind",
+    "Sorting hexagons",
+    "Tuning the tides",
+    "Polishing crystals",
+];
+
+/// Python's GUI origin is the bottom-left. `bottom` is that y, `h` is the widget height.
+fn from_bottom(fh: f32, bottom: f32, h: f32) -> f32 {
+    fh - bottom - h
+}
+
+fn title_buttons(fw: f32, fh: f32) -> [Button; 5] {
+    let bw = 268.0;
+    let bh = 44.0;
+    let x = (fw - bw) * 0.5;
+    let y0 = fh * 0.34;
+    std::array::from_fn(|i| {
+        let bottom = y0 - i as f32 * 54.0;
+        Button { x, y: from_bottom(fh, bottom, bh), w: bw, h: bh }
+    })
+}
+
+struct SkiesChrome {
+    panel: Button,
+    rows: [Button; 6],
+    actions: [Button; 5],
+}
+
+fn skies_chrome(fw: f32, fh: f32) -> SkiesChrome {
+    let pw = (760.0_f32).min(fw - 40.0);
+    let ph = (560.0_f32).min(fh - 40.0);
+    let px = (fw - pw) * 0.5;
+    let py = (fh - ph) * 0.5;
+    let bw = (pw - 48.0 - 40.0) / 5.0;
+    let bh = 38.0;
+    let by = py + 24.0;
+    let actions = std::array::from_fn(|i| Button {
+        x: px + 24.0 + i as f32 * (bw + 10.0),
+        y: from_bottom(fh, by, bh),
+        w: bw,
+        h: bh,
+    });
+    let row_h = 52.0;
+    let rows = std::array::from_fn(|i| Button {
+        x: px + 24.0,
+        y: from_bottom(fh, py + ph - 110.0 - (i as f32 + 1.0) * row_h, row_h - 8.0),
+        w: pw - 48.0,
+        h: row_h - 8.0,
+    });
+    SkiesChrome {
+        panel: Button { x: px, y: from_bottom(fh, py, ph), w: pw, h: ph },
+        rows,
+        actions,
+    }
+}
+
+fn newsky_chrome(fw: f32, fh: f32) -> (Button, Button, Button) {
+    let pw = (1080.0_f32).min(fw - 24.0);
+    let ph = (680.0_f32).min(fh - 20.0);
+    let px = (fw - pw) * 0.5;
+    let py = (fh - ph) * 0.5;
+    let bw = (pw - 56.0 - 12.0) / 2.0;
+    let dream = Button { x: px + 28.0, y: from_bottom(fh, py + 26.0, 42.0), w: bw, h: 42.0 };
+    let back = Button { x: px + 28.0 + bw + 12.0, y: dream.y, w: bw, h: 42.0 };
+    (Button { x: px, y: from_bottom(fh, py, ph), w: pw, h: ph }, dream, back)
+}
+
+fn settings_chrome(fw: f32, fh: f32) -> (Button, Button) {
+    let pw = (860.0_f32).min(fw - 30.0);
+    let ph = (520.0_f32).min(fh - 30.0);
+    let px = (fw - pw) * 0.5;
+    let py = (fh - ph) * 0.5;
+    let done = Button { x: fw * 0.5 - 110.0, y: from_bottom(fh, py + 22.0, 40.0), w: 220.0, h: 40.0 };
+    (Button { x: px, y: from_bottom(fh, py, ph), w: pw, h: ph }, done)
+}
+
+fn pill(ui: &mut Writer, b: Button, label: &str, primary: bool) {
+    let fill = if primary { [0.98, 0.64, 0.54, 1.0] } else { [0.99, 0.97, 0.95, 0.96] };
+    let ink = if primary { [1.0, 1.0, 1.0, 1.0] } else { [0.24, 0.22, 0.34, 1.0] };
+    ui.rect(b.x, b.y + 2.0, b.w, b.h, [0.30, 0.24, 0.40, 0.18]);
+    ui.rect(b.x, b.y, b.w, b.h, fill);
+    ui.text(2, label, b.x + b.w * 0.5, b.y + b.h * 0.68, 14.0, ink, true);
+}
+
+fn paper_panel(ui: &mut Writer, b: Button) {
+    ui.rect(b.x, b.y + 6.0, b.w, b.h, [0.15, 0.10, 0.25, 0.18]);
+    ui.rect(b.x, b.y, b.w, b.h, [0.99, 0.97, 0.94, 0.96]);
+}
+
+fn journal_body(tab: usize) -> Vec<String> {
+    match tab {
+        1 => vec![
+            "Press E for the backpack.".into(),
+            "The first four hotbar slots are a 2x2 pocket.".into(),
+            "Heartwood becomes Planks. Planks become Sticks and a Tinker Bench.".into(),
+            "Right-click a placed bench for the wider grid.".into(),
+            "A Kiln (stone in a ring) smelts ore, sand, clay and hopmeat.".into(),
+        ],
+        2 => vec![
+            "Woolhop — fluffy and calm. Drops fluff and hopmeat.".into(),
+            "Pebblebeak — a round little bird. Drops plumes and eggs.".into(),
+            "Mossback — a slow tortoise. Drops mossrock and vines.".into(),
+            "Skywhale — a huge peaceful drifter between the islands.".into(),
+            "Fairy — a tiny glow near flowers. Harmless.".into(),
+            "Gloomling — comes out at dusk and fades in the light.".into(),
+        ],
+        3 => vec![
+            "Dormant spires stand on old plinths.".into(),
+            "Place what they long for on the six hexes around the base.".into(),
+            "Each awakening teaches Glide, then Updraft, then Tidecall.".into(),
+            "The wayfinder at the top of the screen points toward the next one.".into(),
+        ],
+        4 => vec![
+            "W A S D / mouse — walk and look".into(),
+            "Space — jump, hold to glide, climb vines".into(),
+            "Shift — crouch     Ctrl — hurry     C — down".into(),
+            "Left click — mine     Right click — place, use, eat".into(),
+            "1-9 / wheel — hotbar     E — backpack     J — journal".into(),
+            "T — tidecall once learned     Enter or / — a command".into(),
+            "F1 hide HUD    F3 details    F4 dev mode    F fly    F5 camera".into(),
+            "Esc — rest".into(),
+        ],
+        _ => vec![
+            "Mine — hold left click. Wood comes off by hand; stone needs a pick.".into(),
+            "Build — pick a slot with 1-9 or the wheel, then right click.".into(),
+            "Craft — press E. Heartwood to Planks, then a Tinker Bench.".into(),
+            "Smelt — a Kiln turns ore into ingots and cooks hopmeat.".into(),
+            "Eat — right click food. Hearts return when you are well fed.".into(),
+            "Tides — the sky turns between Lighttide and Dusktide.".into(),
+            "Fall into the clouds and they carry you back.".into(),
+        ],
+    }
+}
+
+fn journal_tabs(fw: f32, fh: f32) -> [Button; 5] {
+    let pw = (920.0_f32).min(fw - 30.0);
+    let ph = (600.0_f32).min(fh - 30.0);
+    let px = (fw - pw) * 0.5;
+    let py_bottom = (fh - ph) * 0.5;
+    let top = from_bottom(fh, py_bottom, ph);
+    std::array::from_fn(|i| {
+        let tw = 104.0;
+        Button {
+            x: px + pw - 30.0 - (5 - i) as f32 * (tw + 8.0),
+            y: top + 22.0,
+            w: tw,
+            h: 36.0,
+        }
+    })
+}
+
+fn journal_close(fw: f32, fh: f32) -> Button {
+    let pw = (920.0_f32).min(fw - 30.0);
+    let ph = (600.0_f32).min(fh - 30.0);
+    let px = (fw - pw) * 0.5;
+    let top = from_bottom(fh, (fh - ph) * 0.5, ph);
+    Button { x: px + pw - 170.0, y: top + ph - 60.0, w: 140.0, h: 38.0 }
+}
+
+fn backpack_close(fw: f32, fh: f32) -> Button {
+    let pw = 640.0_f32.min(fw - 40.0);
+    let ph = 420.0_f32.min(fh - 40.0);
+    let px = (fw - pw) * 0.5;
+    let py = (fh - ph) * 0.5;
+    Button { x: px + pw - 170.0, y: py + ph - 60.0, w: 140.0, h: 38.0 }
+}
+
+fn settings_rows(fw: f32, fh: f32) -> [Button; 4] {
+    let (panel, _) = settings_chrome(fw, fh);
+    std::array::from_fn(|i| Button {
+        x: panel.x + 26.0,
+        y: panel.y + 90.0 + i as f32 * 52.0,
+        w: panel.w - 52.0,
+        h: 42.0,
+    })
+}
+
+fn rest_buttons(fw: f32, fh: f32) -> [Button; 5] {
+    let bw = 260.0;
+    let bh = 42.0;
+    let x = fw * 0.5 - bw * 0.5;
+    let y0 = fh * 0.52;
+    std::array::from_fn(|i| {
+        let bottom = y0 - i as f32 * 52.0;
+        Button { x, y: from_bottom(fh, bottom, bh), w: bw, h: bh }
+    })
+}
+
+fn logical_size(window: &Window) -> (f32, f32) {
+    let scale = window.scale_factor();
+    let size = window.inner_size().to_logical::<f32>(scale);
+    (size.width.max(1.0), size.height.max(1.0))
+}
+
+fn to_logical(physical: f64, scale: f64) -> f32 {
+    (physical / scale.max(0.5)) as f32
+}
+
 fn shift(origin: i32, local: i32) -> (i32, i32) {
     let q = origin as i64 * CHUNK as i64 + local as i64;
     (q.div_euclid(CHUNK as i64) as i32, q.rem_euclid(CHUNK as i64) as i32)
@@ -1249,8 +1719,22 @@ fn chunk_of_cam(x: f64, z: f64) -> (i32, i32) {
 }
 
 fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
+    // Python forward_vector: yaw 0 looks down -z, positive pitch looks up.
     let cp = pitch.cos();
-    (yaw.sin() * cp, pitch.sin(), yaw.cos() * cp)
+    (yaw.sin() * cp, pitch.sin(), -yaw.cos() * cp)
+}
+
+/// glam's perspective is OpenGL clip z in [-1, 1]. wgpu clips z to [0, 1],
+/// so without this remap the near half of every prism is discarded and only
+/// the inside of the far wall remains.
+fn wgpu_projection(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let to_wgpu = Mat4::from_cols(
+        Vec4::new(1.0, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 1.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, 0.5, 0.0),
+        Vec4::new(0.0, 0.0, 0.5, 1.0),
+    );
+    to_wgpu * Mat4::perspective_rh(fov, aspect, near, far)
 }
 
 impl ApplicationHandler for App {
@@ -1277,7 +1761,7 @@ impl ApplicationHandler for App {
                 self.window = Some(window);
             }
             Err(err) => {
-                log::error!("graphics init failed: {err}");
+                note_error(&format!("graphics init failed: {err}"));
                 event_loop.exit();
             }
         }
@@ -1294,7 +1778,26 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(game) = self.game.as_mut() {
-                    game.mouse = [position.x as f32, position.y as f32];
+                    // winit reports physical pixels. Buttons are laid out in
+                    // logical pixels, so divide by the window scale. This is
+                    // what makes a click land at 100%, 125%, 150% and 200%.
+                    let logical = position.to_logical::<f32>(window.scale_factor());
+                    game.mouse = [logical.x, logical.y];
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(game) = self.game.as_mut() {
+                    if game.screen == Screen::Play {
+                        let dy = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => y,
+                            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                        };
+                        if dy.abs() > 0.01 {
+                            let step: i32 = if dy > 0.0 { -1 } else { 1 };
+                            let n = game.save.selected as i32;
+                            game.save.selected = (n + step).rem_euclid(9) as usize;
+                        }
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1342,9 +1845,41 @@ impl ApplicationHandler for App {
                             game.keys.up = down;
                             if down { game.jump_edge = true; }
                         }
-                        KeyCode::ShiftLeft | KeyCode::ShiftRight => game.keys.down = down,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight => game.keys.crouch = down,
+                        KeyCode::KeyC => game.keys.down = down,
                         KeyCode::ControlLeft | KeyCode::ControlRight => game.keys.fast = down,
-                        KeyCode::F4 if down && game.screen == Screen::Play => {
+                        KeyCode::ArrowUp => {
+                            if game.screen == Screen::Play {
+                                game.keys.w = down;
+                            } else if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) {
+                                game.slider = (game.slider + 11) % 12;
+                            }
+                        }
+                        KeyCode::ArrowDown => {
+                            if game.screen == Screen::Play {
+                                game.keys.s = down;
+                            } else if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) {
+                                game.slider = (game.slider + 1) % 12;
+                            }
+                        }
+                        KeyCode::ArrowLeft => {
+                            if game.screen == Screen::Play {
+                                game.keys.a = down;
+                            } else if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) {
+                                game.settings.nudge(game.slider, -5);
+                            }
+                        }
+                        KeyCode::ArrowRight => {
+                            if game.screen == Screen::Play {
+                                game.keys.d = down;
+                            } else if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) {
+                                game.settings.nudge(game.slider, 5);
+                            }
+                        }
+                        KeyCode::F1 if down && game.screen == Screen::Play => game.hide_hud = !game.hide_hud,
+                        KeyCode::F3 if down && game.screen == Screen::Play => game.show_debug = !game.show_debug,
+                        KeyCode::F4 if down && game.screen == Screen::Play => game.dev = !game.dev,
+                        KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => {
                             game.player.drifting = !game.player.drifting;
                         }
                         KeyCode::F5 if down && game.screen == Screen::Play => {
@@ -1354,40 +1889,25 @@ impl ApplicationHandler for App {
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => { game.seed_text.pop(); }
                         KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::ArrowUp if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) => {
-                            game.slider = (game.slider + 11) % 12;
-                        }
-                        KeyCode::ArrowDown if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) => {
-                            game.slider = (game.slider + 1) % 12;
-                        }
-                        KeyCode::ArrowLeft if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) => {
-                            game.settings.nudge(game.slider, -5);
-                        }
-                        KeyCode::ArrowRight if down && (game.screen == Screen::NewSky || game.screen == Screen::Settings) => {
-                            game.settings.nudge(game.slider, 5);
-                        }
                         KeyCode::KeyR if down && game.screen == Screen::Play => { game.save.eat(); }
-                        KeyCode::KeyC if down && game.screen == Screen::Play => {
-                            if game.save.craft_pocket() {
-                                game.save.stats.crafted += 1;
-                            }
+                        KeyCode::KeyJ if down && (game.screen == Screen::Play || game.screen == Screen::Pause) => {
+                            game.menu_from = game.screen;
+                            game.journal_tab = 0;
+                            game.screen = Screen::Journal;
                         }
-                        KeyCode::KeyJ if down && game.screen == Screen::Play => game.journal = !game.journal,
                         KeyCode::Slash if down && game.screen == Screen::Play => game.command = Some(String::new()),
                         KeyCode::KeyT if down && game.screen == Screen::Play && game.save.stats.spires >= 3 => {
                             game.time += 180.0;
                         }
                         KeyCode::KeyE if down && game.screen == Screen::Play => {
-                            if game.cast.is_some() {
-                                game.reel();
-                            } else if !game.try_tool() {
-                                let ((ex, ey, ez), (dx, dy, dz)) = game.aim();
-                                let (hit, _) = raycast(game, ex, ey, ez, dx, dy, dz, game.reach(), true);
-                                if let Some((q, r, y)) = hit {
-                                    let mat = game.get(q, r, y);
-                                    game.use_block(q, r, y, mat);
-                                }
-                            }
+                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            window.set_cursor_visible(true);
+                            game.grabbed = false;
+                            game.menu_from = Screen::Play;
+                            game.screen = Screen::Backpack;
+                        }
+                        KeyCode::KeyE if down && game.screen == Screen::Backpack => {
+                            game.screen = Screen::Play;
                         }
                         KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
                         KeyCode::KeyV if down && game.screen == Screen::Play => game.withdraw_panel(),
@@ -1412,8 +1932,8 @@ impl ApplicationHandler for App {
                                 game.command = None;
                                 return;
                             }
-                            if game.journal {
-                                game.journal = false;
+                            if game.screen == Screen::Journal || game.screen == Screen::Backpack || game.screen == Screen::Settings && game.menu_from == Screen::Pause {
+                                game.screen = game.menu_from;
                                 return;
                             }
                             if game.panel.is_some() {
@@ -1439,6 +1959,7 @@ impl ApplicationHandler for App {
                             }
                             if game.screen != Screen::Title {
                                 game.screen = Screen::Title;
+                                game.menu_world = false;
                                 game.chunks.clear();
                                 game.load_err = None;
                             }
@@ -1448,7 +1969,6 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let size = window.inner_size();
                 let (pixels, shown_fps, gen_ms, cam_y, fps_n, quit) = {
                     let Some(game) = self.game.as_mut() else { return };
                     let Some(gpu) = self.gpu.as_ref() else { return };
@@ -1494,7 +2014,11 @@ impl ApplicationHandler for App {
                 }
                 let (cloud_cpu, mob_cpu) = {
                     let game = self.game.as_ref().unwrap();
-                    if game.screen == Screen::Play || game.screen == Screen::Loading {
+                    let backdrop = matches!(
+                        game.screen,
+                        Screen::Play | Screen::Pause | Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings
+                    );
+                    if backdrop {
                         let (cx, cy, cz, _, _) = game.view_cam();
                         let cloud = mesh::cloud_sea(game.time, [cx, cy, cz]);
                         let mut mobs = crate::mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
@@ -1518,9 +2042,12 @@ impl ApplicationHandler for App {
                     let gpu_mesh = if cpu.idx.is_empty() { None } else { Some(self.gpu.as_ref().unwrap().upload(&cpu.verts, &cpu.idx)) };
                     self.game.as_mut().unwrap().mob_gpu = gpu_mesh;
                 }
-                let ui = self.game.as_mut().unwrap().ui(size.width as f32, size.height as f32);
-                let playing = self.game.as_ref().unwrap().screen == Screen::Play
-                    || self.game.as_ref().unwrap().screen == Screen::Loading;
+                let (lw, lh) = logical_size(&window);
+                let ui = self.game.as_mut().unwrap().ui(lw, lh);
+                let screen = self.game.as_ref().unwrap().screen;
+                let playing = !matches!(screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings)
+                    || self.game.as_ref().unwrap().menu_world;
+                let playing = playing && screen != Screen::Loading;
                 let draws: Vec<&GpuMesh> = if playing {
                     self.game.as_ref().unwrap().draws(self.gpu.as_ref().unwrap())
                 } else {
@@ -1533,12 +2060,32 @@ impl ApplicationHandler for App {
                 let (zenith, horizon, sun) = (atmo.zenith, atmo.horizon, atmo.sun);
                 let play_time = self.game.as_ref().unwrap().time;
                 self.gpu.as_ref().unwrap().write_sky(zenith, horizon, sun, play_time);
-                let clear = if playing {
+                let clear = if screen == Screen::Loading {
+                    wgpu::Color { r: 0.95, g: 0.88, b: 0.86, a: 1.0 }
+                } else if playing {
                     wgpu::Color { r: horizon[0] as f64, g: horizon[1] as f64, b: horizon[2] as f64, a: 1.0 }
                 } else {
-                    wgpu::Color { r: 0.10, g: 0.08, b: 0.16, a: 1.0 }
+                    wgpu::Color { r: 0.55, g: 0.62, b: 0.78, a: 1.0 }
                 };
-                if let Err(err) = self.gpu.as_mut().unwrap().render(clear, draws, &ui) {
+                let shot = std::env::var("TIDEWAKE_SHOT").ok();
+                let take = shot.is_some() && self.frame_limit.is_some_and(|lim| self.frames + 1 >= lim);
+                let rendered = if take {
+                    match self.gpu.as_mut().unwrap().render_rgba(clear, draws, &ui) {
+                        Ok(px) => {
+                            let size = window.inner_size();
+                            if let Err(err) = write_ppm(shot.as_deref().unwrap_or("shot.ppm"), size.width, size.height, &px) {
+                                log::error!("shot failed: {err}");
+                            } else {
+                                log::info!("wrote {}", shot.unwrap_or_default());
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.gpu.as_mut().unwrap().render(clear, draws, &ui)
+                };
+                if let Err(err) = rendered {
                     log::error!("render failed: {err}");
                     event_loop.exit();
                     return;
@@ -1572,9 +2119,13 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if let Some(game) = self.game.as_mut() {
-                if game.grabbed && game.screen == Screen::Play {
-                    game.player.yaw += delta.0 as f32 * 0.0025;
-                    game.player.pitch = (game.player.pitch - delta.1 as f32 * 0.0025).clamp(-1.45, 1.45);
+                    if game.grabbed && game.screen == Screen::Play {
+                    // 0.12 degrees per pixel at 100% sensitivity, matching app.py.
+                    // winit's dy is positive when the mouse moves down; Python's dy is positive upward.
+                    let sens = 0.12_f32.to_radians() * game.look_sens;
+                    let dy = if game.invert_y { delta.1 } else { -delta.1 };
+                    game.player.yaw += delta.0 as f32 * sens;
+                    game.player.pitch = (game.player.pitch + dy as f32 * sens).clamp((-89.0_f32).to_radians(), 89.0_f32.to_radians());
                     game.sync_cam();
                 }
             }
@@ -1588,10 +2139,62 @@ impl ApplicationHandler for App {
     }
 }
 
+fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    write!(f, "P6\n{w} {h}\n255\n")?;
+    for px in rgba.chunks(4) {
+        if px.len() >= 3 {
+            f.write_all(&px[..3])?;
+        }
+    }
+    Ok(())
+}
+
+fn error_log_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("tidewake-error.log")))
+        .unwrap_or_else(|| std::path::PathBuf::from("tidewake-error.log"))
+}
+
+fn note_error(msg: &str) {
+    log::error!("{msg}");
+    let _ = std::fs::write(error_log_path(), msg);
+}
+
 fn main() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("Tidewake panic: {info}\n");
+        let _ = std::fs::write(error_log_path(), &msg);
+        prev(info);
+    }));
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     log::info!("Tidewake {VERSION}");
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("event loop run");
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn new_sky_click_lands_on_the_drawn_button_at_every_scale() {
+        let (fw, fh) = (1280.0, 720.0);
+        let title = title_buttons(fw, fh);
+        assert_eq!(title.len(), 5);
+        assert!(title[0].hit(title[0].x + 4.0, title[0].y + 4.0));
+        assert!(!title[0].hit(title[1].x + 4.0, title[1].y + 4.0));
+        let skies = skies_chrome(fw, fh);
+        assert!(skies.actions[1].hit(skies.actions[1].x + 4.0, skies.actions[1].y + 4.0));
+        assert!(!skies.actions[1].hit(skies.actions[4].x + 2.0, skies.actions[4].y + 2.0));
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let px = (title[0].x + 12.0) as f64 * scale;
+            let py = (title[0].y + 12.0) as f64 * scale;
+            assert!(title[0].hit(to_logical(px, scale), to_logical(py, scale)));
+        }
+    }
 }

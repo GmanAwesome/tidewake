@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::columns::Generator;
 use crate::config::{HEX, LAYER, SQ3};
-use crate::hex::{self, cell_at, center, hex_distance, ring};
+use crate::hex::{self, cell_at, center, hex_distance, hex_line, ring};
 use crate::materials::id_named;
 use crate::pyrandom::PyRng;
 
@@ -738,6 +738,24 @@ fn colossus(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
             }
         }
     }
+    if ruined {
+        let polish = m(st[2]);
+        for k in 0..(8.0 * s) as i32 {
+            for (a, b, _, _) in cv.round_cells(q + pr as i64 + 4, r + k as i64 - (4.0 * s) as i64, 3.0 * s) {
+                let g = cv.ground(a, b);
+                cv.put(a, b, if g > 0 { g + 1 } else { y + 1 }, polish);
+            }
+        }
+        for _ in 0..30 {
+            let a = q + rng.randint(-pr - 6, pr + 6) as i64;
+            let b = r + rng.randint(-pr - 6, pr + 6) as i64;
+            let g = cv.ground(a, b);
+            if g > 0 {
+                let choice = ["cobble", "mossrock", st[1]][rng.randbelow(3) as usize];
+                cv.put(a, b, g + 1, m(choice));
+            }
+        }
+    }
     cv.chest(q + pr as i64 - 1, r, py + 1);
 }
 
@@ -851,6 +869,7 @@ fn village(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
         cv.lamp(q, r, g0 + 4, m(&format!("{hue}_crystal_lamp")));
     }
     let wood = m(wood_set(rng)[1]);
+    let mut houses = Vec::new();
     for i in 0..n {
         let ang = i as f64 / n as f64 * std::f64::consts::TAU + rng.uniform(-0.25, 0.25);
         let dist = pr + 6.0 + rng.uniform(0.0, 14.0) + (i % 3) as f64 * 4.0;
@@ -878,6 +897,38 @@ fn village(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
         }
         cv.put(hq + rad, hr, g + 1, 0);
         cv.put(hq + rad, hr, g + 2, 0);
+        houses.push((hq, hr, g, rad));
+    }
+    for (hq, hr, g, rad) in &houses {
+        if rng.random() < 0.5 {
+            for (a, b) in ring(hq - rad - 2, *hr, 1) {
+                let gg = cv.ground(a, b);
+                if gg > 0 {
+                    cv.put(a, b, gg, m("farmland"));
+                    let crop = ["skywheat", "sweetroot_crop", "berry_crop"][rng.randbelow(3) as usize];
+                    cv.put(a, b, gg + 1, m(crop));
+                }
+            }
+        } else if rng.random() < 0.5 {
+            let (a, b) = (*hq, hr + rad + 2);
+            let gg = cv.ground(a, b);
+            if gg > 0 {
+                let hue = BRIGHT[rng.randbelow(BRIGHT.len() as u64) as usize];
+                cv.col(a, b, gg + 1, gg + 2, m("dark_planks"));
+                cv.disk(a, b, gg + 3, 1, m(&format!("{hue}_woven_panel")));
+                cv.put(a + 1, b, gg + 1, m(&format!("{hue}_banner")));
+            }
+        }
+    }
+    for (hq, hr, _, _) in &houses {
+        let line = hex_line(q, r, hq + 4, *hr);
+        let start = (pr as usize).min(line.len());
+        for (a, b) in line.into_iter().skip(start) {
+            let gg = cv.ground(a, b);
+            if gg > 0 && cv.get(a, b, gg + 1).is_none() {
+                cv.put(a, b, gg, m("packed_earth"));
+            }
+        }
     }
     cv.chest(q - 1, r, g0 + 1);
 }
@@ -999,6 +1050,56 @@ fn ruins(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
             for yy in g + 1..g + hh {
                 cv.disk(a0, b0, yy, 2, if yy % 2 == 0 { m(st[0]) } else { m(st[2]) });
             }
+        }
+    }
+    let ang = rng.uniform(0.0, std::f64::consts::TAU);
+    let half = rng.uniform(10.0, 16.0);
+    let ah = rng.randint(30, 55);
+    for sgn in [-1.0_f64, 1.0] {
+        let (a0, b0) = cell_at(
+            x0 + (ang.cos() * radius * 0.5 - ang.sin() * half * sgn) * SQ3,
+            z0 + (ang.sin() * radius * 0.5 + ang.cos() * half * sgn) * SQ3,
+        );
+        let g = cv.ground(a0, b0);
+        let g = if g > 0 { g } else { y };
+        for yy in g + 1..y + ah {
+            cv.disk(a0, b0, yy, 2, m(st[1]));
+        }
+    }
+    for k in 0..41 {
+        let t = k as f64 / 40.0;
+        let w = (t * 2.0 - 1.0) * half;
+        let yy = y + ah + ((t * std::f64::consts::PI).sin() * 10.0) as i32;
+        let (a, b) = cell_at(
+            x0 + (ang.cos() * radius * 0.5 - ang.sin() * w) * SQ3,
+            z0 + (ang.sin() * radius * 0.5 + ang.cos() * w) * SQ3,
+        );
+        for d in 0..3 {
+            cv.disk(a, b, yy + d, 1, if d == 1 { m(st[2]) } else { m(st[1]) });
+        }
+    }
+    let hq = q + (radius * 0.35) as i64;
+    let hr = r - (radius * 0.2) as i64;
+    let g = cv.ground(hq, hr);
+    let g = if g > 0 { g } else { y };
+    for (a, b, d, _) in cv.round_cells(hq, hr, 7.0) {
+        let h = ((49.0 - d * d).max(0.0).sqrt() * 1.3) as i32;
+        for yy in (g - 2)..(g + h) {
+            cv.put(a, b, yy, m(st[0]));
+        }
+    }
+    for dw in [-2_i64, 2] {
+        cv.put(hq + 6, hr + dw, g + 5, m("ink_terrazzo"));
+        cv.put(hq + 6, hr + dw, g + 6, m("ink_terrazzo"));
+    }
+    let span = radius as i32;
+    for _ in 0..50 {
+        let a = q + rng.randint(-span, span) as i64;
+        let b = r + rng.randint(-span, span) as i64;
+        let gg = cv.ground(a, b);
+        if gg > 0 && cv.get(a, b, gg + 1).is_none() {
+            let choice = ["cobble", "mossrock", st[1], "mossy_bricks", "shrub"][rng.randbelow(5) as usize];
+            cv.put(a, b, gg + 1, m(choice));
         }
     }
     cv.lamp(q, r, y + 2, m("lumen_lamp"));

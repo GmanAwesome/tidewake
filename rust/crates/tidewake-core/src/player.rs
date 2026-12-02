@@ -164,10 +164,12 @@ impl Player {
         jump_pressed: bool,
         down_held: bool,
         hurry: bool,
+        crouch: bool,
     ) {
         let dt = dt.min(0.05);
-        let (fx, fz) = (self.yaw.sin(), self.yaw.cos());
-        let (rx, rz) = (self.yaw.cos(), -self.yaw.sin());
+        // Same basis as Python: yaw 0 looks toward -z, mouse-right turns toward +x.
+        let (fx, fz) = (self.yaw.sin(), -self.yaw.cos());
+        let (rx, rz) = (self.yaw.cos(), self.yaw.sin());
         let mut mx = fx * fwd + rx * strafe;
         let mut mz = fz * fwd + rz * strafe;
         let ml = (mx * mx + mz * mz).sqrt();
@@ -175,7 +177,7 @@ impl Player {
             mx /= ml;
             mz /= ml;
         }
-        let want_crouch = down_held && !self.drifting;
+        let want_crouch = crouch && !self.drifting;
         if self.crouching && !want_crouch {
             self.crouching = false;
             if self.collides(world, self.x, self.y, self.z) {
@@ -336,11 +338,11 @@ mod tests {
         let surface = 48.0 * LAYER;
         let mut p = Player::at_feet(0.0, surface + 0.02, 0.0);
         for _ in 0..30 {
-            p.update(&world, 1.0 / 30.0, 0.0, 0.0, false, false, false, false);
+            p.update(&world, 1.0 / 30.0, 0.0, 0.0, false, false, false, false, false);
         }
         assert!(p.on_ground, "y {}", p.y);
         assert!((p.y - surface).abs() < 0.05, "{}", p.y);
-        p.update(&world, 1.0 / 30.0, 0.0, 0.0, true, true, false, false);
+        p.update(&world, 1.0 / 30.0, 0.0, 0.0, true, true, false, false, false);
         assert!(p.vy > 0.0);
         assert!(!p.on_ground);
     }
@@ -352,11 +354,11 @@ mod tests {
         p.can_glide = true;
         p.vy = -8.0;
         p.on_ground = false;
-        p.update(&world, 0.05, 0.0, 0.0, true, false, false, false);
+        p.update(&world, 0.05, 0.0, 0.0, true, false, false, false, false);
         assert!(p.gliding);
         assert!(p.vy >= -GLIDE_FALL - 0.01, "{}", p.vy);
         let mut p = Player::at_feet(0.0, 48.0 * LAYER + 0.02, 0.0);
-        p.update(&world, 0.2, 0.0, 0.0, false, false, true, false);
+        p.update(&world, 0.2, 0.0, 0.0, false, false, false, false, true);
         assert!(p.crouching);
         assert!(p.eye < EYE);
     }

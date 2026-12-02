@@ -329,16 +329,52 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
     ) -> Result<(), String> {
+        self.render_inner(clear, draws, ui, false).map(|_| ())
+    }
+
+    /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
+    pub fn render_rgba<'a>(
+        &mut self,
+        clear: wgpu::Color,
+        draws: impl IntoIterator<Item = &'a GpuMesh>,
+        ui: &[UiVert],
+    ) -> Result<Vec<u8>, String> {
+        self.render_inner(clear, draws, ui, true)?.ok_or_else(|| "no pixels".into())
+    }
+
+    fn render_inner<'a>(
+        &mut self,
+        clear: wgpu::Color,
+        draws: impl IntoIterator<Item = &'a GpuMesh>,
+        ui: &[UiVert],
+        readback: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(None);
             }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::Timeout) => return Ok(None),
             Err(wgpu::SurfaceError::OutOfMemory) => return Err("gpu out of memory".into()),
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shot = if readback {
+            Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shot"),
+                size: wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }))
+        } else {
+            None
+        };
+        let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shot_view = shot.as_ref().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let view = shot_view.as_ref().unwrap_or(&frame_view);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("frame"),
         });
@@ -417,10 +453,79 @@ impl Gpu {
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..ui.len() as u32, 0..1);
         }
+        let read = if let Some(tex) = shot.as_ref() {
+            Some(copy_color(&self.device, &mut encoder, tex, self.config.width, self.config.height))
+        } else {
+            None
+        };
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
-        Ok(())
+        if let Some(buffer) = read {
+            let pixels = map_rgba(&self.device, buffer, self.config.width, self.config.height, self.config.format)?;
+            return Ok(Some(pixels));
+        }
+        Ok(None)
     }
+}
+
+fn copy_color(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, width: u32, height: u32) -> wgpu::Buffer {
+    let align = 256u32;
+    let unpadded = width * 4;
+    let padded = unpadded.div_ceil(align) * align;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shot-buf"),
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::ImageCopyBuffer {
+            buffer: &buffer,
+            layout: wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    buffer
+}
+
+fn map_rgba(device: &wgpu::Device, buffer: wgpu::Buffer, width: u32, height: u32, format: wgpu::TextureFormat) -> Result<Vec<u8>, String> {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    let _ = device.poll(wgpu::Maintain::Wait);
+    rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let mapped = slice.get_mapped_range();
+    let align = 256u32;
+    let padded = (width * 4).div_ceil(align) * align;
+    let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        let src = (y * padded) as usize;
+        let dst = (y * width * 4) as usize;
+        for x in 0..width as usize {
+            let s = src + x * 4;
+            let d = dst + x * 4;
+            if bgra {
+                out[d] = mapped[s + 2];
+                out[d + 1] = mapped[s + 1];
+                out[d + 2] = mapped[s];
+                out[d + 3] = 255;
+            } else {
+                out[d] = mapped[s];
+                out[d + 1] = mapped[s + 1];
+                out[d + 2] = mapped[s + 2];
+                out[d + 3] = 255;
+            }
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+    Ok(out)
 }
 
 fn depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
@@ -729,8 +834,12 @@ fn vs(i: Vin) -> Vout {
     let sun = normalize(u.sun.xyz);
     let ndl = max(dot(n, sun), 0.0);
     let wrap = ndl * 0.5 + 0.5;
-    let amb = mix(vec3<f32>(0.42, 0.48, 0.60), vec3<f32>(0.90, 0.93, 0.98), n.y * 0.5 + 0.5);
-    o.lit = i.col * (amb * 0.62 + vec3<f32>(1.0, 0.96, 0.86) * (ndl * 0.55 + wrap * 0.12));
+    let amb = mix(vec3<f32>(0.55, 0.62, 0.78), vec3<f32>(0.98, 0.97, 0.94), n.y * 0.5 + 0.5);
+    let side = 1.0 - step(0.5, abs(n.y));
+    let grad = mix(0.80, 1.0, clamp(i.uv.y, 0.0, 1.0));
+    let shade = mix(1.0, grad, side);
+    let light = amb * 0.9 + vec3<f32>(1.0, 0.96, 0.88) * (ndl * 0.55 + wrap * 0.12);
+    o.lit = i.col * light * shade;
     o.uv = i.uv;
     o.tex = i.tex;
     o.fogf = smoothstep(u.offset.w, u.fog.w, length(p));
@@ -745,8 +854,12 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         let col_i = tile % 16.0;
         let row_i = floor(tile / 16.0);
         let suv = (vec2<f32>(col_i, row_i) + clamp(i.uv, vec2<f32>(0.001), vec2<f32>(0.999))) * vec2<f32>(64.0 / 1024.0, 64.0 / 3072.0);
-        // Atlas stores brightness/2, so 0.5 means unchanged.
-        detail = textureSample(atlas, atlas_samp, suv).r * 2.0;
+        // Atlas R is brightness/2 (0.5 means unchanged). G is the glow channel.
+        let sample = textureSample(atlas, atlas_samp, suv);
+        detail = sample.r * 2.0;
+        let glow = sample.g;
+        let lit = i.lit * detail + vec3<f32>(1.05, 0.92, 0.62) * glow;
+        return vec4<f32>(mix(lit, u.fog.xyz, i.fogf * (1.0 - glow * 0.65)), 1.0);
     }
     let lit = i.lit * detail;
     return vec4<f32>(mix(lit, u.fog.xyz, i.fogf), 1.0);
