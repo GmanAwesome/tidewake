@@ -1,5 +1,11 @@
 //! Bitmap text and buttons. A button is both the quad that is drawn and the
 //! rectangle that is clicked, so the two cannot drift apart.
+//!
+//! This crate does not use wgpu. `present` turns a `UiInput` into a `UiFrame`.
+
+mod screens;
+
+pub use screens::{present, to_logical, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
 pub struct PlayerView {
@@ -146,7 +152,10 @@ pub struct UiVert {
 
 pub struct Writer<'a> {
     pub fonts: &'a mut Fonts,
+    /// Glyphs and solid shapes. Drawn with the font atlas.
     pub verts: &'a mut Vec<UiVert>,
+    /// Textured item and journal icons. A separate list so a later pass can bind another texture.
+    pub icons: &'a mut Vec<UiVert>,
     pub w: f32,
     pub h: f32,
 }
@@ -191,6 +200,45 @@ impl Writer<'_> {
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [f32; 4]) {
         let uv = 0.5 / ATLAS as f32;
         self.quad(x, y, w, h, uv, uv, uv, uv, col);
+    }
+
+    /// A filled rounded rectangle. The corners are circle fans.
+    pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, col: [f32; 4]) {
+        let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+        if r < 0.5 {
+            self.rect(x, y, w, h, col);
+            return;
+        }
+        self.rect(x + r, y, w - r * 2.0, h, col);
+        self.rect(x, y + r, r, h - r * 2.0, col);
+        self.rect(x + w - r, y + r, r, h - r * 2.0, col);
+        self.circle(x + r, y + r, r, col);
+        self.circle(x + w - r, y + r, r, col);
+        self.circle(x + r, y + h - r, r, col);
+        self.circle(x + w - r, y + h - r, r, col);
+    }
+
+    /// A rectangular outline of `thickness` pixels.
+    pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, thickness: f32, col: [f32; 4]) {
+        let t = thickness.max(1.0);
+        self.rect(x, y, w, t, col);
+        self.rect(x, y + h - t, w, t, col);
+        self.rect(x, y, t, h, col);
+        self.rect(x + w - t, y, t, h, col);
+    }
+
+    /// A textured quad. `uv` is (u0, v0, u1, v1) in the icon atlas.
+    pub fn icon(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], col: [f32; 4]) {
+        let p = [
+            self.clip(x, y),
+            self.clip(x + w, y),
+            self.clip(x + w, y + h),
+            self.clip(x, y + h),
+        ];
+        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            self.icons.push(UiVert { pos: p[i], uv: uvs[i], col });
+        }
     }
 
     pub fn text(&mut self, which: u8, text: &str, mut x: f32, y: f32, px: f32, col: [f32; 4], center: bool) {

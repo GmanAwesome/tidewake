@@ -10,7 +10,15 @@ use std::time::Instant;
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
 use tidewake_core::settings::Settings;
-use tidewake_mesh::CpuMesh;
+use tidewake_core::stream::PaddedSnapshot;
+use tidewake_mesh::MeshData;
+
+pub enum Built {
+    /// A freshly generated column plus one mesh per solid section.
+    Column { chunk: Chunk, sections: Vec<(i32, MeshData)> },
+    /// A remesh of sections the main thread snapshotted (neighbors included).
+    Remesh { sections: Vec<(i32, MeshData)> },
+}
 
 pub struct Finished {
     pub key: (i32, i32),
@@ -18,7 +26,12 @@ pub struct Finished {
     pub edit: u64,
     pub started: Instant,
     pub skipped: bool,
-    pub result: Result<(Chunk, CpuMesh), String>,
+    pub result: Result<Built, String>,
+}
+
+enum Work {
+    Generate { tutorial: bool, seed: i64, settings: Settings },
+    Remesh { snaps: Vec<PaddedSnapshot> },
 }
 
 struct Order {
@@ -26,10 +39,8 @@ struct Order {
     key: (i32, i32),
     version: u64,
     edit: u64,
-    tutorial: bool,
-    seed: i64,
-    settings: Settings,
     lod: bool,
+    work: Work,
 }
 
 impl PartialEq for Order {
@@ -95,7 +106,21 @@ impl Pool {
 
     pub fn push(&self, dist: f64, key: (i32, i32), version: u64, edit: u64, tutorial: bool, seed: i64, settings: Settings, lod: bool) {
         let mut q = self.shared.queue.lock().unwrap();
-        q.push(Order { dist, key, version, edit, tutorial, seed, settings, lod });
+        q.push(Order {
+            dist,
+            key,
+            version,
+            edit,
+            lod,
+            work: Work::Generate { tutorial, seed, settings },
+        });
+        self.shared.cv.notify_one();
+    }
+
+    /// Mesh snapshots the main thread already filled, including the one-cell border.
+    pub fn push_remesh(&self, dist: f64, key: (i32, i32), version: u64, edit: u64, lod: bool, snaps: Vec<PaddedSnapshot>) {
+        let mut q = self.shared.queue.lock().unwrap();
+        q.push(Order { dist, key, version, edit, lod, work: Work::Remesh { snaps } });
         self.shared.cv.notify_one();
     }
 
@@ -138,22 +163,50 @@ fn worker(shared: Arc<Shared>) {
             });
             continue;
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let chunk = if order.tutorial {
-                tidewake_core::lesson::generate(key.0, key.1)
-            } else {
-                let gen = Generator::new(order.seed, order.settings);
-                chunk::generate(&gen, key.0, key.1)
-            };
-            let parts = tidewake_mesh::mesh_solid_sections(&chunk, &|_, _, _| 0, order.lod);
-            let mesh = tidewake_mesh::combine(parts.into_iter().map(|(_, data)| data).collect());
-            (chunk, mesh)
+        let lod = order.lod;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match order.work {
+            Work::Generate { tutorial, seed, settings } => {
+                let chunk = if tutorial {
+                    tidewake_core::lesson::generate(key.0, key.1)
+                } else {
+                    let gen = Generator::new(seed, settings);
+                    chunk::generate(&gen, key.0, key.1)
+                };
+                let sections = mesh_sections(&chunk, &|_, _, _| 0, lod, version, edit);
+                Built::Column { chunk, sections }
+            }
+            Work::Remesh { snaps } => {
+                let sections = snaps
+                    .iter()
+                    .map(|snap| (snap.key.sy, tidewake_mesh::mesh_snapshot(snap, lod)))
+                    .filter(|(_, data)| !data.opaque.idx.is_empty())
+                    .collect();
+                Built::Remesh { sections }
+            }
         }));
-        let skipped = version != shared.world.load(Atom::Relaxed);
+        let skipped = version != shared.world.load(Atom::Relaxed) || edit != shared.edit.load(Atom::Relaxed);
         let result = match result {
-            Ok(pair) => Ok(pair),
+            Ok(built) => Ok(built),
             Err(_) => Err("This sky failed to grow.".into()),
         };
         shared.done.lock().unwrap().push(Finished { key, version, edit, started, skipped, result });
     }
+}
+
+fn mesh_sections(
+    chunk: &Chunk,
+    neighbors: &dyn Fn(i32, i32, i32) -> u8,
+    lod: bool,
+    version: u64,
+    edit: u64,
+) -> Vec<(i32, MeshData)> {
+    chunk
+        .solid_sections()
+        .into_iter()
+        .filter_map(|sy| {
+            let snap = tidewake_mesh::snapshot_of(chunk, neighbors, sy, lod, version, edit);
+            let data = tidewake_mesh::mesh_snapshot(&snap, lod);
+            if data.opaque.idx.is_empty() { None } else { Some((sy, data)) }
+        })
+        .collect()
 }

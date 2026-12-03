@@ -3,7 +3,8 @@
 //! `Gpu` is the `RenderWorld`: `upload` upserts a section mesh, `write_sky`
 //! sets the atmosphere, and `render` draws one frame.
 
-pub type RenderWorld = Gpu;
+mod world;
+pub use world::{Atmosphere, RenderWorld, SectionKey};
 
 use std::sync::Arc;
 
@@ -560,7 +561,7 @@ fn depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 fn load_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
     const W: u32 = 1024;
     const H: u32 = 3072;
-    let bytes = include_bytes!("../../tidewake/assets/atlas.bin");
+    let bytes = include_bytes!("../assets/atlas.bin");
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("texpack"),
         size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },

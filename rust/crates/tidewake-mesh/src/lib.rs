@@ -35,23 +35,52 @@ pub struct MeshData {
     pub opaque: CpuMesh,
     pub cutout: CpuMesh,
     pub translucent: CpuMesh,
-    pub lights: Vec<[f32; 4]>,
+    pub lights: Vec<PointLight>,
 }
 
-/// 16-byte vertex for the Python shade/tone path. The live pipeline still
-/// uploads `Vert` until the shader reads this layout.
+/// One point light. 32 bytes and 16-byte aligned so it can sit in a WGSL array.
+/// `pos_rad` is xyz position plus radius. `rgb_emit` is colour plus strength.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PointLight {
+    pub pos_rad: [f32; 4],
+    pub rgb_emit: [f32; 4],
+}
+
+/// Section-local positions are stored as `world_delta * PACK_SCALE`.
+/// A 16×16×16 section stays inside ±127.99, so `i16` cannot overflow the way
+/// a Y=0..500 column would. The section's world offset goes to `RenderWorld`.
+pub const PACK_SCALE: f32 = 256.0;
+
+/// Packed section vertex. Exactly 16 bytes.
+///
+/// ```text
+/// offset  size  field
+///  0       6    pos: [i16; 3]   section-local, units of 1/PACK_SCALE
+///  6       1    normal_idx      0..5 side, 6 up, 7 down
+///  7       1    ao              0..3
+///  8       1    sky             sky light 0..15
+///  9       1    emit            block light 0..15
+/// 10       1    uv_corner       face corner 0..3
+/// 11       1    sway            1 if the material sways
+/// 12       2    mat_id          low byte = material id, high byte reserved for biome/tint
+/// 14       2    reserved        keeps the vertex 16 bytes
+/// ```
+///
+/// The live terrain shader still uploads `Vert`. This layout is the Phase 0
+/// contract the packed shader will read.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PackVert {
     pub pos: [i16; 3],
-    pub face: u8,
+    pub normal_idx: u8,
     pub ao: u8,
-    pub uv: [u16; 2],
-    /// High nibble sky light, low nibble emit.
-    pub light: u8,
-    /// Bit 0: sway.
-    pub flags: u8,
-    pub _pad: u16,
+    pub sky: u8,
+    pub emit: u8,
+    pub uv_corner: u8,
+    pub sway: u8,
+    pub mat_id: u16,
+    pub reserved: u16,
 }
 
 pub fn combine(parts: Vec<MeshData>) -> CpuMesh {
@@ -325,12 +354,6 @@ fn prism(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], d
 mod winding {
     use super::*;
 
-    fn cross_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
-        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        e1[2] * e2[0] - e1[0] * e2[2]
-    }
-
     #[test]
     fn top_and_side_triangles_face_outward() {
         let corners = hex::corners();
@@ -357,7 +380,182 @@ mod winding {
         let mid_x = (corners[i0].0 + corners[i1].0) as f32 * 0.5;
         let mid_z = (corners[i0].1 + corners[i1].1) as f32 * 0.5;
         assert!(nx * mid_x + nz * mid_z > 0.0, "side faces out ({nx}, {nz}) vs ({mid_x}, {mid_z})");
-        let _ = cross_y;
+    }
+}
+
+#[cfg(test)]
+mod pack {
+    use super::*;
+
+    #[test]
+    fn packed_vertex_is_sixteen_bytes() {
+        assert_eq!(std::mem::size_of::<PackVert>(), 16);
+        assert_eq!(std::mem::align_of::<PackVert>(), 2);
+        assert_eq!(std::mem::size_of::<PointLight>(), 32);
+        assert_eq!(std::mem::align_of::<PointLight>(), 16);
+        let v = PackVert {
+            pos: [0, 0, 0],
+            normal_idx: 6,
+            ao: 3,
+            sky: 15,
+            emit: 1,
+            uv_corner: 2,
+            sway: 0,
+            mat_id: 0x00_07,
+            reserved: 0,
+        };
+        assert_eq!(v.mat_id & 0xff, 7);
+        assert_eq!(PACK_SCALE, 256.0);
+    }
+}
+
+fn pad_index(lx: i32, ly: i32, lz: i32) -> usize {
+    let x = (lx + 1) as usize;
+    let y = (ly + 1) as usize;
+    let z = (lz + 1) as usize;
+    (y * 18 + z) * 18 + x
+}
+
+/// Copy one solid section and a one-cell border into a snapshot the worker can mesh
+/// without the rest of the column. Cells outside this chunk come from `neighbors`.
+pub fn snapshot_of(
+    chunk: &Chunk,
+    neighbors: NeighborFn<'_>,
+    sy: i32,
+    lod: bool,
+    version: u64,
+    edit: u64,
+) -> tidewake_core::stream::PaddedSnapshot {
+    let mut blocks = Box::new([0u8; 18 * 18 * 18]);
+    let y0 = sy * 16;
+    for ly in -1..17 {
+        for lz in -1..17 {
+            for lx in -1..17 {
+                let y = y0 + ly;
+                let id = if (0..CHUNK).contains(&lx)
+                    && (0..CHUNK).contains(&lz)
+                    && (0..tidewake_core::config::LAYERS).contains(&y)
+                {
+                    chunk.get(lx, y, lz)
+                } else {
+                    neighbors(lx, y, lz)
+                };
+                blocks[pad_index(lx, ly, lz)] = id;
+            }
+        }
+    }
+    let mut realm = [0u8; 256];
+    let n = realm.len().min(chunk.realm.len());
+    realm[..n].copy_from_slice(&chunk.realm[..n]);
+    tidewake_core::stream::PaddedSnapshot {
+        key: tidewake_core::stream::SectionKey { cq: chunk.cq, cr: chunk.cr, sy, lod: u8::from(lod) },
+        blocks,
+        realm,
+        version,
+        edit,
+    }
+}
+
+/// Mesh one padded section. Empty air is not scanned: the caller only builds
+/// snapshots for sections that contain blocks. Positions stay chunk-local so
+/// the live shader's column offset still lines up. `PACK_SCALE` positions are
+/// the packed-vertex contract, not this buffer.
+pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
+    let at = |lx: i32, ly: i32, lz: i32| snap.blocks[pad_index(lx, ly, lz)];
+    let mut verts = Vec::new();
+    let mut idx = Vec::new();
+    let q0 = snap.key.cq as i64 * CHUNK as i64;
+    let r0 = snap.key.cr as i64 * CHUNK as i64;
+    let (ox, oz) = center(q0, r0);
+    let corners = hex::corners();
+    let layer = LAYER as f32;
+    let y_base = snap.key.sy * 16;
+    for lq in 0..CHUNK {
+        for lr in 0..CHUNK {
+            let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
+            let dx = (cx - ox) as f32;
+            let dz = (cz - oz) as f32;
+            if lod {
+                let mut ly = 0;
+                while ly < 16 {
+                    let id = at(lq, ly, lr);
+                    if !draw_id(id) {
+                        ly += 1;
+                        continue;
+                    }
+                    let y0 = y_base + ly;
+                    while ly + 1 < 16 && at(lq, ly + 1, lr) == id {
+                        ly += 1;
+                    }
+                    let y1 = y_base + ly;
+                    ly += 1;
+                    let above = at(lq, (y1 - y_base) + 1, lr);
+                    let below = at(lq, y0 - y_base - 1, lr);
+                    prism_capped(&mut verts, &mut idx, &corners, dx, dz, y0, y1, layer, id, above, below);
+                }
+            } else {
+                for ly in 0..16 {
+                    let id = at(lq, ly, lr);
+                    if !draw_id(id) {
+                        continue;
+                    }
+                    let y = y_base + ly;
+                    let mat = materials::get(id);
+                    let yb = y as f32 * layer;
+                    if mat.kind == materials::KIND_DECO {
+                        let col = mat.top;
+                        part(&mut verts, &mut idx, dx, dz, yb, layer, col, id);
+                        continue;
+                    }
+                    let top_h = if mat.kind == materials::KIND_SLAB { 0.5 } else { 1.0 };
+                    let yt = yb + top_h * layer;
+                    let up = at(lq, ly + 1, lr);
+                    let dn = at(lq, ly - 1, lr);
+                    if top_h < 1.0 || !hides_face(up, id) {
+                        cap(&mut verts, &mut idx, &corners, dx, dz, yt, true, mat.top, id, 0.0);
+                    }
+                    if !hides_face(dn, id) {
+                        cap(&mut verts, &mut idx, &corners, dx, dz, yb, false, mat.side, id, 1.0);
+                    }
+                    for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
+                        let nid = at(lq + dq, ly, lr + dr);
+                        if top_h >= 1.0 && hides_face(nid, id) {
+                            continue;
+                        }
+                        side(&mut verts, &mut idx, &corners, dx, dz, yb, yt, d, mat.side, id);
+                    }
+                }
+            }
+        }
+    }
+    MeshData::from_opaque(CpuMesh { verts, idx })
+}
+
+fn prism_capped(
+    verts: &mut Vec<Vert>,
+    idx: &mut Vec<u32>,
+    corners: &[(f64, f64); 6],
+    dx: f32,
+    dz: f32,
+    y0: i32,
+    y1: i32,
+    layer: f32,
+    id: u8,
+    above: u8,
+    below: u8,
+) {
+    let yb = y0 as f32 * layer;
+    let yt = (y1 + 1) as f32 * layer;
+    let top = materials::get(id).top;
+    let side_c = materials::get(id).side;
+    if !hides_face(above, id) {
+        cap(verts, idx, corners, dx, dz, yt, true, top, id, 0.0);
+    }
+    if !hides_face(below, id) {
+        cap(verts, idx, corners, dx, dz, yb, false, side_c, id, 1.0);
+    }
+    for d in 0..6 {
+        side(verts, idx, corners, dx, dz, yb, yt, d, side_c, id);
     }
 }
 

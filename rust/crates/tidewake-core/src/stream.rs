@@ -89,18 +89,23 @@ pub struct GenJob {
     pub version: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SectionKey {
     pub cq: i32,
     pub cr: i32,
     pub sy: i32,
+    /// 0 near, 1 far. Near and far meshes must not share a slot.
+    pub lod: u8,
 }
 
 /// One section plus a one-cell border: 18×18×18. The worker meshes this, not a cloned column.
+/// `realm` is the column's 16×16 realm map, carried alongside the blocks.
 pub struct PaddedSnapshot {
     pub key: SectionKey,
     pub blocks: Box<[u8; 18 * 18 * 18]>,
+    pub realm: [u8; 256],
     pub version: u64,
+    pub edit: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
