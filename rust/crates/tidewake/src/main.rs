@@ -23,7 +23,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use tidewake_render::{Atmosphere, RenderWorld};
 use tidewake_ui::Screen;
@@ -326,7 +326,11 @@ impl ApplicationHandler for App {
                     );
                     if backdrop {
                         let (cx, cy, cz, _, _) = game.view_cam();
-                        let cloud = tidewake_mesh::cloud_sea(game.time, [cx, cy, cz]);
+                        let cloud = if game.prefs.clouds {
+                            tidewake_mesh::cloud_sea(game.time, [cx, cy, cz])
+                        } else {
+                            tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() }
+                        };
                         let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
                         for mob in game.mobs.iter().filter(|m| m.alive) {
                             let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
@@ -415,6 +419,11 @@ impl ApplicationHandler for App {
                     log::error!("render failed: {err}");
                     event_loop.exit();
                     return;
+                }
+                let fullscreen = self.game.as_ref().is_some_and(|g| g.prefs.fullscreen);
+                let now_full = window.fullscreen().is_some();
+                if fullscreen != now_full {
+                    window.set_fullscreen(if fullscreen { Some(Fullscreen::Borderless(None)) } else { None });
                 }
                 if fps_n == 0 {
                     let _ = window.set_title(&format!(

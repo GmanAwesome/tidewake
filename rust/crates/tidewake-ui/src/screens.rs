@@ -56,6 +56,10 @@ pub enum UiAction {
     ConfirmLetGo,
     CancelModal,
     CommitRename,
+    PrefToggle(u8),
+    PrefSet(u8, i32),
+    GrabPref(u8),
+    CraftPocket,
 }
 
 /// One hotbar or backpack cell. An empty label means the slot is empty.
@@ -119,9 +123,55 @@ pub struct UiModel {
     pub modal: u8,
     pub rename_text: String,
     pub sky_info: Vec<String>,
+    pub prefs: PlayPrefs,
+    pub drag_pref: Option<u8>,
     pub toast_title: String,
     pub toast_sub: String,
     pub toast_left: f32,
+}
+
+/// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
+#[derive(Clone, Debug)]
+pub struct PlayPrefs {
+    pub view_distance: i32,
+    pub far_distance: i32,
+    pub sensitivity: i32,
+    pub invert_y: bool,
+    pub music: i32,
+    pub sounds: i32,
+    pub ui_scale: i32,
+    pub fps_limit: i32,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub clouds: bool,
+    pub head_bob: bool,
+    pub motes: bool,
+    pub creatures: bool,
+    pub dusk_critters: bool,
+    pub fov: i32,
+}
+
+impl Default for PlayPrefs {
+    fn default() -> Self {
+        Self {
+            view_distance: 8,
+            far_distance: 16,
+            sensitivity: 100,
+            invert_y: false,
+            music: 70,
+            sounds: 80,
+            ui_scale: 0,
+            fps_limit: 60,
+            fullscreen: false,
+            vsync: true,
+            clouds: true,
+            head_bob: true,
+            motes: true,
+            creatures: true,
+            dusk_critters: true,
+            fov: 70,
+        }
+    }
 }
 
 /// What the window saw since the last frame.
@@ -238,6 +288,14 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
                 actions.push(UiAction::SliderSet(index, value));
             }
         }
+        if let Some(id) = model.drag_pref {
+            let (panel, _) = settings_chrome(input.fw, input.fh);
+            if let Some(row) = settings_controls(panel).get(id as usize).copied() {
+                if let Some(value) = pref_value_at(row, input.cursor[0], id as usize) {
+                    actions.push(UiAction::PrefSet(id, value));
+                }
+            }
+        }
     }
     // World-shape sliders belong to Dream a New Sky only. Settings arrows
     // change look speed and must not nudge island generation.
@@ -256,7 +314,9 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
             actions.push(UiAction::SliderNudge(step));
         }
     } else if model.screen == Screen::Settings && (input.arrows[2] || input.arrows[3]) {
-        actions.push(UiAction::CycleLook);
+        let delta = if input.arrows[2] { -5 } else { 5 };
+        let value = (model.prefs.sensitivity + delta).clamp(20, 300);
+        actions.push(UiAction::PrefSet(2, value));
     }
     let menu = !matches!(model.screen, Screen::Play | Screen::Loading);
     UiFrame {
@@ -391,19 +451,26 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.30]);
             let (panel, done) = settings_chrome(fw, fh);
             paper_panel(ui, panel);
-            ui.text(0, "Settings", fw * 0.5, panel.y + 48.0, 32.0, ink, true);
-            let rows = [
-                format!("Look speed    {:.0}%", model.look_sens * 100.0),
-                format!("Invert look    {}", if model.invert_y { "on" } else { "off" }),
-                format!("Music    {}", if model.music_on { "on" } else { "off" }),
-                "Cloud sea    on".to_string(),
-            ];
-            for (i, line) in rows.iter().enumerate() {
-                let y = panel.y + 90.0 + i as f32 * 52.0;
-                ui.round_rect(panel.x + 26.0, y, panel.w - 52.0, 42.0, 8.0, [1.0, 1.0, 1.0, 0.9]);
-                ui.text(1, line, panel.x + 42.0, y + 28.0, 16.0, ink, false);
+            ui.text(0, "Settings", fw * 0.5, panel.y + 36.0, 28.0, ink, true);
+            for (i, row) in settings_controls(panel).iter().enumerate() {
+                let hot = row.hit(input.cursor[0], input.cursor[1]) || model.drag_pref == Some(i as u8);
+                if pref_toggle(i) {
+                    toggle_row(ui, *row, pref_name(i), pref_on(&model.prefs, i), hot);
+                } else {
+                    let (value, shown) = pref_slider(&model.prefs, i);
+                    let (lo, hi) = pref_range(i);
+                    ui.round_rect(row.x, row.y, row.w, row.h, 8.0, if hot { [1.0, 1.0, 1.0, 0.98] } else { [1.0, 1.0, 1.0, 0.86] });
+                    ui.text(1, pref_name(i), row.x + 10.0, row.y + 22.0, 13.0, ink, false);
+                    let tx0 = row.x + row.w * 0.46;
+                    let tx1 = row.x + row.w - 8.0;
+                    let t = if hi > lo { (value - lo) as f32 / (hi - lo) as f32 } else { 0.0 };
+                    ui.round_rect(tx0, row.y + row.h * 0.5 - 3.0, (tx1 - tx0).max(4.0), 6.0, 3.0, [0.85, 0.83, 0.91, 1.0]);
+                    ui.round_rect(tx0, row.y + row.h * 0.5 - 3.0, (tx1 - tx0).max(4.0) * t.clamp(0.0, 1.0), 6.0, 3.0, [0.55, 0.50, 0.86, 1.0]);
+                    ui.hexagon(tx0 + (tx1 - tx0) * t.clamp(0.0, 1.0), row.y + row.h * 0.5, 6.0, white);
+                    let tw = ui.fonts.width(2, &shown, 11.0);
+                    ui.text(2, &shown, row.x + row.w - 8.0 - tw, row.y + 14.0, 11.0, muted, false);
+                }
             }
-            ui.text(1, "Left and right change look speed. Click invert to flip it.", panel.x + 26.0, panel.y + panel.h - 90.0, 13.0, muted, false);
             pill(ui, done, "Done", true, input);
         }
         Screen::Pause => {
@@ -466,7 +533,9 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                 ui.text(1, &format!("{}", i + 1), x + 6.0, y + 16.0, 10.0, muted, false);
             }
             ui.text(2, "Pocket craft", panel.x + 26.0, panel.y + 190.0, 14.0, ink, false);
-            ui.text(1, "The first four slots are the 2x2 pocket. Right-click a bench for the full grid.", panel.x + 26.0, panel.y + 214.0, 13.0, muted, false);
+            ui.text(1, "The first four slots are the 2x2 pocket. Heartwood in the first slot becomes Planks.", panel.x + 26.0, panel.y + 214.0, 13.0, muted, false);
+            let craft = Button { x: panel.x + 26.0, y: panel.y + 236.0, w: 180.0, h: 38.0 };
+            pill(ui, craft, "Craft", true, input);
             pill(ui, backpack_close(fw, fh), "Close", true, input);
         }
         Screen::Loading => {
@@ -673,14 +742,21 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
             }
         }
         Screen::Settings => {
-            let (_, done) = settings_chrome(fw, fh);
-            let rows = settings_rows(fw, fh);
-            if rows[0].hit(mx, my) {
-                out.push(UiAction::CycleLook);
-            } else if rows[1].hit(mx, my) {
-                out.push(UiAction::ToggleInvert);
-            } else if done.hit(mx, my) {
+            let (panel, done) = settings_chrome(fw, fh);
+            if done.hit(mx, my) {
                 out.push(UiAction::CloseMenu);
+            } else {
+                for (i, row) in settings_controls(panel).iter().enumerate() {
+                    if row.hit(mx, my) {
+                        if pref_toggle(i) {
+                            out.push(UiAction::PrefToggle(i as u8));
+                        } else if let Some(value) = pref_value_at(*row, mx, i) {
+                            out.push(UiAction::GrabPref(i as u8));
+                            out.push(UiAction::PrefSet(i as u8, value));
+                        }
+                        break;
+                    }
+                }
             }
         }
         Screen::Pause => {
@@ -709,7 +785,14 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
             }
         }
         Screen::Backpack => {
-            if backpack_close(fw, fh).hit(mx, my) {
+            let pw = 640.0_f32.min(fw - 40.0);
+            let ph = 420.0_f32.min(fh - 40.0);
+            let px = (fw - pw) * 0.5;
+            let py = (fh - ph) * 0.5;
+            let craft = Button { x: px + 26.0, y: py + 236.0, w: 180.0, h: 38.0 };
+            if craft.hit(mx, my) {
+                out.push(UiAction::CraftPocket);
+            } else if backpack_close(fw, fh).hit(mx, my) {
                 out.push(UiAction::CloseBackpack);
             }
         }
@@ -866,7 +949,7 @@ fn newsky_chrome(fw: f32, fh: f32) -> (Button, Button, Button) {
 
 fn settings_chrome(fw: f32, fh: f32) -> (Button, Button) {
     let pw = (860.0_f32).min(fw - 30.0);
-    let ph = (520.0_f32).min(fh - 30.0);
+    let ph = (640.0_f32).min(fh - 24.0);
     let px = (fw - pw) * 0.5;
     let py = (fh - ph) * 0.5;
     let done = Button { x: fw * 0.5 - 110.0, y: from_bottom(fh, py + 22.0, 40.0), w: 220.0, h: 40.0 };
@@ -1088,14 +1171,97 @@ fn backpack_close(fw: f32, fh: f32) -> Button {
     Button { x: px + pw - 170.0, y: py + ph - 60.0, w: 140.0, h: 38.0 }
 }
 
-fn settings_rows(fw: f32, fh: f32) -> [Button; 4] {
-    let (panel, _) = settings_chrome(fw, fh);
-    std::array::from_fn(|i| Button {
-        x: panel.x + 26.0,
-        y: panel.y + 90.0 + i as f32 * 52.0,
-        w: panel.w - 52.0,
-        h: 42.0,
+fn settings_controls(panel: Button) -> [Button; 16] {
+    let cw = (panel.w - 78.0) / 2.0;
+    let rh = 32.0;
+    let gap = 6.0;
+    std::array::from_fn(|i| {
+        let col = i % 2;
+        let row = i / 2;
+        Button {
+            x: panel.x + 26.0 + col as f32 * (cw + 26.0),
+            y: panel.y + 62.0 + row as f32 * (rh + gap),
+            w: cw,
+            h: rh,
+        }
     })
+}
+
+fn pref_toggle(i: usize) -> bool {
+    matches!(i, 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14)
+}
+
+fn pref_name(i: usize) -> &'static str {
+    [
+        "Detail distance", "Far distance", "Look speed", "Invert look", "Music", "Sounds", "Interface size", "Frame limit",
+        "Fullscreen", "VSync", "Cloud sea", "Gentle head bob", "Floating motes", "Friendly creatures", "Gloomlings at dusk", "Field of view",
+    ][i]
+}
+
+fn pref_on(p: &PlayPrefs, i: usize) -> bool {
+    match i {
+        3 => p.invert_y,
+        8 => p.fullscreen,
+        9 => p.vsync,
+        10 => p.clouds,
+        11 => p.head_bob,
+        12 => p.motes,
+        13 => p.creatures,
+        14 => p.dusk_critters,
+        _ => false,
+    }
+}
+
+fn pref_range(i: usize) -> (i32, i32) {
+    match i {
+        0 => (3, 20),
+        1 => (3, 35),
+        2 => (20, 300),
+        4 | 5 => (0, 100),
+        6 => (0, 4),
+        7 => (0, 5),
+        15 => (50, 110),
+        _ => (0, 1),
+    }
+}
+
+fn pref_slider(p: &PlayPrefs, i: usize) -> (i32, String) {
+    match i {
+        0 => (p.view_distance, format!("{} chunks", p.view_distance)),
+        1 => (p.far_distance, if p.far_distance > p.view_distance { format!("{} chunks", p.far_distance) } else { "off".into() }),
+        2 => (p.sensitivity, format!("{}%", p.sensitivity)),
+        4 => (p.music, format!("{}%", p.music)),
+        5 => (p.sounds, format!("{}%", p.sounds)),
+        6 => (p.ui_scale, ["auto", "small", "medium", "large", "huge"][p.ui_scale.clamp(0, 4) as usize].into()),
+        7 => {
+            let choices = [30, 60, 90, 120, 144, 0];
+            let idx = choices.iter().position(|v| *v == p.fps_limit).unwrap_or(1) as i32;
+            let shown = if p.fps_limit == 0 { "none".into() } else { format!("{} fps", p.fps_limit) };
+            (idx, shown)
+        }
+        15 => (p.fov, format!("{}°", p.fov)),
+        _ => (0, String::new()),
+    }
+}
+
+fn pref_value_at(row: Button, mx: f32, i: usize) -> Option<i32> {
+    let (lo, hi) = pref_range(i);
+    let tx0 = row.x + row.w * 0.46;
+    let tx1 = row.x + row.w - 8.0;
+    let t = ((mx - tx0) / (tx1 - tx0).max(1.0)).clamp(0.0, 1.0);
+    Some(lo + (t * (hi - lo) as f32).round() as i32)
+}
+
+fn toggle_row(ui: &mut Writer, b: Button, label: &str, on: bool, hot: bool) {
+    ui.round_rect(b.x, b.y, b.w, b.h, 8.0, if hot { [1.0, 1.0, 1.0, 0.98] } else { [1.0, 1.0, 1.0, 0.86] });
+    ui.text(1, label, b.x + 10.0, b.y + 22.0, 13.0, [0.24, 0.22, 0.34, 1.0], false);
+    let kw = 36.0;
+    let kh = 18.0;
+    let kx = b.x + b.w - kw - 8.0;
+    let ky = b.y + (b.h - kh) * 0.5;
+    ui.round_rect(kx, ky, kw, kh, kh * 0.5, if on { [0.98, 0.62, 0.52, 1.0] } else { [0.82, 0.80, 0.88, 1.0] });
+    let knob = if on { kx + kw - kh * 0.5 } else { kx + kh * 0.5 };
+    ui.circle(knob, ky + kh * 0.5, kh * 0.5 - 2.0, [1.0, 1.0, 1.0, 1.0]);
 }
 
 fn rest_buttons(fw: f32, fh: f32) -> [Button; 5] {

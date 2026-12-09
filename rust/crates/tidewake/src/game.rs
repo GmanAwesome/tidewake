@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
-use tidewake_core::config::{CHUNK, FOV_DEG, LAYER, REACH, VERSION};
+use tidewake_core::config::{CHUNK, LAYER, REACH, VERSION};
 use tidewake_core::hex::{center, cell_at, chunk_of};
 use tidewake_core::lesson;
 use tidewake_core::mobs::Mob;
@@ -23,7 +23,7 @@ use tidewake_core::settings::Settings;
 use winit::window::Window;
 
 use tidewake_render::{RenderWorld, SectionKey};
-use tidewake_ui::{present, Bearing, Fonts, Screen, UiAction, UiInput, UiModel, UiSlot};
+use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput, UiModel, UiSlot};
 
 use crate::music::{self, Theme};
 use crate::pool;
@@ -101,6 +101,8 @@ pub(crate) struct Game {
     pub(crate) rename_text: String,
     pub(crate) sky_info: Vec<String>,
     pub(crate) mouse_left: bool,
+    pub(crate) prefs: PlayPrefs,
+    pub(crate) drag_pref: Option<u8>,
     pub(crate) last_sky: Option<(usize, std::time::Instant)>,
     pub(crate) time: f32,
     pub(crate) save: SkySave,
@@ -207,6 +209,8 @@ impl Game {
             rename_text: String::new(),
             sky_info: Vec::new(),
             mouse_left: false,
+            prefs: load_prefs(),
+            drag_pref: None,
             last_sky: None,
             time: 0.0,
             save: SkySave::fresh("unsaved", 7, false, 0.0, 40.0, 0.0),
@@ -270,6 +274,7 @@ impl Game {
         if std::env::var("TIDEWAKE_VIEW").ok().as_deref() == Some("third") {
             game.cam_view = 1;
         }
+        game.apply_prefs();
         game
     }
 
@@ -479,19 +484,23 @@ impl Game {
                     mob.cruise_y = my;
                     self.mobs.push(mob);
                 }
-            } else {
+            } else if self.prefs.creatures {
                 for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
                     let ang = i as f64 * 1.05;
                     self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
                 }
-                self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
+                if self.prefs.dusk_critters {
+                    self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
+                }
                 self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
             }
             self.motes.clear();
-            for i in 0..10 {
-                let ang = i as f64 * 0.9;
-                let dist = 4.0 + (i % 4) as f64 * 2.0;
-                self.motes.push((x + ang.cos() * dist, y + 1.2, z + ang.sin() * dist));
+            if self.prefs.motes {
+                for i in 0..10 {
+                    let ang = i as f64 * 0.9;
+                    let dist = 4.0 + (i % 4) as f64 * 2.0;
+                    self.motes.push((x + ang.cos() * dist, y + 1.2, z + ang.sin() * dist));
+                }
             }
         }
         if self.screen == Screen::Play {
@@ -1194,6 +1203,7 @@ impl Game {
         self.ui_in.cursor = self.mouse;
         if !self.mouse_left {
             self.drag_slider = None;
+            self.drag_pref = None;
         }
         self.ui_in.left_down = self.mouse_left;
         self.ui_in.left_pressed = self.clicked;
@@ -1274,6 +1284,8 @@ impl Game {
             modal: self.modal,
             rename_text: self.rename_text.clone(),
             sky_info: self.sky_info.clone(),
+            prefs: self.prefs.clone(),
+            drag_pref: self.drag_pref,
             toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
             toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
             toast_left: self.toast_left,
@@ -1368,6 +1380,74 @@ impl Game {
             UiAction::ConfirmLetGo => self.let_go_sky(),
             UiAction::CancelModal => self.modal = 0,
             UiAction::CommitRename => self.commit_rename(),
+            UiAction::PrefToggle(id) => {
+                self.toggle_pref(id);
+                self.apply_prefs();
+            }
+            UiAction::GrabPref(id) => self.drag_pref = Some(id),
+            UiAction::PrefSet(id, value) => {
+                self.set_pref(id, value);
+                self.apply_prefs();
+            }
+            UiAction::CraftPocket => {
+                if self.save.craft_pocket() {
+                    self.cue(Cue::Craft);
+                }
+            }
+        }
+    }
+
+    fn toggle_pref(&mut self, id: u8) {
+        let p = &mut self.prefs;
+        match id {
+            3 => p.invert_y = !p.invert_y,
+            8 => p.fullscreen = !p.fullscreen,
+            9 => p.vsync = !p.vsync,
+            10 => p.clouds = !p.clouds,
+            11 => p.head_bob = !p.head_bob,
+            12 => p.motes = !p.motes,
+            13 => p.creatures = !p.creatures,
+            14 => p.dusk_critters = !p.dusk_critters,
+            _ => {}
+        }
+        save_prefs(p);
+    }
+
+    fn set_pref(&mut self, id: u8, value: i32) {
+        let p = &mut self.prefs;
+        match id {
+            0 => p.view_distance = value.clamp(3, 20),
+            1 => p.far_distance = value.clamp(p.view_distance, 35),
+            2 => p.sensitivity = value.clamp(20, 300),
+            4 => p.music = value.clamp(0, 100),
+            5 => p.sounds = value.clamp(0, 100),
+            6 => p.ui_scale = value.clamp(0, 4),
+            7 => p.fps_limit = [30, 60, 90, 120, 144, 0][value.clamp(0, 5) as usize],
+            15 => p.fov = value.clamp(50, 110),
+            _ => {}
+        }
+        if p.far_distance < p.view_distance {
+            p.far_distance = p.view_distance;
+        }
+        save_prefs(p);
+    }
+
+    fn apply_prefs(&mut self) {
+        self.look_sens = self.prefs.sensitivity as f32 / 100.0;
+        self.invert_y = self.prefs.invert_y;
+        self.music_volume = self.prefs.music as f32 / 100.0;
+        self.sfx_volume = self.prefs.sounds as f32 / 100.0;
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.set_volume(self.sfx_volume);
+        }
+        if !self.prefs.motes {
+            self.motes.clear();
+        }
+        if !self.prefs.creatures {
+            self.mobs.retain(|m| m.name.is_some());
+        }
+        if !self.prefs.dusk_critters {
+            self.mobs.retain(|m| m.kind != "gloomling" && m.kind != "brute");
         }
     }
 
@@ -1534,6 +1614,13 @@ impl Game {
         if matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings) {
             return (self.cam.x, self.cam.y, self.cam.z, self.cam.yaw, self.cam.pitch);
         }
+        let mut ey = ey;
+        if self.prefs.head_bob && self.player.on_ground && self.cam_view == 0 {
+            let spd = self.player.vx.hypot(self.player.vz);
+            if spd > 0.2 {
+                ey += (self.time * spd as f32 * 2.2).sin() as f64 * 0.04;
+            }
+        }
         if self.cam_view == 0 || self.screen != Screen::Play {
             return (ex, ey, ez, yaw, pitch);
         }
@@ -1592,7 +1679,7 @@ impl Game {
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
-        let proj = wgpu_projection(FOV_DEG.to_radians(), aspect, 0.08, 800.0);
+        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, 800.0);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
@@ -1619,6 +1706,67 @@ fn chunk_of_cam(x: f64, z: f64) -> (i32, i32) {
 }
 
 /// Java `String.hashCode`, matching `noise.seed_from_text`. Integers pass through.
+fn prefs_path() -> std::path::PathBuf {
+    let skies = save::skies_dir();
+    skies.parent().unwrap_or(std::path::Path::new(".")).join("settings.json")
+}
+
+fn load_prefs() -> PlayPrefs {
+    let mut prefs = PlayPrefs::default();
+    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return prefs };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "view_distance" => prefs.view_distance = v.parse().unwrap_or(prefs.view_distance),
+            "far_distance" => prefs.far_distance = v.parse().unwrap_or(prefs.far_distance),
+            "sensitivity" => prefs.sensitivity = v.parse().unwrap_or(prefs.sensitivity),
+            "invert_y" => prefs.invert_y = v == "1",
+            "music" => prefs.music = v.parse().unwrap_or(prefs.music),
+            "sounds" => prefs.sounds = v.parse().unwrap_or(prefs.sounds),
+            "ui_scale" => prefs.ui_scale = v.parse().unwrap_or(prefs.ui_scale),
+            "fps_limit" => prefs.fps_limit = v.parse().unwrap_or(prefs.fps_limit),
+            "fullscreen" => prefs.fullscreen = v == "1",
+            "vsync" => prefs.vsync = v == "1",
+            "clouds" => prefs.clouds = v == "1",
+            "head_bob" => prefs.head_bob = v == "1",
+            "motes" => prefs.motes = v == "1",
+            "creatures" => prefs.creatures = v == "1",
+            "dusk_critters" => prefs.dusk_critters = v == "1",
+            "fov" => prefs.fov = v.parse().unwrap_or(prefs.fov),
+            _ => {}
+        }
+    }
+    prefs.view_distance = prefs.view_distance.clamp(3, 20);
+    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, 35);
+    prefs.fov = prefs.fov.clamp(50, 110);
+    prefs
+}
+
+fn save_prefs(p: &PlayPrefs) {
+    let text = format!(
+        "view_distance={}\nfar_distance={}\nsensitivity={}\ninvert_y={}\nmusic={}\nsounds={}\nui_scale={}\nfps_limit={}\nfullscreen={}\nvsync={}\nclouds={}\nhead_bob={}\nmotes={}\ncreatures={}\ndusk_critters={}\nfov={}\n",
+        p.view_distance,
+        p.far_distance,
+        p.sensitivity,
+        u8::from(p.invert_y),
+        p.music,
+        p.sounds,
+        p.ui_scale,
+        p.fps_limit,
+        u8::from(p.fullscreen),
+        u8::from(p.vsync),
+        u8::from(p.clouds),
+        u8::from(p.head_bob),
+        u8::from(p.motes),
+        u8::from(p.creatures),
+        u8::from(p.dusk_critters),
+        p.fov,
+    );
+    let _ = std::fs::write(prefs_path(), text);
+}
+
 fn seed_from_text(text: &str) -> Option<i64> {
     let text = text.trim();
     if text.is_empty() {
