@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Tidewake wgpu renderer."
 
 [dependencies]
+tidewake-core = { path = "../tidewake-core" }
 tidewake-mesh = { path = "../tidewake-mesh" }
 tidewake-ui = { path = "../tidewake-ui" }
 wgpu.workspace = true

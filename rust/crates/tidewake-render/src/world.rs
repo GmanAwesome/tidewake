@@ -160,9 +160,16 @@ impl RenderWorld {
         self.entities = Some(self.gpu.upload(verts, idx));
     }
 
-    /// Icon quads for items and the journal. The live UI path still draws text
-    /// through `UiFrame`; this is the hook Phase 1A/1B will fill.
-    pub fn draw_icon(&mut self, _slot: u32, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    /// Draw one isometric block icon into the frame. `slot` is a material id.
+    /// `x, y, w, h` are framebuffer pixels, origin at the top left.
+    /// Call this before `frame`. The UV of that cell is `icon_uv`.
+    pub fn draw_icon(&mut self, slot: u32, x: f32, y: f32, w: f32, h: f32) {
+        self.gpu.push_icon(slot, x, y, w, h);
+    }
+
+    pub fn icon_uv(&self, slot: u32) -> [f32; 4] {
+        crate::icons::uv_rect(slot)
+    }
 
     pub fn section_count(&self) -> usize {
         self.sections.len()

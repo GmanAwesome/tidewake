@@ -2285,7 +2285,9 @@ version = "2.1.0"
 dependencies = [
  "bytemuck",
  "log",
+ "naga",
  "pollster",
+ "tidewake-core",
  "tidewake-mesh",
  "tidewake-ui",
  "wgpu",

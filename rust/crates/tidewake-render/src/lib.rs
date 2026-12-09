@@ -4,6 +4,7 @@
 //! sets the atmosphere, and `render` draws one frame.
 
 mod atmo;
+mod icons;
 mod packed;
 mod world;
 pub use world::{Atmosphere, RenderWorld, SectionKey};
@@ -141,6 +142,10 @@ pub struct Gpu {
     noise_sampler: wgpu::Sampler,
     _noise: wgpu::Texture,
     pack: packed::PackPipes,
+    icon_pipeline: wgpu::RenderPipeline,
+    icon_bind: wgpu::BindGroup,
+    _icon_tex: wgpu::Texture,
+    icon_verts: Vec<icons::IconVert>,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
@@ -298,6 +303,7 @@ impl Gpu {
             ..Default::default()
         });
         let pack = packed::make(&device, &queue, format);
+        let (icon_pipeline, icon_bind, icon_tex) = icons::pipeline(&device, &queue, format);
 
         Ok(Self {
             surface,
@@ -324,6 +330,10 @@ impl Gpu {
             noise_sampler,
             _noise: noise,
             pack,
+            icon_pipeline,
+            icon_bind,
+            _icon_tex: icon_tex,
+            icon_verts: Vec::new(),
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
@@ -468,6 +478,18 @@ impl Gpu {
             &self.pack.tint_view,
         );
         GpuMesh { vbuf, ibuf, uni, bind, n_idx: n }
+    }
+
+    pub fn push_icon(&mut self, slot: u32, x: f32, y: f32, w: f32, h: f32) {
+        let sw = self.config.width.max(1) as f32;
+        let sh = self.config.height.max(1) as f32;
+        let uv = icons::uv_rect(slot);
+        let ndc = |px: f32, py: f32| [px / sw * 2.0 - 1.0, 1.0 - py / sh * 2.0];
+        let p = [ndc(x, y), ndc(x + w, y), ndc(x + w, y + h), ndc(x, y + h)];
+        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+        for i in [0usize, 1, 2, 0, 2, 3] {
+            self.icon_verts.push(icons::IconVert { pos: p[i], uv: uvs[i] });
+        }
     }
 
     pub fn write_uni(&self, mesh: &GpuMesh, uni: &FrameUni) {
@@ -646,6 +668,32 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pack.trans);
             draw_meshes(&mut pass, trans);
+        }
+        if !self.icon_verts.is_empty() {
+            use wgpu::util::DeviceExt;
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("icons"),
+                contents: bytemuck::cast_slice(&self.icon_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let n = self.icon_verts.len() as u32;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("icons"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.icon_pipeline);
+            pass.set_bind_group(0, &self.icon_bind, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..n, 0..1);
+            drop(pass);
+            self.icon_verts.clear();
         }
         if !ui.is_empty() {
             use wgpu::util::DeviceExt;
