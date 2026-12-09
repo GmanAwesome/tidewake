@@ -223,10 +223,22 @@ impl Default for UiInput {
     }
 }
 
+/// One isometric block icon. Coordinates are logical pixels, origin at the top left.
+#[derive(Clone, Copy, Debug)]
+pub struct IconSpot {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// What to draw, and what the click or key meant.
 pub struct UiFrame {
     pub font_verts: Vec<crate::UiVert>,
     pub icon_verts: Vec<crate::UiVert>,
+    /// Block ids the shell passes to `RenderWorld::draw_icon`.
+    pub icons: Vec<IconSpot>,
     pub actions: Vec<UiAction>,
     pub captures_keyboard: bool,
     pub captures_mouse: bool,
@@ -243,6 +255,7 @@ const LOAD_LINES: [&str; 5] = [
 pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
     let mut font_verts = Vec::new();
     let mut icon_verts = Vec::new();
+    let mut icons = Vec::new();
     let fw = input.fw;
     let fh = input.fh;
     {
@@ -250,6 +263,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
             fonts,
             verts: &mut font_verts,
             icons: &mut icon_verts,
+            spots: &mut icons,
             w: fw,
             h: fh,
         };
@@ -322,6 +336,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
     UiFrame {
         font_verts,
         icon_verts,
+        icons,
         actions,
         captures_keyboard: model.screen == Screen::NewSky || model.modal == 1 || model.command.is_some(),
         captures_mouse: menu || model.screen == Screen::Loading,
@@ -996,7 +1011,9 @@ fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
     };
     let cx = x + size * 0.5;
     let cy = y + size * 0.42;
-    if craft::food_of(id) > 0 {
+    if id > 0 && (id as usize) < materials::N {
+        ui.spots.push(IconSpot { id: id as u32, x, y, w: size, h: size });
+    } else if craft::food_of(id) > 0 {
         ui.circle(cx, cy, size * 0.32, col);
         ui.circle(cx - size * 0.08, cy - size * 0.08, size * 0.08, [1.0, 1.0, 1.0, 0.45]);
     } else if (274..=294).contains(&id) || id == 311 || id == 294 {

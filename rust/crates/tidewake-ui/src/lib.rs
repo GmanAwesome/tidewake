@@ -5,7 +5,7 @@
 
 mod screens;
 
-pub use screens::{present, to_logical, Bearing, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
+pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
 pub struct PlayerView {
@@ -156,6 +156,8 @@ pub struct Writer<'a> {
     pub verts: &'a mut Vec<UiVert>,
     /// Textured item and journal icons. A separate list so a later pass can bind another texture.
     pub icons: &'a mut Vec<UiVert>,
+    /// Block icons the renderer paints from the isometric atlas.
+    pub spots: &'a mut Vec<IconSpot>,
     pub w: f32,
     pub h: f32,
 }
@@ -333,7 +335,8 @@ mod tests {
         let mut fonts = Fonts::load();
         let mut verts = Vec::new();
         let mut icons = Vec::new();
-        let mut ui = Writer { fonts: &mut fonts, verts: &mut verts, icons: &mut icons, w: 200.0, h: 200.0 };
+        let mut spots = Vec::new();
+        let mut ui = Writer { fonts: &mut fonts, verts: &mut verts, icons: &mut icons, spots: &mut spots, w: 200.0, h: 200.0 };
         ui.round_rect(10.0, 10.0, 80.0, 40.0, 12.0, [1.0, 1.0, 1.0, 0.4]);
         // 3 body rects (18 verts) + 4 quarter fans of 6 triangles (72 verts).
         // A full disc on each corner is 12*3*4 = 144 verts and blooms where it overlaps the body.

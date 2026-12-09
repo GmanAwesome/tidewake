@@ -71,6 +71,7 @@ pub struct RenderWorld {
     sky: Atmosphere,
     /// Last inverse view-projection. The live shader does not read it yet.
     inv_vp: [[f32; 4]; 4],
+    clouds: bool,
 }
 
 impl RenderWorld {
@@ -81,7 +82,12 @@ impl RenderWorld {
             entities: None,
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
+            clouds: true,
         })
+    }
+
+    pub fn set_clouds(&mut self, on: bool) {
+        self.clouds = on;
     }
 
     pub fn gpu(&self) -> &Gpu {
@@ -202,12 +208,13 @@ impl RenderWorld {
     }
 
     fn draw(&mut self, _cam: [f32; 3], _vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color, readback: bool) -> Result<Option<Vec<u8>>, String> {
+        let clouds = self.clouds;
         let RenderWorld { gpu, sections, entities, .. } = self;
         let opaque: Vec<&GpuMesh> = sections.values().map(|s| &s.opaque).collect();
         let cutout: Vec<&GpuMesh> = sections.values().map(|s| &s.cutout).collect();
         let trans: Vec<&GpuMesh> = sections.values().map(|s| &s.trans).collect();
         let ents: Vec<&GpuMesh> = entities.iter().collect();
-        gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, true, readback)
+        gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, clouds, readback)
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {

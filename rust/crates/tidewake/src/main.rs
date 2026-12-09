@@ -362,7 +362,9 @@ impl ApplicationHandler for App {
                     dynamic.idx.extend(cpu.idx.into_iter().map(|i| i + base));
                 }
                 let (lw, lh) = game::logical_size(&window);
-                let ui = self.game.as_mut().unwrap().ui(lw, lh);
+                let (ui, icons) = self.game.as_mut().unwrap().ui(lw, lh);
+                let clouds = self.game.as_ref().unwrap().prefs.clouds;
+                let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;
                 let playing = !matches!(screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings)
                     || self.game.as_ref().unwrap().menu_world;
@@ -382,6 +384,10 @@ impl ApplicationHandler for App {
                 let n = self.game.as_ref().unwrap().chunks.len();
                 let world = self.gpu.as_mut().unwrap();
                 world.set_sky(sky);
+                world.set_clouds(clouds);
+                for icon in &icons {
+                    world.draw_icon(icon.id, icon.x * icon_scale, icon.y * icon_scale, icon.w * icon_scale, icon.h * icon_scale);
+                }
                 if playing {
                     world.set_entities(&dynamic.verts, &dynamic.idx);
                 } else {

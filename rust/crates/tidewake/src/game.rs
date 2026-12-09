@@ -274,6 +274,9 @@ impl Game {
         if std::env::var("TIDEWAKE_VIEW").ok().as_deref() == Some("third") {
             game.cam_view = 1;
         }
+        if let Some(t) = std::env::var("TIDEWAKE_TIME").ok().and_then(|s| s.parse().ok()) {
+            game.time = t;
+        }
         game.apply_prefs();
         game
     }
@@ -1196,7 +1199,7 @@ impl Game {
         marks
     }
 
-    pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> Vec<tidewake_ui::UiVert> {
+    pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> (Vec<tidewake_ui::UiVert>, Vec<tidewake_ui::IconSpot>) {
         self.ui_in.fw = fw;
         self.ui_in.fh = fh;
         self.ui_in.cursor = self.mouse;
@@ -1228,7 +1231,7 @@ impl Game {
         }
         let mut verts = frame.font_verts;
         verts.extend(frame.icon_verts);
-        verts
+        (verts, frame.icons)
     }
 
     pub(crate) fn ui_model(&self) -> UiModel {
