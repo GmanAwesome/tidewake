@@ -192,9 +192,8 @@ impl ApplicationHandler for App {
                         KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => {
                             game.player.drifting = !game.player.drifting;
                         }
-                        KeyCode::F5 if down && game.screen == Screen::Play => {
-                            game.cam_view = (game.cam_view + 1) % 3;
-                        }
+                        KeyCode::F5 if down && game.screen == Screen::Play => game.cycle_view(),
+                        KeyCode::KeyV if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.screen == Screen::NewSky => game.ui_in.enter = true,
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
@@ -220,7 +219,6 @@ impl ApplicationHandler for App {
                             game.screen = Screen::Play;
                         }
                         KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
-                        KeyCode::KeyV if down && game.screen == Screen::Play => game.withdraw_panel(),
                         KeyCode::KeyG if down && game.screen == Screen::Play => {
                             if let Some(id) = game.glimmer.next_gift() {
                                 if game.glimmer.buy(id) {

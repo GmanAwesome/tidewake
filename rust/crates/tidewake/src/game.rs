@@ -85,8 +85,11 @@ pub(crate) struct Game {
     pub(crate) load_err: Option<String>,
     pub(crate) quit: bool,
     pub(crate) jump_edge: bool,
-    /// 0 first person, 1 behind, 2 in front. Starts behind so the wanderer is in view.
+    /// 0 first person, 1 behind, 2 in front. Starts in first person, matching 1.4.6.
     pub(crate) cam_view: u8,
+    pub(crate) toast_title: String,
+    pub(crate) toast_sub: String,
+    pub(crate) toast_left: f32,
     pub(crate) time: f32,
     pub(crate) save: SkySave,
     pub(crate) spawn: (f64, f64, f64),
@@ -173,7 +176,10 @@ impl Game {
             load_err: None,
             quit: false,
             jump_edge: false,
-            cam_view: 1,
+            cam_view: 0,
+            toast_title: String::new(),
+            toast_sub: String::new(),
+            toast_left: 0.0,
             time: 0.0,
             save: SkySave::fresh("unsaved", 7, false, 0.0, 40.0, 0.0),
             spawn: (0.0, 40.0, 0.0),
@@ -305,7 +311,20 @@ impl Game {
         self.cam.pitch = self.player.pitch;
     }
 
+    pub(crate) fn cycle_view(&mut self) {
+        self.cam_view = (self.cam_view + 1) % 3;
+        let title = match self.cam_view {
+            0 => "First person",
+            1 => "Third person",
+            _ => "Looking at you",
+        };
+        self.toast_title = title.into();
+        self.toast_sub = "F5 cycles the camera, like in many sandbox games.".into();
+        self.toast_left = 2.2;
+    }
+
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
+        self.toast_left = (self.toast_left - dt).max(0.0);
         let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
         if menu {
             self.ensure_menu_world();
@@ -994,6 +1013,7 @@ impl Game {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn withdraw_panel(&mut self) {
         let taken = match self.panel {
             Some(Panel::Kiln(i)) => {
@@ -1077,6 +1097,10 @@ impl Game {
             command: self.command.clone(),
             journal_tab: self.journal_tab,
             version: VERSION,
+            spires: self.save.stats.spires,
+            toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
+            toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
+            toast_left: self.toast_left,
         }
     }
 
