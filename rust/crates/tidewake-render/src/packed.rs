@@ -376,7 +376,8 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         let turf = textureLoad(tints, vec2<i32>(i32(realm), 0), 0).rgb;
         if (i.n.y > 0.5) { albedo = turf; }
         else if (abs(i.n.y) < 0.5) { albedo = mix(side.rgb, turf * 0.92, i.uv.y); }
-    } else if (flag == 3u) {
+    } else if (mat == 10u) {
+        // Only the base canopy block takes the realm tint. Coloured canopies keep their own palette.
         let canopy = textureLoad(tints, vec2<i32>(20 + i32(realm), 0), 0).rgb;
         albedo = select(canopy * 0.9, canopy, i.n.y > 0.5);
     } else if (mat == 8u) {

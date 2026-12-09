@@ -685,6 +685,19 @@ mod tests {
     }
 
     #[test]
+    fn meadow_turf_is_lime_and_azure_is_cyan() {
+        let px = realm_tints();
+        let meadow = &px[0..3];
+        assert!(meadow[0] > meadow[2] && meadow[1] > meadow[0], "meadow lime {meadow:?}");
+        let azure = &px[18 * 4..18 * 4 + 3];
+        assert!(azure[2] > azure[1] && azure[1] > azure[0], "azure cyan {azure:?}");
+        // Bytes of REALM_TURF[0] = (0.56, 0.80, 0.44).
+        assert!((meadow[0] as i32 - 143).abs() <= 1);
+        assert!((meadow[1] as i32 - 204).abs() <= 1);
+        assert!((meadow[2] as i32 - 112).abs() <= 1);
+    }
+
+    #[test]
     fn shared_side_of_two_stones_is_culled_and_the_underside_remains() {
         let s = snap(&[((0, 0, 0), id::STONE), ((1, 0, 0), id::STONE)]);
         let data = build(&s, false);

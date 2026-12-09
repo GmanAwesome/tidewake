@@ -250,7 +250,7 @@ pub struct Spawn {
 }
 
 pub fn find_spawn(gen: &Generator) -> Spawn {
-    use crate::hex::{center, ring};
+    use crate::hex::ring;
     const MID_LO: i32 = 80;
     const MID_HI: i32 = 170;
     let mid = (MID_LO + MID_HI) / 2;
@@ -1063,7 +1063,6 @@ fn stamp_spires(gen: &Generator, chunk: &mut Chunk) {
                     }
                 }
             }
-        }
     }
 }
 
@@ -1472,6 +1471,24 @@ mod tests {
         assert!((s.yaw.to_degrees() - -64.12781030451268).abs() < 0.05, "yaw {}", s.yaw.to_degrees());
         assert!((s.pitch.to_degrees() - 4.0).abs() < 1e-4);
         assert!((crate::config::LAYER - 0.85).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_waterfall_is_a_vertical_stream() {
+        let g = Generator::new(7, Settings::default());
+        let col = g.sample(-43, -35);
+        assert!(col.fall);
+        let chunk = generate(&g, -3, -3);
+        let lq = (-43 - (-3 * CHUNK as i64)) as i32;
+        let lr = (-35 - (-3 * CHUNK as i64)) as i32;
+        let lo = CLOUD_SEA.max(col.bottom - 40);
+        let mut water = 0;
+        for y in lo..=col.top {
+            if chunk.get(lq, y, lr) == id::WATER {
+                water += 1;
+            }
+        }
+        assert!(water > 20, "waterfall cells {water}, expected a column from {lo} to {}", col.top);
     }
 }
 

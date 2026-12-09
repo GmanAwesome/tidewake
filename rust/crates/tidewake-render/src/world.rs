@@ -60,6 +60,7 @@ struct Section {
     trans: GpuMesh,
     lights: Vec<tidewake_mesh::PointLight>,
     origin: [f32; 3],
+    #[allow(dead_code)]
     lod: u8,
 }
 

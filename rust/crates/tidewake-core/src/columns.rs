@@ -650,14 +650,23 @@ mod tests {
             (12, 63, true, 102, 89, 10, 0.24433623, 23.171611, false, false),
             (25, 57, true, 102, 93, 10, 0.22650044, 16.878823, false, true),
             (25, 59, true, 102, 77, 10, 0.49423570, 20.705372, false, false),
+            // World (62, -72) is axial (60, -48): Azure Fields, top 115.
+            // Axial (62, -72) itself is open sky. (-43, -35) is a waterfall column.
+            (60, -48, true, 115, 104, 18, 0.05334565, 43.95345657, false, false),
+            (62, -72, false, 24, 2, 18, -0.59116077, 0.0, false, false),
+            (-10, 20, false, 24, 2, 12, -1.25370888, 0.0, false, false),
+            (-43, -35, true, 427, 420, 14, 0.02503329, 26.96163275, false, false),
         ];
         for (q, r, land, top, bot, realm, e, rad, sk, pool) in rows {
             let c = g.sample(q, r);
             assert_eq!(c.land, land, "{q},{r}");
             assert_eq!((c.top, c.bottom, c.realm, c.skerry, c.pool), (top, bot, realm, sk, pool));
             assert!((c.e - e).abs() < 1e-6, "{} {}", c.e, e);
-            assert!((c.island_r - rad).abs() < 1e-4, "{} {}", c.island_r, rad);
+            assert!((c.island_r - rad).abs() < 1e-4, "{q},{r} {} {}", c.island_r, rad);
         }
+        let fall = g.sample(-43, -35);
+        assert!(fall.fall, "column -43,-35 is a waterfall in Python");
+        assert!(!fall.pool);
         let mut land_n = 0;
         for q in 0..64 {
             for r in 0..64 {

@@ -1,6 +1,6 @@
 //! Which columns to load, and the jobs a worker pool runs.
 
-use crate::config::{CHUNK, CHUNK_SPAN, FAR_DISTANCE, VIEW_DISTANCE};
+use crate::config::{CHUNK, CHUNK_SPAN};
 use crate::hex::{self, center};
 
 /// Hex neighbours, including the two diagonals `(1, -1)` and `(-1, 1)`.
