@@ -109,11 +109,45 @@ pub struct FrameUni {
     pub lights: [GpuLight; 32],
 }
 
+/// Shared packed-terrain uniform. One write per frame, not one per section.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PackedFrame {
+    pub vp: [[f32; 4]; 4],
+    pub fog: [f32; 4],
+    pub sun: [f32; 4],
+    pub cloud: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub amb_top: [f32; 4],
+    pub amb_bot: [f32; 4],
+    pub cam: [f32; 4],
+    /// y = light count, z = texture detail. The pass id lives on `SectionUni`.
+    pub stage: [f32; 4],
+    pub lights: [GpuLight; 32],
+}
+
+/// Per draw. Stored at a dynamic uniform offset (GPU alignment, usually 256).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SectionUni {
+    /// xyz = section origin minus camera. w = fog start.
+    pub offset: [f32; 4],
+    /// x = pass (0 solid, 1 cutout, 2 blended).
+    pub pass: [f32; 4],
+}
+
 pub struct GpuMesh {
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
     pub uni: wgpu::Buffer,
     pub bind: wgpu::BindGroup,
+    pub n_idx: u32,
+}
+
+/// A packed section pass. No uniform of its own.
+pub struct PackedBufs {
+    pub vbuf: wgpu::Buffer,
+    pub ibuf: wgpu::Buffer,
     pub n_idx: u32,
 }
 
@@ -138,10 +172,17 @@ pub struct Gpu {
     cloud_vbuf: wgpu::Buffer,
     cloud_ibuf: wgpu::Buffer,
     cloud_n: u32,
+    #[allow(dead_code)]
     noise_view: wgpu::TextureView,
+    #[allow(dead_code)]
     noise_sampler: wgpu::Sampler,
     _noise: wgpu::Texture,
     pack: packed::PackPipes,
+    pack_bind: wgpu::BindGroup,
+    pack_frame: wgpu::Buffer,
+    pack_sect: wgpu::Buffer,
+    sect_align: u32,
+    sect_slots: u32,
     icon_pipeline: wgpu::RenderPipeline,
     icon_bind: wgpu::BindGroup,
     _icon_tex: wgpu::Texture,
@@ -303,6 +344,32 @@ impl Gpu {
             ..Default::default()
         });
         let pack = packed::make(&device, &queue, format);
+        let sect_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let sect_slots = 4096u32;
+        let pack_frame = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pack-frame"),
+            size: std::mem::size_of::<PackedFrame>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pack_sect = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pack-section"),
+            size: sect_align as u64 * sect_slots as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pack_bind = packed::bind_group(
+            &device,
+            &pack.layout,
+            &pack_frame,
+            &pack_sect,
+            &atlas_view,
+            &atlas_sampler,
+            &noise_view,
+            &noise_sampler,
+            &pack.lut_view,
+            &pack.tint_view,
+        );
         let (icon_pipeline, icon_bind, icon_tex) = icons::pipeline(&device, &queue, format);
 
         Ok(Self {
@@ -330,6 +397,11 @@ impl Gpu {
             noise_sampler,
             _noise: noise,
             pack,
+            pack_bind,
+            pack_frame,
+            pack_sect,
+            sect_align,
+            sect_slots,
             icon_pipeline,
             icon_bind,
             _icon_tex: icon_tex,
@@ -466,26 +538,30 @@ impl Gpu {
         GpuMesh { vbuf, ibuf, uni, bind, n_idx: idx.len() as u32 }
     }
 
-    pub fn upload_packed(&self, verts: &[tidewake_mesh::PackVert], idx: &[u32]) -> GpuMesh {
-        let (vbytes, ibytes, n) = if verts.is_empty() || idx.is_empty() {
-            (vec![0u8; 16], vec![0u8; 4], 0u32)
-        } else {
-            (bytemuck::cast_slice(verts).to_vec(), bytemuck::cast_slice(idx).to_vec(), idx.len() as u32)
-        };
-        let (vbuf, ibuf, uni, bind) = packed::upload(
-            &self.device,
-            &vbytes,
-            &ibytes,
-            n,
-            &self.pack.layout,
-            &self.atlas_view,
-            &self.atlas_sampler,
-            &self.noise_view,
-            &self.noise_sampler,
-            &self.pack.lut_view,
-            &self.pack.tint_view,
-        );
-        GpuMesh { vbuf, ibuf, uni, bind, n_idx: n }
+    /// `None` when the pass has no triangles, so an empty mesh allocates nothing.
+    pub fn upload_packed(&self, verts: &[tidewake_mesh::PackVert], idx: &[u32]) -> Option<PackedBufs> {
+        if verts.is_empty() || idx.is_empty() {
+            return None;
+        }
+        let (vbuf, ibuf) = packed::geometry(&self.device, bytemuck::cast_slice(verts), bytemuck::cast_slice(idx));
+        Some(PackedBufs { vbuf, ibuf, n_idx: idx.len() as u32 })
+    }
+
+    pub fn write_packed_frame(&self, frame: &PackedFrame) {
+        self.queue.write_buffer(&self.pack_frame, 0, bytemuck::bytes_of(frame));
+    }
+
+    pub fn write_packed_section(&self, slot: u32, uni: &SectionUni) {
+        let offset = slot as u64 * self.sect_align as u64;
+        self.queue.write_buffer(&self.pack_sect, offset, bytemuck::bytes_of(uni));
+    }
+
+    pub fn sect_align(&self) -> u32 {
+        self.sect_align
+    }
+
+    pub fn sect_slots(&self) -> u32 {
+        self.sect_slots
     }
 
     pub fn push_icon(&mut self, slot: u32, x: f32, y: f32, w: f32, h: f32) {
@@ -511,7 +587,8 @@ impl Gpu {
         ui: &[UiVert],
         front: &[UiVert],
     ) -> Result<(), String> {
-        self.render_inner(clear, draws, &[], &[], &[], ui, front, false, false).map(|_| ())
+        let none: &[PackedDraw] = &[];
+        self.render_inner(clear, draws, none, none, none, ui, front, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -522,16 +599,17 @@ impl Gpu {
         ui: &[UiVert],
         front: &[UiVert],
     ) -> Result<Vec<u8>, String> {
-        self.render_inner(clear, draws, &[], &[], &[], ui, front, true, true)?.ok_or_else(|| "no pixels".into())
+        let none: &[PackedDraw] = &[];
+        self.render_inner(clear, draws, none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
         &mut self,
         clear: wgpu::Color,
         entities: impl IntoIterator<Item = &'a GpuMesh>,
-        opaque: &'a [&'a GpuMesh],
-        cutout: &'a [&'a GpuMesh],
-        trans: &'a [&'a GpuMesh],
+        opaque: &[PackedDraw<'a>],
+        cutout: &[PackedDraw<'a>],
+        trans: &[PackedDraw<'a>],
         ui: &[UiVert],
         front: &[UiVert],
         clouds: bool,
@@ -544,9 +622,9 @@ impl Gpu {
         &mut self,
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
-        opaque: &[&'a GpuMesh],
-        cutout: &[&'a GpuMesh],
-        trans: &[&'a GpuMesh],
+        opaque: &[PackedDraw<'a>],
+        cutout: &[PackedDraw<'a>],
+        trans: &[PackedDraw<'a>],
         ui: &[UiVert],
         front: &[UiVert],
         readback: bool,
@@ -623,9 +701,9 @@ impl Gpu {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pack.opaque);
-            draw_meshes(&mut pass, opaque);
+            draw_packed(&mut pass, &self.pack_bind, self.sect_align, opaque);
             pass.set_pipeline(&self.pack.cutout);
-            draw_meshes(&mut pass, cutout);
+            draw_packed(&mut pass, &self.pack_bind, self.sect_align, cutout);
             pass.set_pipeline(&self.pipeline);
             for mesh in draws {
                 if mesh.n_idx == 0 {
@@ -662,7 +740,7 @@ impl Gpu {
             pass.set_index_buffer(self.cloud_ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.cloud_n, 0, 0..1);
         }
-        if trans.iter().any(|m| m.n_idx > 0) {
+        if trans.iter().any(|m| m.mesh.n_idx > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("translucent"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -679,7 +757,7 @@ impl Gpu {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pack.trans);
-            draw_meshes(&mut pass, trans);
+            draw_packed(&mut pass, &self.pack_bind, self.sect_align, trans);
         }
         if !ui.is_empty() {
             use wgpu::util::DeviceExt;
@@ -768,15 +846,20 @@ impl Gpu {
     }
 }
 
-fn draw_meshes<'a>(pass: &mut wgpu::RenderPass<'a>, meshes: &[&'a GpuMesh]) {
-    for mesh in meshes {
-        if mesh.n_idx == 0 {
+pub struct PackedDraw<'a> {
+    pub mesh: &'a PackedBufs,
+    pub slot: u32,
+}
+
+fn draw_packed<'a>(pass: &mut wgpu::RenderPass<'a>, bind: &'a wgpu::BindGroup, align: u32, draws: &[PackedDraw<'a>]) {
+    for draw in draws {
+        if draw.mesh.n_idx == 0 {
             continue;
         }
-        pass.set_bind_group(0, &mesh.bind, &[]);
-        pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
-        pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.n_idx, 0, 0..1);
+        pass.set_bind_group(0, bind, &[draw.slot * align]);
+        pass.set_vertex_buffer(0, draw.mesh.vbuf.slice(..));
+        pass.set_index_buffer(draw.mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..draw.mesh.n_idx, 0, 0..1);
     }
 }
 

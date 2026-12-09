@@ -381,6 +381,12 @@ impl ApplicationHandler for App {
                 let world = self.gpu.as_mut().unwrap();
                 world.set_sky(sky);
                 world.set_clouds(clouds);
+                if let Some(game) = self.game.as_ref() {
+                    world.set_fog_end(tidewake_core::stream::fog_end(
+                        game.prefs.view_distance,
+                        game.prefs.far_distance,
+                    ));
+                }
                 for icon in &icons {
                     world.draw_icon(icon.id, icon.x * icon_scale, icon.y * icon_scale, icon.w * icon_scale, icon.h * icon_scale);
                 }

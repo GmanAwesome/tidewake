@@ -2,12 +2,11 @@
 //! Numbers follow the Python session.
 
 use tidewake_core::bag;
+use tidewake_core::chunk::{self, SpireSite};
 use tidewake_core::craft::{self, Ing};
 use tidewake_core::hex::{self, cell_at, center};
 use tidewake_core::materials::id;
-use tidewake_core::noise::hash_ints;
 use tidewake_core::player::{raycast, Cells};
-use tidewake_core::pyrandom::PyRng;
 use tidewake_core::save::Slot;
 use tidewake_core::tide;
 use tidewake_ui::{Screen, UiRecipe, UiSlot};
@@ -667,7 +666,7 @@ impl Game {
         let (rq, rr) = (q.div_euclid(REGION), r.div_euclid(REGION));
         for ar in rq - 1..=rq + 1 {
             for br in rr - 1..=rr + 1 {
-                let Some(sp) = spire_of(&self.gen, ar, br) else { continue };
+                let Some(sp) = chunk::spire_at(&self.gen, ar, br) else { continue };
                 if hex::hex_distance(q, r, sp.q, sp.r) != 1 || y != sp.top + 1 {
                     continue;
                 }
@@ -686,7 +685,7 @@ impl Game {
         }
     }
 
-    fn missing_offerings(&self, sp: &Spire) -> Vec<u8> {
+    fn missing_offerings(&self, sp: &SpireSite) -> Vec<u8> {
         let mut have = Vec::new();
         for (dq, dr) in hex::DIRS {
             let m = self.get(sp.q + dq as i64, sp.r + dr as i64, sp.top + 1);
@@ -694,10 +693,10 @@ impl Game {
                 have.push(m);
             }
         }
-        sp.wants.iter().copied().filter(|w| !have.contains(w)).collect()
+        sp.wants.iter().take(sp.want_count as usize).copied().filter(|w| !have.contains(w)).collect()
     }
 
-    fn awaken(&mut self, sp: &Spire) {
+    fn awaken(&mut self, sp: &SpireSite) {
         let mut y = sp.top + 1;
         for _ in 0..sp.height {
             if self.get(sp.q, sp.r, y) == id::DORMANT_SPIRE {
@@ -720,11 +719,11 @@ impl Game {
         }
     }
 
-    fn spire_here(&self, q: i64, r: i64) -> Option<Spire> {
+    fn spire_here(&self, q: i64, r: i64) -> Option<SpireSite> {
         let (rq, rr) = (q.div_euclid(REGION), r.div_euclid(REGION));
         for ar in rq - 1..=rq + 1 {
             for br in rr - 1..=rr + 1 {
-                if let Some(sp) = spire_of(&self.gen, ar, br) {
+                if let Some(sp) = chunk::spire_at(&self.gen, ar, br) {
                     if sp.q == q && sp.r == r {
                         return Some(sp);
                     }
@@ -799,38 +798,6 @@ impl Game {
             *cell = slot;
         }
     }
-}
-
-struct Spire {
-    q: i64,
-    r: i64,
-    top: i32,
-    height: i32,
-    wants: Vec<u8>,
-}
-
-fn spire_of(gen: &tidewake_core::columns::Generator, rq: i64, rr: i64) -> Option<Spire> {
-    let hsh = hash_ints(gen.h, &[rq, rr, 77]);
-    if (hsh & 0xFFFF) as f64 / 65536.0 >= gen.spire_rate {
-        return None;
-    }
-    let m = REGION - 20;
-    let q = rq * REGION + 10 + ((hsh >> 16) % m as u64) as i64;
-    let r = rr * REGION + 10 + ((hsh >> 32) % m as u64) as i64;
-    let col = gen.sample(q, r);
-    if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
-        return None;
-    }
-    let mut rng = PyRng::seed_u64(hsh);
-    let n = if rng.random() < 0.7 { 2 } else { 3 };
-    let mut pool = [id::CRYSTAL, id::BLOOM, id::VINE, id::CLAY, id::MOSSROCK, id::CLOUDSTUFF, id::LANTERN, id::WATER];
-    let mut wants = Vec::with_capacity(n);
-    for i in 0..n {
-        let j = rng.randbelow((pool.len() - i) as u64) as usize;
-        wants.push(pool[j]);
-        pool[j] = pool[pool.len() - 1 - i];
-    }
-    Some(Spire { q, r, top: col.top, height: 7 + ((hsh >> 48) % 6) as i32, wants })
 }
 
 fn needs_line(rows: &[Vec<Option<Ing>>]) -> String {
