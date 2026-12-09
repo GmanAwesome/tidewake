@@ -15,7 +15,7 @@ use winit::window::Window;
 use tidewake_mesh::{MeshData, Vert};
 use tidewake_ui::UiVert;
 
-use crate::{FrameUni, Gpu, GpuMesh};
+use crate::{FrameUni, Gpu, GpuLight, GpuMesh};
 
 /// Sky the frame is drawn under. Colours match `tide::atmosphere`.
 #[derive(Clone, Copy)]
@@ -55,8 +55,11 @@ pub struct SectionKey {
 }
 
 struct Section {
-    mesh: GpuMesh,
-    offset: [f32; 3],
+    opaque: GpuMesh,
+    cutout: GpuMesh,
+    trans: GpuMesh,
+    lights: Vec<tidewake_mesh::PointLight>,
+    origin: [f32; 3],
     lod: u8,
 }
 
@@ -105,13 +108,23 @@ impl RenderWorld {
     /// vertices are relative to (x, 0, z). Packed vertices will use the
     /// section origin instead.
     pub fn upsert_section(&mut self, key: SectionKey, world_offset: [f32; 3], mesh: &MeshData) {
-        let (verts, idx) = flatten(mesh);
-        if idx.is_empty() {
+        let any = !mesh.packed_opaque.idx.is_empty()
+            || !mesh.packed_cutout.idx.is_empty()
+            || !mesh.packed_translucent.idx.is_empty();
+        if !any {
             self.sections.remove(&key);
             return;
         }
-        let gpu_mesh = self.gpu.upload(&verts, &idx);
-        self.sections.insert(key, Section { mesh: gpu_mesh, offset: world_offset, lod: key.lod });
+        let origin = [world_offset[0], world_offset[1] + key.sy as f32 * 16.0 * 0.85, world_offset[2]];
+        let section = Section {
+            opaque: self.gpu.upload_packed(&mesh.packed_opaque.verts, &mesh.packed_opaque.idx),
+            cutout: self.gpu.upload_packed(&mesh.packed_cutout.verts, &mesh.packed_cutout.idx),
+            trans: self.gpu.upload_packed(&mesh.packed_translucent.verts, &mesh.packed_translucent.idx),
+            lights: mesh.lights.clone(),
+            origin,
+            lod: key.lod,
+        };
+        self.sections.insert(key, section);
     }
 
     pub fn remove_section(&mut self, key: SectionKey) {
@@ -147,16 +160,26 @@ impl RenderWorld {
         self.entities = Some(self.gpu.upload(verts, idx));
     }
 
-    /// Icon quads for items and the journal. The live UI path still draws text
-    /// through `UiFrame`; this is the hook Phase 1A/1B will fill.
-    pub fn draw_icon(&mut self, _slot: u32, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    /// Draw one isometric block icon into the frame. `slot` is a material id.
+    /// `x, y, w, h` are framebuffer pixels, origin at the top left.
+    /// Call this before `frame`. The UV of that cell is `icon_uv`.
+    pub fn draw_icon(&mut self, slot: u32, x: f32, y: f32, w: f32, h: f32) {
+        self.gpu.push_icon(slot, x, y, w, h);
+    }
+
+    pub fn icon_uv(&self, slot: u32) -> [f32; 4] {
+        crate::icons::uv_rect(slot)
+    }
 
     pub fn section_count(&self) -> usize {
         self.sections.len()
     }
 
     pub fn triangle_count(&self) -> u32 {
-        let mut n = self.sections.values().map(|s| s.mesh.n_idx / 3).sum();
+        let mut n = 0u32;
+        for s in self.sections.values() {
+            n += (s.opaque.n_idx + s.cutout.n_idx + s.trans.n_idx) / 3;
+        }
         if let Some(e) = &self.entities {
             n += e.n_idx / 3;
         }
@@ -165,12 +188,7 @@ impl RenderWorld {
 
     pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
         self.prepare(cam, vp, inv_vp);
-        let RenderWorld { gpu, sections, entities, .. } = self;
-        let mut draws: Vec<&GpuMesh> = sections.values().map(|s| &s.mesh).collect();
-        if let Some(mesh) = entities.as_ref() {
-            draws.push(mesh);
-        }
-        gpu.render(clear, draws, ui)
+        self.draw(cam, vp, ui, clear, false).map(|_| ())
     }
 
     /// Menus that hide the sky (the loading screen) still draw the UI.
@@ -180,49 +198,108 @@ impl RenderWorld {
 
     pub fn frame_rgba(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {
         self.prepare(cam, vp, inv_vp);
+        self.draw(cam, vp, ui, clear, true)?.ok_or_else(|| "no pixels".into())
+    }
+
+    fn draw(&mut self, _cam: [f32; 3], _vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color, readback: bool) -> Result<Option<Vec<u8>>, String> {
         let RenderWorld { gpu, sections, entities, .. } = self;
-        let mut draws: Vec<&GpuMesh> = sections.values().map(|s| &s.mesh).collect();
-        if let Some(mesh) = entities.as_ref() {
-            draws.push(mesh);
-        }
-        gpu.render_rgba(clear, draws, ui)
+        let opaque: Vec<&GpuMesh> = sections.values().map(|s| &s.opaque).collect();
+        let cutout: Vec<&GpuMesh> = sections.values().map(|s| &s.cutout).collect();
+        let trans: Vec<&GpuMesh> = sections.values().map(|s| &s.trans).collect();
+        let ents: Vec<&GpuMesh> = entities.iter().collect();
+        gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, true, readback)
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
         self.inv_vp = inv_vp;
-        let _kept_for_the_next_shader = self.inv_vp;
         let sky = self.sky;
+        let lit = crate::atmo::light(sky.time);
         let gpu = &self.gpu;
+        gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
+        gpu.write_clouds(vp, cam, &sky, &lit);
+        let cloud_y = crate::atmo::cloud_y(cam[1]);
+        let (lights, nlights) = gather_lights(&self.sections, cam, lit.dusk);
         for section in self.sections.values() {
-            let uni = section_uni(vp, cam, section.offset, sky, section.lod);
-            gpu.write_uni(&section.mesh, &uni);
+            for (mesh, pass) in [(&section.opaque, 0.0), (&section.cutout, 1.0), (&section.trans, 2.0)] {
+                let uni = section_uni(vp, cam, section.origin, sky, &lit, section.lod, cloud_y, pass, &lights, nlights);
+                gpu.write_uni(mesh, &uni);
+            }
         }
         if let Some(mesh) = &self.entities {
-            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, 0);
+            // Entities are already camera-relative, so both the origin and the
+            // subtracted camera are zero. `cam` is still stored for the packed
+            // shader; the figure shader ignores it.
+            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, 0, cloud_y, 0.0, &lights, nlights);
+            // Keep the real camera on the uniform so a later packed figure pass
+            // can rebuild world positions. Figures themselves are camera-relative.
+            let mut uni = uni;
+            uni.cam = [cam[0], cam[1], cam[2], 0.0];
             gpu.write_uni(mesh, &uni);
         }
     }
 
 }
 
-fn section_uni(vp: [[f32; 4]; 4], cam: [f32; 3], offset: [f32; 3], sky: Atmosphere, lod: u8) -> FrameUni {
-    // Group 0 is vp / camera / atmosphere. Group 1 is `offset` (the section
-    // origin). The live shader adds them: position + (origin - camera).
+fn section_uni(
+    vp: [[f32; 4]; 4],
+    cam: [f32; 3],
+    origin: [f32; 3],
+    sky: Atmosphere,
+    lit: &crate::atmo::Light,
+    lod: u8,
+    cloud_y: f32,
+    pass: f32,
+    lights: &[GpuLight; 32],
+    nlights: u32,
+) -> FrameUni {
+    let end = if lod == 0 { 180.0 } else { 300.0 };
+    let fog = crate::atmo::fog_color(sky.horizon, sky.zenith);
+    let cloud = [sky.cloud_top[0] * 0.92, sky.cloud_top[1] * 0.92, sky.cloud_top[2] * 0.92];
     FrameUni {
         vp,
-        offset: [offset[0] - cam[0], offset[1] - cam[1], offset[2] - cam[2], 28.0],
-        fog: [sky.fog[0], sky.fog[1], sky.fog[2], if lod == 0 { 150.0 } else { 220.0 }],
-        sun: [sky.sun_color[0], sky.sun_color[1], sky.sun_color[2], 0.0],
+        offset: [origin[0] - cam[0], origin[1] - cam[1], origin[2] - cam[2], end * 0.45],
+        fog: [fog[0], fog[1], fog[2], end],
+        sun: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], sky.time],
+        cloud: [cloud[0], cloud[1], cloud[2], cloud_y],
+        sun_dir: [lit.light_dir[0], lit.light_dir[1], lit.light_dir[2], lit.dusk],
+        amb_top: [lit.amb_top[0], lit.amb_top[1], lit.amb_top[2], 0.0],
+        amb_bot: [lit.amb_bot[0], lit.amb_bot[1], lit.amb_bot[2], lit.glow],
+        cam: [cam[0], cam[1], cam[2], 0.0],
+        pass: [pass, nlights as f32, 1.0, 0.0],
+        lights: *lights,
     }
 }
 
-fn flatten(mesh: &MeshData) -> (Vec<Vert>, Vec<u32>) {
-    let mut verts = Vec::new();
-    let mut idx = Vec::new();
-    for part in [&mesh.opaque, &mesh.cutout, &mesh.translucent] {
-        let base = verts.len() as u32;
-        verts.extend_from_slice(&part.verts);
-        idx.extend(part.idx.iter().map(|i| i + base));
+fn gather_lights(sections: &HashMap<SectionKey, Section>, cam: [f32; 3], dusk: f32) -> ([GpuLight; 32], u32) {
+    let mut cand: Vec<(f32, GpuLight)> = Vec::new();
+    let boost = 0.45 + 0.75 * dusk;
+    for section in sections.values() {
+        for light in &section.lights {
+            let p = [
+                light.pos_rad[0] + section.origin[0] - cam[0],
+                light.pos_rad[1] + section.origin[1] - cam[1],
+                light.pos_rad[2] + section.origin[2] - cam[2],
+            ];
+            let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let rad = light.pos_rad[3].max(0.5);
+            if d > rad + 6.0 {
+                continue;
+            }
+            let score = d / rad;
+            cand.push((
+                score,
+                GpuLight {
+                    pos_rad: [p[0], p[1], p[2], rad],
+                    color: [light.rgb_emit[0] * boost, light.rgb_emit[1] * boost, light.rgb_emit[2] * boost, 1.0],
+                },
+            ));
+        }
     }
-    (verts, idx)
+    cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let n = cand.len().min(32);
+    let mut lights = [GpuLight { pos_rad: [0.0, 0.0, 0.0, 1.0], color: [0.0; 4] }; 32];
+    for (i, (_, light)) in cand.into_iter().take(n).enumerate() {
+        lights[i] = light;
+    }
+    (lights, n as u32)
 }
