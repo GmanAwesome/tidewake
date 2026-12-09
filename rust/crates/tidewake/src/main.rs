@@ -9,6 +9,7 @@ mod figure;
 mod game;
 mod music;
 mod pool;
+mod sfx;
 
 use game::Game;
 
@@ -22,7 +23,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use tidewake_render::{Atmosphere, RenderWorld};
 use tidewake_ui::Screen;
@@ -114,6 +115,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(game) = self.game.as_mut() {
+                    if button == MouseButton::Left {
+                        game.mouse_left = state == ElementState::Pressed;
+                    }
                     if game.screen == Screen::Play {
                         if !game.grabbed && state == ElementState::Pressed {
                             let _ = window.set_cursor_grab(CursorGrabMode::Locked);
@@ -192,14 +196,14 @@ impl ApplicationHandler for App {
                         KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => {
                             game.player.drifting = !game.player.drifting;
                         }
-                        KeyCode::F5 if down && game.screen == Screen::Play => {
-                            game.cam_view = (game.cam_view + 1) % 3;
-                        }
+                        KeyCode::F5 if down && game.screen == Screen::Play => game.cycle_view(),
+                        KeyCode::KeyV if down && game.screen == Screen::Play && game.panel.is_some() => game.withdraw_panel(),
+                        KeyCode::KeyV if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.screen == Screen::NewSky => game.ui_in.enter = true,
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
                         KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.save.eat(); }
+                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.try_eat(); }
                         KeyCode::KeyJ if down && (game.screen == Screen::Play || game.screen == Screen::Pause) => {
                             game.menu_from = game.screen;
                             game.journal_tab = 0;
@@ -220,7 +224,6 @@ impl ApplicationHandler for App {
                             game.screen = Screen::Play;
                         }
                         KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
-                        KeyCode::KeyV if down && game.screen == Screen::Play => game.withdraw_panel(),
                         KeyCode::KeyG if down && game.screen == Screen::Play => {
                             if let Some(id) = game.glimmer.next_gift() {
                                 if game.glimmer.buy(id) {
@@ -324,7 +327,11 @@ impl ApplicationHandler for App {
                     );
                     if backdrop {
                         let (cx, cy, cz, _, _) = game.view_cam();
-                        let cloud = tidewake_mesh::cloud_sea(game.time, [cx, cy, cz]);
+                        let cloud = if game.prefs.clouds {
+                            tidewake_mesh::cloud_sea(game.time, [cx, cy, cz])
+                        } else {
+                            tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() }
+                        };
                         let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
                         for mob in game.mobs.iter().filter(|m| m.alive) {
                             let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
@@ -413,6 +420,11 @@ impl ApplicationHandler for App {
                     log::error!("render failed: {err}");
                     event_loop.exit();
                     return;
+                }
+                let fullscreen = self.game.as_ref().is_some_and(|g| g.prefs.fullscreen);
+                let now_full = window.fullscreen().is_some();
+                if fullscreen != now_full {
+                    window.set_fullscreen(if fullscreen { Some(Fullscreen::Borderless(None)) } else { None });
                 }
                 if fps_n == 0 {
                     let _ = window.set_title(&format!(

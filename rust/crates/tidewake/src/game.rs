@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
-use tidewake_core::config::{CHUNK, FOV_DEG, LAYER, REACH, VERSION};
+use tidewake_core::config::{CHUNK, LAYER, REACH, VERSION};
 use tidewake_core::hex::{center, cell_at, chunk_of};
 use tidewake_core::lesson;
 use tidewake_core::mobs::Mob;
@@ -23,10 +23,11 @@ use tidewake_core::settings::Settings;
 use winit::window::Window;
 
 use tidewake_render::{RenderWorld, SectionKey};
-use tidewake_ui::{present, Fonts, Screen, UiAction, UiInput, UiModel, UiSlot};
+use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput, UiModel, UiSlot};
 
-use crate::music;
+use crate::music::{self, Theme};
 use crate::pool;
+use crate::sfx::{self, Cue};
 
 const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
@@ -85,13 +86,34 @@ pub(crate) struct Game {
     pub(crate) load_err: Option<String>,
     pub(crate) quit: bool,
     pub(crate) jump_edge: bool,
-    /// 0 first person, 1 behind, 2 in front. Starts behind so the wanderer is in view.
+    /// 0 first person, 1 behind, 2 in front. Starts in first person, matching 1.4.6.
     pub(crate) cam_view: u8,
+    pub(crate) toast_title: String,
+    pub(crate) toast_sub: String,
+    pub(crate) toast_left: f32,
+    pub(crate) sky_title: String,
+    pub(crate) focus_name: bool,
+    pub(crate) dreamer_pick: bool,
+    pub(crate) drag_slider: Option<usize>,
+    pub(crate) sky_sel: Option<usize>,
+    pub(crate) sky_scroll: i32,
+    pub(crate) modal: u8,
+    pub(crate) rename_text: String,
+    pub(crate) sky_info: Vec<String>,
+    pub(crate) mouse_left: bool,
+    pub(crate) prefs: PlayPrefs,
+    pub(crate) drag_pref: Option<u8>,
+    pub(crate) last_sky: Option<(usize, std::time::Instant)>,
     pub(crate) time: f32,
     pub(crate) save: SkySave,
     pub(crate) spawn: (f64, f64, f64),
     pub(crate) listed: Vec<String>,
     pub(crate) music: Option<music::Music>,
+    pub(crate) sfx: Option<sfx::Sfx>,
+    pub(crate) music_volume: f32,
+    pub(crate) sfx_volume: f32,
+    pub(crate) step_t: f32,
+    pub(crate) bite_cue: bool,
     pub(crate) mobs: Vec<Mob>,
     pub(crate) mobs_ready: bool,
     /// Forget the GPU sections on the next step. Set on every world change.
@@ -173,12 +195,33 @@ impl Game {
             load_err: None,
             quit: false,
             jump_edge: false,
-            cam_view: 1,
+            cam_view: 0,
+            toast_title: String::new(),
+            toast_sub: String::new(),
+            toast_left: 0.0,
+            sky_title: "My Sky".into(),
+            focus_name: true,
+            dreamer_pick: false,
+            drag_slider: None,
+            sky_sel: None,
+            sky_scroll: 0,
+            modal: 0,
+            rename_text: String::new(),
+            sky_info: Vec::new(),
+            mouse_left: false,
+            prefs: load_prefs(),
+            drag_pref: None,
+            last_sky: None,
             time: 0.0,
             save: SkySave::fresh("unsaved", 7, false, 0.0, 40.0, 0.0),
             spawn: (0.0, 40.0, 0.0),
             listed: Vec::new(),
             music: None,
+            sfx: None,
+            music_volume: 0.7,
+            sfx_volume: 0.8,
+            step_t: 0.0,
+            bite_cue: false,
             mobs: Vec::new(),
             mobs_ready: false,
             drop_sections: false,
@@ -212,9 +255,12 @@ impl Game {
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
             Some("sky") => game.begin(false, 7),
-            _ => {
-                game.music = music::Music::menu();
-            }
+            _ => {}
+        }
+        game.music = music::Music::open();
+        game.sfx = sfx::Sfx::open();
+        if let Some(sfx) = game.sfx.as_mut() {
+            sfx.set_volume(game.sfx_volume);
         }
         match std::env::var("TIDEWAKE_SCREEN").ok().as_deref() {
             Some("skies") => {
@@ -228,6 +274,7 @@ impl Game {
         if std::env::var("TIDEWAKE_VIEW").ok().as_deref() == Some("third") {
             game.cam_view = 1;
         }
+        game.apply_prefs();
         game
     }
 
@@ -258,7 +305,6 @@ impl Game {
         self.render_feet = self.prev_feet;
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
-        self.music = music::Music::start();
         self.sync_cam();
     }
 
@@ -305,7 +351,33 @@ impl Game {
         self.cam.pitch = self.player.pitch;
     }
 
+    pub(crate) fn cycle_view(&mut self) {
+        self.cam_view = (self.cam_view + 1) % 3;
+        let title = match self.cam_view {
+            0 => "First person",
+            1 => "Third person",
+            _ => "Looking at you",
+        };
+        self.toast_title = title.into();
+        self.toast_sub = "F5 cycles the camera, like in many sandbox games.".into();
+        self.toast_left = 2.2;
+    }
+
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
+        self.toast_left = (self.toast_left - dt).max(0.0);
+        let playing = matches!(self.screen, Screen::Play | Screen::Pause | Screen::Journal | Screen::Backpack | Screen::Loading);
+        let dusk = tide::dusk_amount(tide::phase_of(self.time)) > 0.55;
+        let theme = if !playing {
+            Theme::Title
+        } else if dusk {
+            Theme::Dusk
+        } else {
+            Theme::Light
+        };
+        let music_volume = self.music_volume;
+        if let Some(music) = self.music.as_mut() {
+            music.tick(theme, music_volume, dt);
+        }
         let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
         if menu {
             self.ensure_menu_world();
@@ -372,6 +444,16 @@ impl Game {
                 }
             }
             self.save.stats.play += dt;
+            let moving = self.player.on_ground && (self.player.vx.abs() + self.player.vz.abs() > 0.4);
+            if moving {
+                self.step_t -= dt;
+                if self.step_t <= 0.0 {
+                    self.step_t = if self.keys.fast { 0.28 } else { 0.42 };
+                    self.cue(Cue::Step);
+                }
+            } else {
+                self.step_t = 0.05;
+            }
             self.grow_crops(dt);
             self.tick_cast(dt);
             let _ = path::poll(&mut self.save.stats);
@@ -402,19 +484,23 @@ impl Game {
                     mob.cruise_y = my;
                     self.mobs.push(mob);
                 }
-            } else {
+            } else if self.prefs.creatures {
                 for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
                     let ang = i as f64 * 1.05;
                     self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
                 }
-                self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
+                if self.prefs.dusk_critters {
+                    self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
+                }
                 self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
             }
             self.motes.clear();
-            for i in 0..10 {
-                let ang = i as f64 * 0.9;
-                let dist = 4.0 + (i % 4) as f64 * 2.0;
-                self.motes.push((x + ang.cos() * dist, y + 1.2, z + ang.sin() * dist));
+            if self.prefs.motes {
+                for i in 0..10 {
+                    let ang = i as f64 * 0.9;
+                    let dist = 4.0 + (i % 4) as f64 * 2.0;
+                    self.motes.push((x + ang.cos() * dist, y + 1.2, z + ang.sin() * dist));
+                }
             }
         }
         if self.screen == Screen::Play {
@@ -641,6 +727,7 @@ impl Game {
             }
         }
         self.save.stats.mined += 1;
+        self.cue(Cue::Break);
         self.mining = None;
     }
 
@@ -649,6 +736,11 @@ impl Game {
         let (hit, prev) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
         if self.cast.is_some() {
             self.reel();
+            return;
+        }
+        let held = self.held_id();
+        if held >= 256 && tidewake_core::craft::food_of(held) > 0 {
+            self.try_eat();
             return;
         }
         if self.try_tool() {
@@ -699,6 +791,7 @@ impl Game {
             slot.id = 0;
         }
         self.save.stats.placed += 1;
+        self.cue(Cue::Place);
         if mat == tidewake_core::materials::id::DOOR {
             self.save.stats.doors += 1;
         }
@@ -774,10 +867,39 @@ impl Game {
         true
     }
 
+    pub(crate) fn cue(&mut self, cue: Cue) {
+        if let Some(sfx) = self.sfx.as_ref() {
+            sfx.play(cue);
+        }
+    }
+
+    pub(crate) fn try_eat(&mut self) -> bool {
+        if self.save.eat() {
+            self.cue(Cue::Eat);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn tick_cast(&mut self, dt: f32) {
-        let Some(cast) = self.cast.as_mut() else { return };
-        if cast.tick(dt) == Some(false) {
+        let status = {
+            let Some(cast) = self.cast.as_mut() else {
+                self.bite_cue = false;
+                return;
+            };
+            let ended = cast.tick(dt) == Some(false);
+            let biting = cast.t >= cast.wait && cast.t < cast.wait + cast.window;
+            (ended, biting)
+        };
+        if status.0 {
             self.cast = None;
+            self.bite_cue = false;
+            return;
+        }
+        if status.1 && !self.bite_cue {
+            self.bite_cue = true;
+            self.cue(Cue::Bite);
         }
     }
 
@@ -790,6 +912,7 @@ impl Game {
             self.save.stats.fished += 1;
         }
         self.cast = None;
+        self.bite_cue = false;
     }
 
     pub(crate) fn grow_crops(&mut self, dt: f32) {
@@ -840,6 +963,7 @@ impl Game {
             self.save.give(263, 6);
             self.save.give(260, 1);
             self.save.stats.spires += 1;
+            self.cue(Cue::Chime);
             match self.save.stats.spires {
                 1 => self.player.can_glide = true,
                 2 => self.player.can_updraft = true,
@@ -1013,14 +1137,79 @@ impl Game {
         }
     }
 
+    fn gift_line(&self) -> String {
+        let mut gifts = Vec::new();
+        if self.player.can_glide {
+            gifts.push("Glide");
+        }
+        if self.player.can_updraft {
+            gifts.push("Updraft");
+        }
+        if self.save.stats.spires >= 3 {
+            gifts.push("Tidecall");
+        }
+        gifts.join("  ·  ")
+    }
+
+    fn bearing_of(&self, x: f64, z: f64, kind: u8) -> Bearing {
+        let dx = x - self.player.x;
+        let dz = z - self.player.z;
+        let mut rel = dx.atan2(-dz) - self.player.yaw as f64;
+        let pi = std::f64::consts::PI;
+        rel = (rel + pi).rem_euclid(pi * 2.0) - pi;
+        Bearing { rel: rel.to_degrees() as f32, meters: (dx * dx + dz * dz).sqrt() as f32, kind }
+    }
+
+    fn wayfinder(&self) -> Vec<Bearing> {
+        if self.tutorial || !matches!(self.screen, Screen::Play | Screen::Pause) {
+            return Vec::new();
+        }
+        use tidewake_core::materials::id;
+        use tidewake_core::noise::hash_ints;
+        const REGION: i64 = 88;
+        let (pq, pr) = cell_at(self.player.x, self.player.z);
+        let reach = 320_i64;
+        let mut marks = vec![self.bearing_of(self.spawn.0, self.spawn.2, 2)];
+        let rq0 = (pq - reach).div_euclid(REGION);
+        let rq1 = (pq + reach).div_euclid(REGION);
+        let rr0 = (pr - reach).div_euclid(REGION);
+        let rr1 = (pr + reach).div_euclid(REGION);
+        for rq in rq0..=rq1 {
+            for rr in rr0..=rr1 {
+                let hsh = hash_ints(self.gen.h, &[rq, rr, 77]);
+                if (hsh & 0xFFFF) as f64 / 65536.0 >= self.gen.spire_rate {
+                    continue;
+                }
+                let m = REGION - 20;
+                let q = rq * REGION + 10 + ((hsh >> 16) % m as u64) as i64;
+                let r = rr * REGION + 10 + ((hsh >> 32) % m as u64) as i64;
+                let col = self.gen.sample(q, r);
+                if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
+                    continue;
+                }
+                let (x, z) = center(q, r);
+                let awake = self.get(q, r, col.top + 1) == id::AWAKE_SPIRE
+                    || self.save.edits.iter().any(|e| e.q == q && e.r == r && e.mat == id::AWAKE_SPIRE);
+                marks.push(self.bearing_of(x, z, u8::from(awake)));
+            }
+        }
+        marks
+    }
+
     pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> Vec<tidewake_ui::UiVert> {
         self.ui_in.fw = fw;
         self.ui_in.fh = fh;
         self.ui_in.cursor = self.mouse;
+        if !self.mouse_left {
+            self.drag_slider = None;
+            self.drag_pref = None;
+        }
+        self.ui_in.left_down = self.mouse_left;
         self.ui_in.left_pressed = self.clicked;
         self.ui_in.shift = self.keys.crouch;
         let model = self.ui_model();
         let frame = present(&model, &self.ui_in, &mut self.fonts);
+        let clicked = self.clicked;
         self.clicked = false;
         self.ui_in.left_pressed = false;
         self.ui_in.text.clear();
@@ -1030,8 +1219,12 @@ impl Game {
         self.ui_in.tab = false;
         self.ui_in.arrows = [false; 4];
         self.ui_in.scroll = 0.0;
+        let clicked_ui = clicked && !frame.actions.is_empty();
         for action in frame.actions {
             self.apply_ui(action);
+        }
+        if clicked_ui {
+            self.cue(Cue::Click);
         }
         let mut verts = frame.font_verts;
         verts.extend(frame.icon_verts);
@@ -1040,6 +1233,7 @@ impl Game {
 
     pub(crate) fn ui_model(&self) -> UiModel {
         let hotbar = self.save.hotbar.iter().map(|slot| UiSlot {
+            id: if slot.count > 0 { slot.id } else { 0 },
             label: if slot.count > 0 { tidewake_core::craft::name_of(slot.id) } else { String::new() },
             count: slot.count as i32,
         }).collect();
@@ -1077,14 +1271,32 @@ impl Game {
             command: self.command.clone(),
             journal_tab: self.journal_tab,
             version: VERSION,
+            spires: self.save.stats.spires,
+            gifts: self.gift_line(),
+            bearings: self.wayfinder(),
+            sky_title: self.sky_title.clone(),
+            focus_name: self.focus_name,
+            dreamer_pick: self.dreamer_pick,
+            drag_slider: self.drag_slider,
+            sky_sel: self.sky_sel,
+            sky_scroll: self.sky_scroll,
+            modal: self.modal,
+            rename_text: self.rename_text.clone(),
+            sky_info: self.sky_info.clone(),
+            prefs: self.prefs.clone(),
+            drag_pref: self.drag_pref,
+            toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
+            toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
+            toast_left: self.toast_left,
         }
     }
 
     pub(crate) fn apply_ui(&mut self, action: UiAction) {
         match action {
             UiAction::OpenSkies => {
-                self.listed = save::list(&save::skies_dir());
+                self.refresh_skies();
                 self.screen = Screen::Skies;
+                self.modal = 0;
             }
             UiAction::BeginTutorial => self.begin(true, 1),
             UiAction::OpenSettings => {
@@ -1101,6 +1313,10 @@ impl Game {
             UiAction::OpenNewSky => {
                 self.screen = Screen::NewSky;
                 self.seed_text.clear();
+                self.focus_name = true;
+                if self.sky_title.trim().is_empty() {
+                    self.sky_title = "My Sky".into();
+                }
             }
             UiAction::ShowTitle => self.screen = Screen::Title,
             UiAction::Dream => self.dream(),
@@ -1119,32 +1335,224 @@ impl Game {
             }
             UiAction::SetTab(tab) => self.journal_tab = tab,
             UiAction::CloseBackpack => self.screen = Screen::Play,
-            UiAction::SeedPush(text) => {
-                if text.chars().all(|c| c.is_ascii_digit() || c == '-') && self.seed_text.len() < 18 {
-                    self.seed_text.push_str(&text);
-                }
-            }
-            UiAction::SeedPop => { self.seed_text.pop(); }
+            UiAction::SeedPush(text) => self.push_text(&text),
+            UiAction::SeedPop => { self.pop_text(); }
             UiAction::SliderStep(delta) => {
                 let n = 12i32;
                 self.slider = (self.slider as i32 + delta).rem_euclid(n) as usize;
             }
             UiAction::SliderNudge(delta) => self.settings.nudge(self.slider, delta),
+            UiAction::FocusName => self.focus_name = true,
+            UiAction::FocusSeed => self.focus_name = false,
+            UiAction::RollSeed => {
+                self.seed_text = dream_name();
+                self.focus_name = false;
+            }
+            UiAction::ResetShape => {
+                self.settings = Settings::default();
+                self.slider = 0;
+            }
+            UiAction::SetDreamer(on) => self.dreamer_pick = on,
+            UiAction::GrabSlider(i) => self.drag_slider = Some(i),
+            UiAction::SliderSet(i, value) => {
+                let cur = self.settings.get(tidewake_core::settings::KEYS[i % 12]);
+                self.settings.nudge(i, value - cur);
+                self.slider = i % 12;
+            }
+            UiAction::SelectSky(i) => self.select_sky(i),
+            UiAction::LoadSelected => self.load_selected(),
+            UiAction::SkyScroll(delta) => {
+                let max = self.listed.len().saturating_sub(6) as i32;
+                self.sky_scroll = (self.sky_scroll + delta).clamp(0, max);
+            }
+            UiAction::OpenRename => {
+                if let Some(name) = self.sky_sel.and_then(|i| self.listed.get(i)).cloned() {
+                    self.rename_text = name;
+                    self.modal = 1;
+                }
+            }
+            UiAction::OpenLetGo => {
+                if self.sky_sel.is_some() {
+                    self.modal = 2;
+                }
+            }
+            UiAction::ConfirmLetGo => self.let_go_sky(),
+            UiAction::CancelModal => self.modal = 0,
+            UiAction::CommitRename => self.commit_rename(),
+            UiAction::PrefToggle(id) => {
+                self.toggle_pref(id);
+                self.apply_prefs();
+            }
+            UiAction::GrabPref(id) => self.drag_pref = Some(id),
+            UiAction::PrefSet(id, value) => {
+                self.set_pref(id, value);
+                self.apply_prefs();
+            }
+            UiAction::CraftPocket => {
+                if self.save.craft_pocket() {
+                    self.cue(Cue::Craft);
+                }
+            }
         }
     }
 
-    pub(crate) fn dream(&mut self) {
-        let seed = if self.seed_text.trim().is_empty() {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(7)
+    fn toggle_pref(&mut self, id: u8) {
+        let p = &mut self.prefs;
+        match id {
+            3 => p.invert_y = !p.invert_y,
+            8 => p.fullscreen = !p.fullscreen,
+            9 => p.vsync = !p.vsync,
+            10 => p.clouds = !p.clouds,
+            11 => p.head_bob = !p.head_bob,
+            12 => p.motes = !p.motes,
+            13 => p.creatures = !p.creatures,
+            14 => p.dusk_critters = !p.dusk_critters,
+            _ => {}
+        }
+        save_prefs(p);
+    }
+
+    fn set_pref(&mut self, id: u8, value: i32) {
+        let p = &mut self.prefs;
+        match id {
+            0 => p.view_distance = value.clamp(3, 20),
+            1 => p.far_distance = value.clamp(p.view_distance, 35),
+            2 => p.sensitivity = value.clamp(20, 300),
+            4 => p.music = value.clamp(0, 100),
+            5 => p.sounds = value.clamp(0, 100),
+            6 => p.ui_scale = value.clamp(0, 4),
+            7 => p.fps_limit = [30, 60, 90, 120, 144, 0][value.clamp(0, 5) as usize],
+            15 => p.fov = value.clamp(50, 110),
+            _ => {}
+        }
+        if p.far_distance < p.view_distance {
+            p.far_distance = p.view_distance;
+        }
+        save_prefs(p);
+    }
+
+    fn apply_prefs(&mut self) {
+        self.look_sens = self.prefs.sensitivity as f32 / 100.0;
+        self.invert_y = self.prefs.invert_y;
+        self.music_volume = self.prefs.music as f32 / 100.0;
+        self.sfx_volume = self.prefs.sounds as f32 / 100.0;
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.set_volume(self.sfx_volume);
+        }
+        if !self.prefs.motes {
+            self.motes.clear();
+        }
+        if !self.prefs.creatures {
+            self.mobs.retain(|m| m.name.is_some());
+        }
+        if !self.prefs.dusk_critters {
+            self.mobs.retain(|m| m.kind != "gloomling" && m.kind != "brute");
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let buf = if self.modal == 1 {
+            &mut self.rename_text
+        } else if self.focus_name {
+            &mut self.sky_title
         } else {
-            self.seed_text.trim().parse::<i64>().unwrap_or_else(|_| {
-                self.seed_text.bytes().fold(0i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64))
-            })
+            &mut self.seed_text
         };
+        if buf.len() < 40 && text.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            buf.push_str(text);
+        }
+    }
+
+    fn pop_text(&mut self) {
+        let buf = if self.modal == 1 {
+            &mut self.rename_text
+        } else if self.focus_name {
+            &mut self.sky_title
+        } else {
+            &mut self.seed_text
+        };
+        buf.pop();
+    }
+
+    fn refresh_skies(&mut self) {
+        let dir = save::skies_dir();
+        self.listed = save::list(&dir);
+        self.sky_info = self.listed.iter().map(|name| match save::read(&dir, name) {
+            Ok(s) => {
+                let mode = if s.dreamer { "Dreamer" } else { "Wanderer" };
+                format!("{mode}  ·  {} spires awake  ·  {} min", s.stats.spires, (s.stats.play / 60.0) as i32)
+            }
+            Err(_) => String::new(),
+        }).collect();
+        if self.sky_sel.is_some_and(|i| i >= self.listed.len()) {
+            self.sky_sel = None;
+        }
+    }
+
+    fn select_sky(&mut self, index: usize) {
+        let now = std::time::Instant::now();
+        if let Some((prev, at)) = self.last_sky {
+            if prev == index && now.duration_since(at).as_secs_f32() < 0.4 {
+                if let Some(name) = self.listed.get(index).cloned() {
+                    self.load_named(&name);
+                }
+                return;
+            }
+        }
+        self.sky_sel = Some(index);
+        self.last_sky = Some((index, now));
+    }
+
+    fn load_selected(&mut self) {
+        let index = self.sky_sel.unwrap_or(0);
+        if let Some(name) = self.listed.get(index).cloned() {
+            self.load_named(&name);
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(index) = self.sky_sel else { return };
+        let Some(old) = self.listed.get(index).cloned() else { return };
+        let new_name = self.rename_text.trim();
+        if new_name.is_empty() {
+            return;
+        }
+        let dir = save::skies_dir();
+        if let Ok(mut sky) = save::read(&dir, &old) {
+            sky.name = new_name.to_string();
+            let _ = save::write(&dir, &sky);
+            if old != sky.name {
+                let _ = std::fs::remove_file(dir.join(format!("{old}.json")));
+            }
+        }
+        self.modal = 0;
+        self.refresh_skies();
+    }
+
+    fn let_go_sky(&mut self) {
+        if let Some(name) = self.sky_sel.and_then(|i| self.listed.get(i)).cloned() {
+            let _ = std::fs::remove_file(save::skies_dir().join(format!("{name}.json")));
+        }
+        self.sky_sel = None;
+        self.modal = 0;
+        self.refresh_skies();
+    }
+
+    pub(crate) fn dream(&mut self) {
+        let seed = seed_from_text(&self.seed_text).unwrap_or_else(random_seed);
+        let name = {
+            let t = self.sky_title.trim();
+            if t.is_empty() { "My Sky".to_string() } else { t.to_string() }
+        };
+        let dreamer = self.dreamer_pick;
         self.begin(false, seed);
+        self.save.name = name;
+        self.save.dreamer = dreamer;
+        if dreamer {
+            self.player.drifting = true;
+            self.player.can_glide = true;
+            self.player.can_updraft = true;
+        }
     }
 
     pub(crate) fn poll_jobs(&mut self) {
@@ -1205,6 +1613,13 @@ impl Game {
         if matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings) {
             return (self.cam.x, self.cam.y, self.cam.z, self.cam.yaw, self.cam.pitch);
         }
+        let mut ey = ey;
+        if self.prefs.head_bob && self.player.on_ground && self.cam_view == 0 {
+            let spd = self.player.vx.hypot(self.player.vz);
+            if spd > 0.2 {
+                ey += (self.time * spd as f32 * 2.2).sin() as f64 * 0.04;
+            }
+        }
         if self.cam_view == 0 || self.screen != Screen::Play {
             return (ex, ey, ez, yaw, pitch);
         }
@@ -1263,7 +1678,7 @@ impl Game {
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
-        let proj = wgpu_projection(FOV_DEG.to_radians(), aspect, 0.08, 800.0);
+        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, 800.0);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
@@ -1287,6 +1702,94 @@ fn shift(origin: i32, local: i32) -> (i32, i32) {
 fn chunk_of_cam(x: f64, z: f64) -> (i32, i32) {
     let (q, r) = tidewake_core::hex::cell_at(x, z);
     chunk_of(q, r)
+}
+
+/// Java `String.hashCode`, matching `noise.seed_from_text`. Integers pass through.
+fn prefs_path() -> std::path::PathBuf {
+    let skies = save::skies_dir();
+    skies.parent().unwrap_or(std::path::Path::new(".")).join("settings.json")
+}
+
+fn load_prefs() -> PlayPrefs {
+    let mut prefs = PlayPrefs::default();
+    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return prefs };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "view_distance" => prefs.view_distance = v.parse().unwrap_or(prefs.view_distance),
+            "far_distance" => prefs.far_distance = v.parse().unwrap_or(prefs.far_distance),
+            "sensitivity" => prefs.sensitivity = v.parse().unwrap_or(prefs.sensitivity),
+            "invert_y" => prefs.invert_y = v == "1",
+            "music" => prefs.music = v.parse().unwrap_or(prefs.music),
+            "sounds" => prefs.sounds = v.parse().unwrap_or(prefs.sounds),
+            "ui_scale" => prefs.ui_scale = v.parse().unwrap_or(prefs.ui_scale),
+            "fps_limit" => prefs.fps_limit = v.parse().unwrap_or(prefs.fps_limit),
+            "fullscreen" => prefs.fullscreen = v == "1",
+            "vsync" => prefs.vsync = v == "1",
+            "clouds" => prefs.clouds = v == "1",
+            "head_bob" => prefs.head_bob = v == "1",
+            "motes" => prefs.motes = v == "1",
+            "creatures" => prefs.creatures = v == "1",
+            "dusk_critters" => prefs.dusk_critters = v == "1",
+            "fov" => prefs.fov = v.parse().unwrap_or(prefs.fov),
+            _ => {}
+        }
+    }
+    prefs.view_distance = prefs.view_distance.clamp(3, 20);
+    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, 35);
+    prefs.fov = prefs.fov.clamp(50, 110);
+    prefs
+}
+
+fn save_prefs(p: &PlayPrefs) {
+    let text = format!(
+        "view_distance={}\nfar_distance={}\nsensitivity={}\ninvert_y={}\nmusic={}\nsounds={}\nui_scale={}\nfps_limit={}\nfullscreen={}\nvsync={}\nclouds={}\nhead_bob={}\nmotes={}\ncreatures={}\ndusk_critters={}\nfov={}\n",
+        p.view_distance,
+        p.far_distance,
+        p.sensitivity,
+        u8::from(p.invert_y),
+        p.music,
+        p.sounds,
+        p.ui_scale,
+        p.fps_limit,
+        u8::from(p.fullscreen),
+        u8::from(p.vsync),
+        u8::from(p.clouds),
+        u8::from(p.head_bob),
+        u8::from(p.motes),
+        u8::from(p.creatures),
+        u8::from(p.dusk_critters),
+        p.fov,
+    );
+    let _ = std::fs::write(prefs_path(), text);
+}
+
+fn seed_from_text(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(v) = text.parse::<i64>() {
+        return Some(v);
+    }
+    let mut h: u32 = 0;
+    for ch in text.chars() {
+        h = h.wrapping_mul(31).wrapping_add(ch as u32);
+    }
+    Some(h as i32 as i64)
+}
+
+fn random_seed() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(7)
+}
+
+fn dream_name() -> String {
+    const A: &[&str] = &["amber", "velvet", "hollow", "silver", "lumen", "misty", "honey", "tidal", "rose", "mossy"];
+    const B: &[&str] = &["moth", "harbor", "lantern", "meadow", "spire", "drift", "orchard", "willow", "atoll", "cairn"];
+    let n = random_seed() as u64;
+    format!("{}-{}-{}", A[(n as usize) % A.len()], B[((n >> 8) as usize) % B.len()], (n % 999) + 1)
 }
 
 fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
