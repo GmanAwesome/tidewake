@@ -25,7 +25,7 @@ use winit::window::Window;
 use tidewake_render::{RenderWorld, SectionKey};
 use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput, UiModel, UiPathNode, UiSlot};
 
-use crate::music::{self, Theme};
+use crate::music::{self, PlayCtx};
 use crate::pool;
 use crate::sfx::{self, Cue};
 
@@ -120,6 +120,8 @@ pub(crate) struct Game {
     pub(crate) sfx_volume: f32,
     pub(crate) step_t: f32,
     pub(crate) bite_cue: bool,
+    pub(crate) mine_sound: f32,
+    pub(crate) raining: bool,
     pub(crate) mobs: Vec<Mob>,
     pub(crate) mobs_ready: bool,
     /// Forget the GPU sections on the next step. Set on every world change.
@@ -276,6 +278,8 @@ impl Game {
             sfx_volume: 0.8,
             step_t: 0.0,
             bite_cue: false,
+            mine_sound: 0.0,
+            raining: false,
             mobs: Vec::new(),
             mobs_ready: false,
             drop_sections: false,
@@ -332,7 +336,7 @@ impl Game {
         // device at once. The shipped binary still opens music and effects.
         if cfg!(not(test)) {
             game.music = music::Music::open();
-            game.sfx = sfx::Sfx::open();
+            game.sfx = game.music.as_ref().map(|music| sfx::Sfx::attach(music.handle()));
             if let Some(sfx) = game.sfx.as_mut() {
                 sfx.set_volume(game.sfx_volume);
             }
@@ -473,17 +477,19 @@ impl Game {
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
         self.toast_left = (self.toast_left - dt).max(0.0);
         let playing = self.screen.is_world();
-        let dusk = tide::dusk_amount(tide::phase_of(self.time)) > 0.55;
-        let theme = if !playing {
-            Theme::Title
-        } else if dusk {
-            Theme::Dusk
-        } else {
-            Theme::Light
+        let atmo = tide::atmosphere(self.time);
+        let (water, under) = if playing { self.ear_context() } else { (false, 0.0) };
+        let music_ctx = PlayCtx {
+            playing,
+            dusk: atmo.dusk,
+            tutorial: self.tutorial && playing,
+            water,
+            rain: self.raining && playing,
+            under,
         };
         let music_volume = self.music_volume;
         if let Some(music) = self.music.as_mut() {
-            music.tick(theme, music_volume, dt);
+            music.tick(music_ctx, music_volume, dt);
         }
         let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
         if menu {
@@ -534,11 +540,13 @@ impl Game {
                     self.render_feet = self.prev_feet;
                 }
                 if self.player.landed > 0.0 {
+                    self.cue(Cue::Land);
                     self.save.health = (self.save.health - self.player.landed).max(1.0);
                     self.player.landed = 0.0;
                 }
                 let cloud = tidewake_core::config::CLOUD_SEA as f64 * LAYER - 2.0;
                 if self.player.y < cloud && !self.player.drifting {
+                    self.cue(Cue::Whoosh);
                     self.player.x = self.spawn.0;
                     self.player.y = self.spawn.1;
                     self.player.z = self.spawn.2;
@@ -558,7 +566,8 @@ impl Game {
                 self.step_t -= dt;
                 if self.step_t <= 0.0 {
                     self.step_t = if self.keys.fast { 0.28 } else { 0.42 };
-                    self.cue(Cue::Step);
+                    let ground = self.ground_mat();
+                    self.cue(Cue::Step(ground));
                 }
             } else {
                 self.step_t = 0.05;
@@ -856,6 +865,11 @@ impl Game {
             Some((cell, p)) if cell == (q, r, y) => p,
             _ => 0.0,
         } + dt / secs;
+        self.mine_sound -= dt;
+        if self.mine_sound <= 0.0 {
+            self.mine_sound = 0.28;
+            self.cue(Cue::Mine(mat));
+        }
         if prog < 1.0 {
             self.mining = Some(((q, r, y), prog));
             return;
@@ -879,7 +893,7 @@ impl Game {
             }
         }
         self.save.stats.mined += 1;
-        self.cue(Cue::Break);
+        self.cue(Cue::Break(mat));
         self.mining = None;
     }
 
@@ -1017,6 +1031,55 @@ impl Game {
             slot.id = 0;
         }
         true
+    }
+
+    fn ground_mat(&self) -> u8 {
+        use tidewake_core::materials;
+        let y = ((self.player.y - 0.05) / LAYER).floor() as i32;
+        let (q, r) = cell_at(self.player.x, self.player.z);
+        let m = self.get(q, r, y);
+        if m > 0 && materials::is_solid(m) {
+            return m;
+        }
+        for (q2, r2) in self.player.columns(self.player.x, self.player.z) {
+            let m = self.get(q2, r2, y);
+            if m > 0 && materials::is_solid(m) {
+                return m;
+            }
+        }
+        0
+    }
+
+    /// Eye in water, and 1 when a roof and a floor enclose the player (`session.sky_at` < 0.3).
+    fn ear_context(&self) -> (bool, f32) {
+        use tidewake_core::config::LAYERS;
+        use tidewake_core::materials::{self, id};
+        let (ex, ey, ez) = self.player.eye_pos();
+        let (q, r) = cell_at(ex, ez);
+        let y = (ey / LAYER).floor() as i32;
+        let water = self.get(q, r, y) == id::WATER;
+        let y0 = y + 1;
+        let top = (y0 + 24).min(LAYERS);
+        let mut roof = false;
+        for k in y0..top {
+            let m = self.get(q, r, k);
+            if m != id::CANOPY && materials::get(m).kind == materials::KIND_FULL {
+                roof = true;
+                break;
+            }
+        }
+        let mut under = 0.0;
+        if roof {
+            let bot = (y0 - 24).max(0);
+            for k in bot..(y0 - 1).max(bot) {
+                let m = self.get(q, r, k);
+                if materials::get(m).kind == materials::KIND_FULL {
+                    under = 1.0;
+                    break;
+                }
+            }
+        }
+        (water, under)
     }
 
     pub(crate) fn cue(&mut self, cue: Cue) {
@@ -1203,6 +1266,10 @@ impl Game {
                 self.player.can_updraft = true;
             }
             Some("tide") => self.time += 180.0,
+            Some("weather") => {
+                let arg = parts.next().unwrap_or("");
+                self.raining = arg.starts_with('r');
+            }
             Some("give") => {
                 let name = parts.next().unwrap_or("").replace('_', " ");
                 let n: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -2054,5 +2121,26 @@ fn wgpu_projection(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
         Vec4::new(0.0, 0.0, 0.5, 1.0),
     );
     to_wgpu * Mat4::perspective_rh(fov, aspect, near, far)
+}
+
+#[cfg(test)]
+mod music_world {
+    use super::Screen;
+
+    #[test]
+    fn a_chest_or_kiln_stays_in_world_and_the_title_does_not() {
+        assert!(Screen::Play.is_world());
+        assert!(Screen::Pause.is_world());
+        assert!(Screen::Journal.is_world());
+        assert!(Screen::Backpack.is_world());
+        assert!(Screen::Loading.is_world());
+        assert!(Screen::Kiln.is_world());
+        assert!(Screen::Chest.is_world());
+        assert!(Screen::Path.is_world());
+        assert!(!Screen::Title.is_world());
+        assert!(!Screen::Skies.is_world());
+        assert!(!Screen::NewSky.is_world());
+        assert!(!Screen::Settings.is_world());
+    }
 }
 
