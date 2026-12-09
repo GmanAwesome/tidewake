@@ -334,10 +334,14 @@ impl Game {
             Some("sky") => game.begin(false, 7),
             _ => {}
         }
-        game.music = music::Music::open();
-        game.sfx = sfx::Sfx::open();
-        if let Some(sfx) = game.sfx.as_mut() {
-            sfx.set_volume(game.sfx_volume);
+        // The Windows test runner hits an access violation if several tests open a
+        // device at once. The shipped binary still opens music and effects.
+        if cfg!(not(test)) {
+            game.music = music::Music::open();
+            game.sfx = sfx::Sfx::open();
+            if let Some(sfx) = game.sfx.as_mut() {
+                sfx.set_volume(game.sfx_volume);
+            }
         }
         match std::env::var("TIDEWAKE_SCREEN").ok().as_deref() {
             Some("skies") => {
