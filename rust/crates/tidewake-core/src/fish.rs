@@ -54,6 +54,79 @@ pub fn catch_id(roll: f32, dusk: bool) -> (u16, u16) {
     (REED_MINNOW, 1)
 }
 
+/// Realm name groups from `fishing.biome_group`.
+pub fn biome_group(realm: u8) -> &'static str {
+    let name = crate::biomes::REALM_NAMES.get(realm as usize).copied().unwrap_or("").to_ascii_lowercase();
+    if name.contains("frost") {
+        "frost"
+    } else if ["dune", "mesa", "salt", "chalk", "cinder", "canyon", "basalt"].iter().any(|w| name.contains(w)) {
+        "arid"
+    } else if name.contains("moss") || name.contains("fen") {
+        "wet"
+    } else if ["lumen", "starfall", "lavender"].iter().any(|w| name.contains(w)) {
+        "lumen"
+    } else if name.contains("cloud") {
+        "sky"
+    } else {
+        "mild"
+    }
+}
+
+const SALTSKIPPER: u16 = 298;
+const MOSS_EEL: u16 = 299;
+const FROSTFIN: u16 = 300;
+
+/// `(item, count)`. Treasure uses the low end of `roll`, then a fish from the biome table.
+pub fn roll_catch(realm: u8, dusk: bool, roll: f32) -> (u16, u16) {
+    let roll = roll.clamp(0.0, 0.999);
+    let treasure_at = if dusk { 0.12 } else { 0.08 };
+    if roll < treasure_at {
+        let bag: &[(u16, u16, u32)] = &[
+            (256, 1, 8),
+            (261, 1, 4),
+            (93, 1, 3),
+            (272, 1, 2),
+            (crate::craft::BERRIES, 2, 3),
+            (crate::materials::id::LUMEN_SHARD as u16, 1, 2),
+            (263, 1, 2),
+            (259, 1, 1),
+            (260, 1, 1),
+        ];
+        return pick_weighted(bag, (roll / treasure_at).clamp(0.0, 0.999));
+    }
+    let bag: &[(u16, u16, u32)] = match biome_group(realm) {
+        "arid" => &[(SALTSKIPPER, 1, 5), (SILVERFIN, 1, 3), (REED_MINNOW, 1, 1), (CLOUD_KOI, 1, 1)],
+        "wet" => &[(MOSS_EEL, 1, 5), (DUSKPERCH, 1, if dusk { 3 } else { 1 }), (SILVERFIN, 1, 2), (CLOUD_KOI, 1, 1)],
+        "frost" => &[(FROSTFIN, 1, 5), (SILVERFIN, 1, 2), (CLOUD_KOI, 1, 1)],
+        "lumen" => &[
+            (SILVERFIN, 1, 3),
+            (CLOUD_KOI, 1, 3),
+            (DUSKPERCH, 1, if dusk { 2 } else { 1 }),
+            (GLIMMERFIN, 1, if dusk { 1 } else { 0 }),
+        ],
+        "sky" => &[(CLOUD_KOI, 1, 4), (SILVERFIN, 1, 3), (REED_MINNOW, 1, 2), (GLIMMERFIN, 1, if dusk { 1 } else { 0 })],
+        _ => &[(REED_MINNOW, 1, 5), (SILVERFIN, 1, 4), (DUSKPERCH, 1, if dusk { 1 } else { 0 }), (CLOUD_KOI, 1, 1)],
+    };
+    let fish_roll = ((roll - treasure_at) / (1.0 - treasure_at)).clamp(0.0, 0.999);
+    pick_weighted(bag, fish_roll)
+}
+
+fn pick_weighted(bag: &[(u16, u16, u32)], roll: f32) -> (u16, u16) {
+    let live: Vec<_> = bag.iter().copied().filter(|(_, _, w)| *w > 0).collect();
+    let total: u32 = live.iter().map(|(_, _, w)| w).sum();
+    if total == 0 {
+        return (REED_MINNOW, 1);
+    }
+    let mut pick = (roll.clamp(0.0, 0.999) * total as f32) as u32;
+    for (id, n, w) in live {
+        if pick < w {
+            return (id, n);
+        }
+        pick -= w;
+    }
+    (REED_MINNOW, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

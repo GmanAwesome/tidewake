@@ -94,6 +94,10 @@ impl RenderWorld {
         &self.gpu
     }
 
+    pub fn set_vsync(&mut self, on: bool) {
+        self.gpu.set_vsync(on);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.gpu.resize(width, height);
     }

@@ -3,9 +3,10 @@
 //!
 //! This crate does not use wgpu. `present` turns a `UiInput` into a `UiFrame`.
 
+mod inventory;
 mod screens;
 
-pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
+pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiRecipe, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
 pub struct PlayerView {

@@ -146,6 +146,48 @@ pub(crate) struct Game {
     pub(crate) acc: f32,
     pub(crate) prev_feet: (f64, f64, f64),
     pub(crate) render_feet: (f64, f64, f64),
+    pub(crate) craft_n: u8,
+    pub(crate) grid: Vec<tidewake_core::save::Slot>,
+    pub(crate) cursor_item: Option<tidewake_core::save::Slot>,
+    pub(crate) book_scroll: i32,
+    pub(crate) path_sel: usize,
+    pub(crate) path_scroll: f32,
+    pub(crate) tide_rush: f32,
+    pub(crate) mob_spawn_t: f32,
+    pub(crate) loose: Vec<Loose>,
+    pub(crate) drag_from: Option<(u8, u16)>,
+    pub(crate) look_hint: String,
+    pub(crate) right_clicked: bool,
+    pub(crate) released: bool,
+    pub(crate) wheel: f32,
+    pub(crate) wants_cursor: bool,
+    pub(crate) spawn_salt: u32,
+}
+
+pub(crate) struct Loose {
+    pub id: u16,
+    pub count: u16,
+    pub uses: u16,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+}
+
+fn world_screen(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::Play
+            | Screen::Pause
+            | Screen::Journal
+            | Screen::Backpack
+            | Screen::Kiln
+            | Screen::Chest
+            | Screen::Path
+            | Screen::Loading
+    )
 }
 
 
@@ -251,6 +293,22 @@ impl Game {
             acc: 0.0,
             prev_feet: (0.0, 40.0, 0.0),
             render_feet: (0.0, 40.0, 0.0),
+            craft_n: 2,
+            grid: vec![tidewake_core::save::Slot::empty(); 4],
+            cursor_item: None,
+            book_scroll: 0,
+            path_sel: 0,
+            path_scroll: 0.0,
+            tide_rush: 0.0,
+            mob_spawn_t: 1.0,
+            loose: Vec::new(),
+            drag_from: None,
+            look_hint: String::new(),
+            right_clicked: false,
+            released: false,
+            wheel: 0.0,
+            wants_cursor: false,
+            spawn_salt: 1,
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -332,6 +390,9 @@ impl Game {
         let Ok(saved) = save::read(&save::skies_dir(), name) else { return };
         self.begin(saved.tutorial, saved.seed);
         self.save = saved;
+        self.save.ensure_inv();
+        self.player.can_glide = self.save.stats.spires >= 1;
+        self.player.can_updraft = self.save.stats.spires >= 2;
         self.apply_save_to_player();
     }
 
@@ -368,7 +429,7 @@ impl Game {
 
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
         self.toast_left = (self.toast_left - dt).max(0.0);
-        let playing = matches!(self.screen, Screen::Play | Screen::Pause | Screen::Journal | Screen::Backpack | Screen::Loading);
+        let playing = world_screen(self.screen);
         let dusk = tide::dusk_amount(tide::phase_of(self.time)) > 0.55;
         let theme = if !playing {
             Theme::Title
@@ -387,10 +448,10 @@ impl Game {
             self.time += dt;
             self.cam.yaw += dt * 0.12;
             self.player.yaw = self.cam.yaw;
-        } else if !matches!(self.screen, Screen::Play | Screen::Loading | Screen::Pause | Screen::Journal | Screen::Backpack) {
+        } else if !world_screen(self.screen) {
             return;
         } else {
-            self.time += dt;
+            self.advance_tide(dt);
         }
         self.acc += dt;
         let mut sim_steps = 0;
@@ -468,6 +529,9 @@ impl Game {
                 mob.update(dt, self, px, py, pz, dusk, self.tutorial);
             }
             self.mobs = mobs;
+            self.tick_gloom(dt);
+            self.tick_loose(dt);
+            self.refresh_look();
         }
         if self.screen == Screen::Play && !self.mobs_ready {
             self.mobs_ready = true;
@@ -491,9 +555,6 @@ impl Game {
                 for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
                     let ang = i as f64 * 1.05;
                     self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
-                }
-                if self.prefs.dusk_critters {
-                    self.mobs.push(Mob::new("gloomling", x + 14.0, y, z, 0.0));
                 }
                 self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
             }
@@ -529,8 +590,9 @@ impl Game {
             self.motes.retain(|(x, y, z)| {
                 let d = ((x - px).powi(2) + (y - py).powi(2) + (z - pz).powi(2)).sqrt();
                 if d < 1.4 {
-                    self.glimmer.catch_mote();
+                    let _ = self.save.give(263, 1);
                     self.save.stats.motes += 1;
+                    self.cue(Cue::Chime);
                     false
                 } else {
                     true
@@ -715,7 +777,8 @@ impl Game {
         let meta = self.meta(q, r, y);
         self.set_cell(q, r, y, 0, 0);
         if farm::is_crop(mat) {
-            for (id, n) in farm::harvest(mat, meta) {
+            let roll = ((q.wrapping_mul(13) ^ r.wrapping_mul(7) ^ y as i64) as u32 % 1000) as f32 / 1000.0;
+            for (id, n) in farm::harvest_roll(mat, meta, roll) {
                 self.save.give(id, n);
             }
             if meta >= farm::STAGES - 1 {
@@ -801,7 +864,7 @@ impl Game {
         if mat == tidewake_core::materials::id::TINKER_BENCH {
             self.save.stats.tinker += 1;
         }
-        self.stir_spire(q, r, y);
+        self.offer_spire(q, r, y);
     }
 
     pub(crate) fn held_id(&self) -> u16 {
@@ -910,7 +973,8 @@ impl Game {
         let Some(cast) = self.cast else { return };
         if cast.t >= cast.wait && cast.t < cast.wait + cast.window {
             let dusk = tide::atmosphere(self.time).dusk > 0.45;
-            let (id, n) = fish::catch_id(cast.t.fract(), dusk);
+            let realm = self.gen.sample(cell_at(self.player.x, self.player.z).0, cell_at(self.player.x, self.player.z).1).realm;
+            let (id, n) = fish::roll_catch(realm, dusk, cast.t.fract());
             self.save.give(id, n);
             self.save.stats.fished += 1;
         }
@@ -922,7 +986,8 @@ impl Game {
         let mut grown = Vec::new();
         for crop in &mut self.crops {
             crop.3 += dt;
-            if crop.3 >= farm::grow_interval(false) {
+            let wet = farm::hydrated(self, crop.0, crop.1, crop.2.saturating_sub(1));
+            if crop.3 >= farm::grow_interval(wet) {
                 crop.3 = 0.0;
                 grown.push((crop.0, crop.1, crop.2));
             }
@@ -944,35 +1009,6 @@ impl Game {
             i += 1;
             ok
         });
-    }
-
-    pub(crate) fn stir_spire(&mut self, q: i64, r: i64, y: i32) {
-        use tidewake_core::hex::DIRS;
-        use tidewake_core::materials::id;
-        for (dq, dr) in DIRS {
-            let (sq, sr) = (q + dq as i64, r + dr as i64);
-            if self.get(sq, sr, y) != id::DORMANT_SPIRE {
-                continue;
-            }
-            let full = DIRS.iter().all(|(aq, ar)| self.get(sq + *aq as i64, sr + *ar as i64, y) != 0);
-            if !full {
-                continue;
-            }
-            let mut yy = y;
-            while self.get(sq, sr, yy) == id::DORMANT_SPIRE {
-                self.set_cell(sq, sr, yy, id::AWAKE_SPIRE, 0);
-                yy += 1;
-            }
-            self.save.give(263, 6);
-            self.save.give(260, 1);
-            self.save.stats.spires += 1;
-            self.cue(Cue::Chime);
-            match self.save.stats.spires {
-                1 => self.player.can_glide = true,
-                2 => self.player.can_updraft = true,
-                _ => {}
-            }
-        }
     }
 
     pub(crate) fn use_block(&mut self, q: i64, r: i64, y: i32, mat: u8) -> bool {
@@ -997,6 +1033,10 @@ impl Game {
             }
             return true;
         }
+        if mat == id::TINKER_BENCH {
+            self.open_craft(3);
+            return true;
+        }
         if mat == id::KILN {
             let idx = if let Some(i) = self.save.kilns.iter().position(|k| k.q == q && k.r == r && k.y == y) {
                 i
@@ -1004,7 +1044,7 @@ impl Game {
                 self.save.kilns.push(Kiln::at(q, r, y));
                 self.save.kilns.len() - 1
             };
-            self.panel = Some(Panel::Kiln(idx));
+            self.open_kiln(idx);
             return true;
         }
         if mat == id::CHEST {
@@ -1014,12 +1054,17 @@ impl Game {
                 self.save.chests.push(Chest::at(q, r, y));
                 self.save.chests.len() - 1
             };
-            self.panel = Some(Panel::Chest(idx));
+            self.open_chest(idx);
             return true;
         }
         if mat == id::WAYSTONE {
-            if self.glimmer.attune() {
+            if self.save.count_item(263) >= 1 {
+                self.save.remove_item(263, 1);
                 self.save.stats.waystones += 1;
+                self.toast("The waystone remembers you", "Attune a second waystone and travel between them for free.", 4.0);
+                self.cue(Cue::Chime);
+            } else {
+                self.toast("Not enough Glimmer", "Catch a floating mote: just walk into it.", 3.5);
             }
             return true;
         }
@@ -1196,7 +1241,7 @@ impl Game {
                 marks.push(self.bearing_of(x, z, u8::from(awake)));
             }
         }
-        marks
+        marks.into_iter().filter(|m| m.kind == 0).min_by(|a, b| a.meters.total_cmp(&b.meters)).into_iter().collect()
     }
 
     pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> (Vec<tidewake_ui::UiVert>, Vec<tidewake_ui::IconSpot>) {
@@ -1209,12 +1254,20 @@ impl Game {
         }
         self.ui_in.left_down = self.mouse_left;
         self.ui_in.left_pressed = self.clicked;
+        self.ui_in.left_released = self.released;
+        self.ui_in.right_pressed = self.right_clicked;
+        self.ui_in.scroll = self.wheel;
         self.ui_in.shift = self.keys.crouch;
         let model = self.ui_model();
         let frame = present(&model, &self.ui_in, &mut self.fonts);
         let clicked = self.clicked;
         self.clicked = false;
+        self.right_clicked = false;
+        self.released = false;
+        self.wheel = 0.0;
         self.ui_in.left_pressed = false;
+        self.ui_in.left_released = false;
+        self.ui_in.right_pressed = false;
         self.ui_in.text.clear();
         self.ui_in.backspace = false;
         self.ui_in.enter = false;
@@ -1235,11 +1288,19 @@ impl Game {
     }
 
     pub(crate) fn ui_model(&self) -> UiModel {
-        let hotbar = self.save.hotbar.iter().map(|slot| UiSlot {
-            id: if slot.count > 0 { slot.id } else { 0 },
-            label: if slot.count > 0 { tidewake_core::craft::name_of(slot.id) } else { String::new() },
-            count: slot.count as i32,
-        }).collect();
+        let hotbar = self.save.hotbar.iter().map(Self::view_slot).collect();
+        let bag = self.save.bag.iter().map(Self::view_slot).collect();
+        let grid = self.grid.iter().map(Self::view_slot).collect();
+        let recipes = if matches!(self.screen, Screen::Backpack) { self.recipe_rows() } else { Vec::new() };
+        let output = tidewake_core::bag::craft_match(&self.grid, self.craft_n as usize)
+            .map(|(id, n)| UiSlot::of(id, tidewake_core::craft::name_of(id), n as i32))
+            .unwrap_or_else(UiSlot::empty);
+        let (kiln_in, kiln_fuel, kiln_out, kiln_burn, kiln_prog, kiln_hint) = self.kiln_view();
+        let chest = if let Some(Panel::Chest(i)) = self.panel {
+            self.save.chests.get(i).map(|c| c.slots.iter().map(Self::view_slot).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let biting = self.cast.as_ref().map(|c| c.t >= c.wait && c.t < c.wait + c.window);
         UiModel {
             screen: self.screen,
@@ -1267,7 +1328,7 @@ impl Game {
                 let (x, y, z) = self.player.eye_pos();
                 [x, y, z]
             },
-            glimmer: self.glimmer.motes,
+            glimmer: self.save.count_item(263) as i32,
             panel: self.panel_line(),
             talk: self.nearest_guide(),
             biting,
@@ -1291,7 +1352,45 @@ impl Game {
             toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
             toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
             toast_left: self.toast_left,
+            bag,
+            held: self.cursor_item.as_ref().map(Self::view_slot),
+            grid,
+            craft_n: self.craft_n,
+            output,
+            recipes,
+            recipe_scroll: self.book_scroll,
+            chest,
+            kiln_in,
+            kiln_fuel,
+            kiln_out,
+            kiln_burn,
+            kiln_prog,
+            kiln_hint,
+            path_sel: self.path_sel,
+            path_scroll: self.path_scroll,
+            achieved: self.save.stats.achieved.clone(),
+            look_hint: self.look_hint.clone(),
         }
+    }
+
+    fn kiln_view(&self) -> (UiSlot, UiSlot, UiSlot, f32, f32, String) {
+        let Some(Panel::Kiln(i)) = self.panel else {
+            return (UiSlot::empty(), UiSlot::empty(), UiSlot::empty(), 0.0, 0.0, String::new());
+        };
+        let Some(k) = self.save.kilns.get(i) else {
+            return (UiSlot::empty(), UiSlot::empty(), UiSlot::empty(), 0.0, 0.0, String::new());
+        };
+        let burn = if k.burn_max > 0.0 { (k.burn / k.burn_max).clamp(0.0, 1.0) } else { 0.0 };
+        let hint = if k.input.count > 0 {
+            if let Some(res) = tidewake_core::craft::smelt(k.input.id) {
+                format!("makes {}", tidewake_core::craft::name_of(res))
+            } else {
+                "this won't smelt".into()
+            }
+        } else {
+            "ores, sand, clay, stone, hopmeat, wood".into()
+        };
+        (Self::view_slot(&k.input), Self::view_slot(&k.fuel), Self::view_slot(&k.output), burn, k.prog.clamp(0.0, 1.0), hint)
     }
 
     pub(crate) fn apply_ui(&mut self, action: UiAction) {
@@ -1391,11 +1490,16 @@ impl Game {
                 self.set_pref(id, value);
                 self.apply_prefs();
             }
-            UiAction::CraftPocket => {
-                if self.save.craft_pocket() {
-                    self.cue(Cue::Craft);
-                }
-            }
+            UiAction::CraftPocket => {}
+            UiAction::SlotPress { kind, index, right, shift } => self.press_slot(kind, index, right, shift),
+            UiAction::SlotRelease { kind, index } => self.release_slot(kind, index),
+            UiAction::RecipeClick(index) => self.fill_from_recipe(index),
+            UiAction::BookScroll(delta) => self.on_book_scroll(delta),
+            UiAction::CloseContainer => self.close_container(),
+            UiAction::OpenPath => self.open_path(),
+            UiAction::PathPick(i) => self.pick_path(i),
+            UiAction::PathScroll(delta) => self.path_scroll = (self.path_scroll + delta).clamp(-40.0, 480.0),
+            UiAction::DropCursor => self.drop_cursor(),
         }
     }
 

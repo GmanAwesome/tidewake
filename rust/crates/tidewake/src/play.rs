@@ -1,0 +1,723 @@
+//! Inventory screens, tidecall, dusk spawns and the spire offering loop.
+//! Numbers follow the Python session.
+
+use tidewake_core::bag;
+use tidewake_core::craft::{self, Ing};
+use tidewake_core::hex::{self, cell_at, center};
+use tidewake_core::materials::id;
+use tidewake_core::noise::hash_ints;
+use tidewake_core::player::raycast;
+use tidewake_core::pyrandom::PyRng;
+use tidewake_core::save::Slot;
+use tidewake_core::{farm, fish, tide};
+use tidewake_ui::{Screen, UiAction, UiRecipe, UiSlot};
+
+use crate::game::{Game, Loose, Panel};
+use crate::sfx::Cue;
+
+const REGION: i64 = 88;
+const GLIMMER: u16 = 263;
+const AETHERITE: u16 = 260;
+
+const ABILITIES: &[(&str, &str)] = &[
+    ("Glide", "Hold Space while falling to glide on the wind."),
+    ("Updraft", "Press Space in the air for a second jump."),
+    ("Tidecall", "Press T to hurry the sky toward the next tide."),
+];
+
+impl Game {
+    pub(crate) fn toast(&mut self, title: impl Into<String>, sub: impl Into<String>, seconds: f32) {
+        self.toast_title = title.into();
+        self.toast_sub = sub.into();
+        self.toast_left = seconds;
+    }
+
+    pub(crate) fn advance_tide(&mut self, dt: f32) {
+        let old = tide::phase_of(self.time);
+        let speed = if self.tide_rush > 0.0 { 25.0 } else { 1.0 };
+        self.time += dt * speed;
+        if self.tide_rush > 0.0 {
+            self.tide_rush = (self.tide_rush - dt).max(0.0);
+            let new = tide::phase_of(self.time);
+            if (old < 0.5 && new >= 0.5) || new < old {
+                self.tide_rush = 0.0;
+            }
+        }
+    }
+
+    pub(crate) fn buy_gift(&mut self) {
+        let Some(id) = self.glimmer.next_gift() else {
+            self.toast("Every gift is yours", "This sky has nothing left to sell.", 2.5);
+            return;
+        };
+        let Some(gift) = tidewake_core::glimmer::GIFTS.iter().find(|g| g.0 == id) else { return };
+        let cost = gift.2 as u16;
+        if self.save.count_item(263) < cost {
+            self.toast("Not enough Glimmer", format!("{} costs {}.", gift.1, gift.2), 3.0);
+            return;
+        }
+        self.glimmer.motes += gift.2;
+        if self.glimmer.buy(id) {
+            self.save.remove_item(263, cost);
+            self.save.stats.gifts += 1;
+            self.toast(gift.1, "A lasting gift for this sky.", 3.5);
+            self.cue(Cue::Chime);
+        }
+    }
+
+    pub(crate) fn call_tide(&mut self) {
+        if self.save.stats.spires >= 3 {
+            self.tide_rush = 30.0;
+            self.toast("You call the tide", "The sky hurries toward the next tide.", 3.0);
+            self.cue(Cue::Chime);
+        } else {
+            self.toast("Tidecall is not yours yet", "Wake three spires to learn it.", 2.5);
+        }
+    }
+
+    pub(crate) fn open_craft(&mut self, n: u8) {
+        if self.screen == Screen::Backpack && self.craft_n == n {
+            self.close_container();
+            return;
+        }
+        if self.craft_n != n {
+            self.return_grid();
+            self.craft_n = n;
+            self.grid = vec![Slot::empty(); (n as usize) * (n as usize)];
+            self.book_scroll = 0;
+        }
+        let need = (n as usize) * (n as usize);
+        if self.grid.len() != need {
+            self.grid.resize(need, Slot::empty());
+        }
+        self.menu_from = Screen::Play;
+        self.screen = Screen::Backpack;
+        self.wants_cursor = true;
+    }
+
+    pub(crate) fn open_kiln(&mut self, index: usize) {
+        self.panel = Some(Panel::Kiln(index));
+        self.menu_from = Screen::Play;
+        self.screen = Screen::Kiln;
+        self.wants_cursor = true;
+    }
+
+    pub(crate) fn open_chest(&mut self, index: usize) {
+        self.panel = Some(Panel::Chest(index));
+        self.menu_from = Screen::Play;
+        self.screen = Screen::Chest;
+        self.wants_cursor = true;
+    }
+
+    pub(crate) fn open_path(&mut self) {
+        if self.screen == Screen::Path {
+            self.close_container();
+            return;
+        }
+        self.menu_from = if self.screen == Screen::Pause { Screen::Pause } else { Screen::Play };
+        self.screen = Screen::Path;
+        self.wants_cursor = true;
+    }
+
+    pub(crate) fn close_container(&mut self) {
+        self.return_grid();
+        if let Some(held) = self.cursor_item.take() {
+            self.keep(held);
+        }
+        self.drag_from = None;
+        self.panel = None;
+        self.screen = if self.menu_from == Screen::Pause { Screen::Pause } else { Screen::Play };
+    }
+
+    pub(crate) fn container_open(&self) -> bool {
+        matches!(self.screen, Screen::Backpack | Screen::Kiln | Screen::Chest | Screen::Path)
+    }
+
+    fn return_grid(&mut self) {
+        for slot in std::mem::take(&mut self.grid) {
+            if !slot.is_empty() {
+                self.keep(slot);
+            }
+        }
+        let n = (self.craft_n as usize) * (self.craft_n as usize);
+        self.grid = vec![Slot::empty(); n.max(4)];
+    }
+
+    fn keep(&mut self, slot: Slot) {
+        let left = self.save.give_stack(slot);
+        if left > 0 {
+            self.toss(Slot::carried(slot.id, left, slot.uses));
+        }
+    }
+
+    pub(crate) fn toss(&mut self, slot: Slot) {
+        if slot.is_empty() {
+            return;
+        }
+        let (fx, fz) = (self.player.yaw.sin() as f64, -self.player.yaw.cos() as f64);
+        self.loose.push(Loose {
+            id: slot.id,
+            count: slot.count,
+            uses: slot.uses,
+            x: self.player.x + fx * 0.8,
+            y: self.player.y + 1.3,
+            z: self.player.z + fz * 0.8,
+            vx: fx * 5.0,
+            vy: 2.0,
+            vz: fz * 5.0,
+        });
+    }
+
+    pub(crate) fn drop_held(&mut self, all: bool) {
+        let sel = self.save.selected;
+        let Some(slot) = self.save.hotbar.get_mut(sel) else { return };
+        if slot.is_empty() {
+            return;
+        }
+        let n = if all { slot.count } else { 1.min(slot.count) };
+        let thrown = Slot::carried(slot.id, n, slot.uses);
+        slot.count -= n;
+        if slot.count == 0 {
+            *slot = Slot::empty();
+        }
+        self.toss(thrown);
+    }
+
+    pub(crate) fn tick_loose(&mut self, dt: f32) {
+        let (px, py, pz) = (self.player.x, self.player.y + 1.0, self.player.z);
+        let mut keep = Vec::new();
+        for mut drop in self.loose.drain(..) {
+            drop.vy -= 20.0 * dt as f64;
+            drop.x += drop.vx * dt as f64;
+            drop.y += drop.vy * dt as f64;
+            drop.z += drop.vz * dt as f64;
+            if drop.y < py - 0.2 {
+                drop.y = py - 0.2;
+                drop.vy = 0.0;
+                drop.vx *= 0.4;
+                drop.vz *= 0.4;
+            }
+            let d = ((drop.x - px).powi(2) + (drop.y - py).powi(2) + (drop.z - pz).powi(2)).sqrt();
+            if d < 1.3 {
+                let left = self.save.give_stack(Slot::carried(drop.id, drop.count, drop.uses));
+                if left > 0 {
+                    drop.count = left;
+                    keep.push(drop);
+                }
+            } else {
+                keep.push(drop);
+            }
+        }
+        self.loose = keep;
+    }
+
+    pub(crate) fn on_book_scroll(&mut self, delta: i32) {
+        let n = self.recipe_rows().len() as i32;
+        self.book_scroll = (self.book_scroll + delta).clamp(0, (n - 1).max(0));
+    }
+
+    pub(crate) fn pick_path(&mut self, i: usize) {
+        self.path_sel = i.min(tidewake_core::path::NODES.len().saturating_sub(1));
+    }
+
+    pub(crate) fn drop_cursor(&mut self) {
+        if let Some(held) = self.cursor_item.take() {
+            self.toss(held);
+        }
+        self.drag_from = None;
+    }
+
+    pub(crate) fn press_slot(&mut self, kind: u8, index: u16, right: bool, shift: bool) {
+        self.save.ensure_inv();
+        if kind == 3 {
+            self.take_craft(shift);
+            self.drag_from = None;
+            return;
+        }
+        if shift && !right {
+            self.shift_slot(kind, index);
+            self.drag_from = None;
+            self.cue(Cue::Click);
+            return;
+        }
+        self.click_slot(kind, index as usize, right);
+        self.drag_from = if right { None } else { Some((kind, index)) };
+        self.cue(Cue::Click);
+    }
+
+    pub(crate) fn release_slot(&mut self, kind: u8, index: u16) {
+        let Some(from) = self.drag_from.take() else { return };
+        if from != (kind, index) && self.cursor_item.is_some() {
+            self.click_slot(kind, index as usize, false);
+        }
+    }
+
+    fn click_slot(&mut self, kind: u8, index: usize, right: bool) {
+        let cursor = self.cursor_item.take();
+        self.cursor_item = match kind {
+            0 => bag::click(&mut self.save.hotbar, index, cursor, right),
+            1 => bag::click(&mut self.save.bag, index, cursor, right),
+            2 => bag::click(&mut self.grid, index, cursor, right),
+            4 => {
+                if let Some(Panel::Chest(i)) = self.panel {
+                    if let Some(chest) = self.save.chests.get_mut(i) {
+                        bag::click(&mut chest.slots, index, cursor, right)
+                    } else {
+                        cursor
+                    }
+                } else {
+                    cursor
+                }
+            }
+            5 => {
+                if let Some(Panel::Kiln(i)) = self.panel {
+                    if let Some(kiln) = self.save.kilns.get_mut(i) {
+                        let mut slots = [kiln.input, kiln.fuel, kiln.output];
+                        let next = bag::click(&mut slots, index, cursor, right);
+                        kiln.input = slots[0];
+                        kiln.fuel = slots[1];
+                        kiln.output = slots[2];
+                        next
+                    } else {
+                        cursor
+                    }
+                } else {
+                    cursor
+                }
+            }
+            _ => cursor,
+        };
+    }
+
+    fn shift_slot(&mut self, kind: u8, index: u16) {
+        let i = index as usize;
+        match (kind, self.screen) {
+            (0 | 1, Screen::Chest) => self.shift_player_to_chest(kind == 0, i),
+            (0 | 1, Screen::Kiln) => self.shift_player_to_kiln(kind == 0, i),
+            (0, _) => bag::shift_backpack(&mut self.save.hotbar, &mut self.save.bag, true, i),
+            (1, _) => bag::shift_backpack(&mut self.save.hotbar, &mut self.save.bag, false, i),
+            (2, _) => {
+                bag::shift_into(&mut self.grid, i, &mut self.save.hotbar);
+                if self.grid.get(i).is_some_and(|s| !s.is_empty()) {
+                    bag::shift_into(&mut self.grid, i, &mut self.save.bag);
+                }
+            }
+            (4, _) => {
+                let Some(Panel::Chest(ci)) = self.panel else { return };
+                let Some(slot) = self.save.chests.get(ci).and_then(|c| c.slots.get(i)).copied() else { return };
+                if slot.is_empty() {
+                    return;
+                }
+                let left = self.save.give_stack(slot);
+                if let Some(chest) = self.save.chests.get_mut(ci) {
+                    if left == 0 {
+                        chest.slots[i] = Slot::empty();
+                    } else {
+                        chest.slots[i].count = left;
+                    }
+                }
+            }
+            (5, _) => self.shift_kiln(i),
+            _ => {}
+        }
+    }
+
+    fn shift_kiln(&mut self, index: usize) {
+        let Some(Panel::Kiln(ki)) = self.panel else { return };
+        let Some(kiln) = self.save.kilns.get_mut(ki) else { return };
+        let slot = match index {
+            0 => kiln.input,
+            1 => kiln.fuel,
+            _ => kiln.output,
+        };
+        if slot.is_empty() {
+            return;
+        }
+        let left = {
+            // give_stack needs &mut save while kiln is borrowed. Copy first.
+            slot
+        };
+        drop(kiln);
+        let remain = self.save.give_stack(left);
+        if let Some(kiln) = self.save.kilns.get_mut(ki) {
+            let dest = match index {
+                0 => &mut kiln.input,
+                1 => &mut kiln.fuel,
+                _ => &mut kiln.output,
+            };
+            if remain == 0 {
+                *dest = Slot::empty();
+            } else {
+                dest.count = remain;
+            }
+        }
+    }
+
+    fn take_craft(&mut self, shift: bool) {
+        let n = self.craft_n as usize;
+        let Some((id, count)) = bag::craft_match(&self.grid, n) else { return };
+        if shift {
+            let mut made = 0;
+            while bag::craft_match(&self.grid, n) == Some((id, count)) && made < 64 {
+                bag::craft_take(&mut self.grid);
+                let left = self.save.give(id, count);
+                if left > 0 {
+                    self.toss(Slot::fresh(id, left));
+                    break;
+                }
+                made += 1;
+                self.save.stats.crafted += 1;
+            }
+        } else if let Some(next) = bag::take_output(self.cursor_item.take(), id, count) {
+            self.cursor_item = next;
+            bag::craft_take(&mut self.grid);
+            self.save.stats.crafted += 1;
+        }
+        self.cue(Cue::Craft);
+    }
+
+    pub(crate) fn fill_from_recipe(&mut self, index: u16) {
+        let Some(rec) = craft::recipes().get(index as usize) else { return };
+        let n = self.craft_n as usize;
+        if craft::recipe_size(&rec.rows) > n {
+            return;
+        }
+        self.save.ensure_inv();
+        let mut inv = self.save.hotbar.clone();
+        inv.extend_from_slice(&self.save.bag);
+        if !bag::can_make(&inv, &rec.rows) {
+            let need = needs_line(&rec.rows);
+            self.toast("Missing ingredients", need, 2.5);
+            return;
+        }
+        if self.grid.len() != n * n {
+            self.grid.resize(n * n, Slot::empty());
+        }
+        bag::fill_recipe(&mut inv, &mut self.grid, n, &rec.rows);
+        self.save.hotbar = inv.iter().take(9).copied().collect();
+        self.save.bag = inv.iter().skip(9).take(27).copied().collect();
+        self.save.ensure_inv();
+        self.cue(Cue::Click);
+    }
+
+    pub(crate) fn recipe_rows(&self) -> Vec<UiRecipe> {
+        let n = self.craft_n.max(2) as usize;
+        let mut have = self.save.hotbar.clone();
+        have.extend_from_slice(&self.save.bag);
+        have.extend(self.grid.iter().copied());
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (i, rec) in craft::recipes().iter().enumerate() {
+            if craft::recipe_size(&rec.rows) > n {
+                continue;
+            }
+            let key = (rec.result, rec.count, format_rows(&rec.rows));
+            if !seen.insert(key) {
+                continue;
+            }
+            let ready = bag::can_make(&have, &rec.rows);
+            let title = if rec.count > 1 {
+                format!("{} x{}", craft::name_of(rec.result), rec.count)
+            } else {
+                craft::name_of(rec.result)
+            };
+            out.push(UiRecipe {
+                index: i as u16,
+                result: rec.result,
+                count: rec.count,
+                title,
+                needs: needs_line(&rec.rows),
+                ready,
+            });
+        }
+        out.sort_by_key(|r| !r.ready);
+        out
+    }
+
+    pub(crate) fn tick_gloom(&mut self, dt: f32) {
+        let dusk = tide::atmosphere(self.time).dusk;
+        self.mobs.retain(|m| {
+            if !m.alive {
+                return false;
+            }
+            let limit = if m.kind == "skywhale" { 140.0 } else { 70.0 };
+            (m.x - self.player.x).hypot(m.z - self.player.z) < limit
+        });
+        if self.tutorial || !self.prefs.creatures {
+            return;
+        }
+        self.mob_spawn_t -= dt;
+        if self.mob_spawn_t > 0.0 {
+            return;
+        }
+        self.mob_spawn_t = 1.0;
+        if dusk > 0.55 && self.prefs.dusk_critters {
+            let hostile = self.mobs.iter().filter(|m| m.hostile && m.alive).count();
+            if hostile < 6 {
+                self.try_spawn_hostile();
+            }
+        }
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.spawn_salt = self.spawn_salt.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.spawn_salt >> 8) as f32 / 16_777_216.0
+    }
+
+    fn try_spawn_hostile(&mut self) {
+        for _ in 0..6 {
+            let ang = self.unit() as f64 * std::f64::consts::TAU;
+            let dist = 14.0 + self.unit() as f64 * 14.0;
+            let x = self.player.x + ang.cos() * dist;
+            let z = self.player.z + ang.sin() * dist;
+            let Some((sx, sy, sz, _)) = self.ground_spot(x, z) else { continue };
+            let (q, r) = cell_at(sx, sz);
+            let ly = (sy / tidewake_core::config::LAYER).floor() as i32;
+            let bright = [(0i64, 0i64)].into_iter().chain(hex::DIRS).any(|(dq, dr)| {
+                (0..2).any(|dy| {
+                    let m = self.get(q + dq, r + dr, ly + dy);
+                    m == id::GLOWSTICK || m == id::LANTERN || m == id::LUMEN_LAMP
+                })
+            });
+            if bright {
+                continue;
+            }
+            let kind = if self.unit() < 0.15 { "brute" } else { "gloomling" };
+            self.mobs.push(tidewake_core::mobs::Mob::new(kind, sx, sy, sz, ang as f32));
+            return;
+        }
+    }
+
+    fn ground_spot(&self, x: f64, z: f64) -> Option<(f64, f64, f64, u8)> {
+        let (q, r) = cell_at(x, z);
+        let col = self.gen.sample(q, r);
+        if !col.land {
+            return None;
+        }
+        let mut top = col.top;
+        for y in (col.top - 4..=col.top + 6).rev() {
+            if y > 1 && tidewake_core::materials::is_solid(self.get(q, r, y)) && self.get(q, r, y + 1) == 0 {
+                top = y;
+                break;
+            }
+        }
+        let mat = self.get(q, r, top);
+        if mat == 0 || mat == id::WATER {
+            return None;
+        }
+        let (cx, cz) = center(q, r);
+        Some((cx, (top as f64 + 1.0) * tidewake_core::config::LAYER + 0.05, cz, mat))
+    }
+
+    pub(crate) fn refresh_look(&mut self) {
+        self.look_hint.clear();
+        let ((ex, ey, ez), (dx, dy, dz)) = self.aim();
+        let (hit, _) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
+        let Some((q, r, y)) = hit else { return };
+        if self.get(q, r, y) != id::DORMANT_SPIRE {
+            return;
+        }
+        let Some(sp) = self.spire_here(q, r) else { return };
+        let missing = self.missing_offerings(&sp);
+        if missing.is_empty() {
+            self.look_hint = "The offering is complete.".into();
+        } else {
+            let names: Vec<String> = missing.into_iter().map(|m| craft::name_of(m as u16)).collect();
+            self.look_hint = format!("It longs for: {}  (place them around its base)", names.join(", "));
+        }
+    }
+
+    pub(crate) fn offer_spire(&mut self, q: i64, r: i64, y: i32) {
+        let (rq, rr) = (q.div_euclid(REGION), r.div_euclid(REGION));
+        for ar in rq - 1..=rq + 1 {
+            for br in rr - 1..=rr + 1 {
+                let Some(sp) = spire_of(&self.gen, ar, br) else { continue };
+                if hex::hex_distance(q, r, sp.q, sp.r) != 1 || y != sp.top + 1 {
+                    continue;
+                }
+                if self.get(sp.q, sp.r, sp.top + 1) == id::AWAKE_SPIRE {
+                    continue;
+                }
+                let missing = self.missing_offerings(&sp);
+                if missing.is_empty() {
+                    self.awaken(&sp);
+                } else {
+                    let names: Vec<String> = missing.into_iter().map(|m| craft::name_of(m as u16)).collect();
+                    self.toast("The spire stirs...", format!("It still longs for {}", names.join(", ")), 3.5);
+                    self.cue(Cue::Chime);
+                }
+            }
+        }
+    }
+
+    fn missing_offerings(&self, sp: &Spire) -> Vec<u8> {
+        let mut have = Vec::new();
+        for (dq, dr) in hex::DIRS {
+            let m = self.get(sp.q + dq as i64, sp.r + dr as i64, sp.top + 1);
+            if m > 0 {
+                have.push(m);
+            }
+        }
+        sp.wants.iter().copied().filter(|w| !have.contains(w)).collect()
+    }
+
+    fn awaken(&mut self, sp: &Spire) {
+        let mut y = sp.top + 1;
+        for _ in 0..sp.height {
+            if self.get(sp.q, sp.r, y) == id::DORMANT_SPIRE {
+                self.set_cell(sp.q, sp.r, y, id::AWAKE_SPIRE, 0);
+            }
+            y += 1;
+        }
+        self.save.stats.spires += 1;
+        let _ = self.save.give(GLIMMER, 6);
+        let _ = self.save.give(AETHERITE, 1);
+        self.player.can_glide = self.save.stats.spires >= 1;
+        self.player.can_updraft = self.save.stats.spires >= 2;
+        self.cue(Cue::Chime);
+        let n = self.save.stats.spires as usize;
+        if n > 0 && n <= ABILITIES.len() {
+            let (name, how) = ABILITIES[n - 1];
+            self.toast(format!("A spire awakens! You learned {name}"), format!("{how} It also left you Aetherite and Glimmer."), 7.0);
+        } else {
+            self.toast("A spire awakens!", format!("{n} spires sing in this sky now."), 6.0);
+        }
+    }
+
+    fn spire_here(&self, q: i64, r: i64) -> Option<Spire> {
+        let (rq, rr) = (q.div_euclid(REGION), r.div_euclid(REGION));
+        for ar in rq - 1..=rq + 1 {
+            for br in rr - 1..=rr + 1 {
+                if let Some(sp) = spire_of(&self.gen, ar, br) {
+                    if sp.q == q && sp.r == r {
+                        return Some(sp);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn view_slot(slot: &Slot) -> UiSlot {
+        if slot.is_empty() {
+            UiSlot::empty()
+        } else {
+            let max_uses = craft::fresh_uses(slot.id) as i32;
+            UiSlot {
+                id: slot.id,
+                label: craft::name_of(slot.id),
+                count: slot.count as i32,
+                uses: if max_uses > 0 { slot.uses as i32 } else { 0 },
+                max_uses,
+            }
+        }
+    }
+
+    /// Shift-click from the backpack into the open chest, matching `ChestScreen.other`.
+    pub(crate) fn shift_player_to_chest(&mut self, from_hotbar: bool, index: usize) {
+        let Some(Panel::Chest(ci)) = self.panel else { return };
+        let slot = if from_hotbar {
+            self.save.hotbar.get(index).copied()
+        } else {
+            self.save.bag.get(index).copied()
+        };
+        let Some(slot) = slot.filter(|s| !s.is_empty()) else { return };
+        let Some(chest) = self.save.chests.get_mut(ci) else { return };
+        let left = bag::add_into(&mut chest.slots, slot.id, slot.count, slot.uses);
+        let src = if from_hotbar { &mut self.save.hotbar } else { &mut self.save.bag };
+        if let Some(cell) = src.get_mut(index) {
+            if left == 0 {
+                *cell = Slot::empty();
+            } else {
+                cell.count = left;
+            }
+        }
+    }
+
+    /// Kiln shift from the backpack: fuel that is not itself smeltable goes in the fuel slot.
+    pub(crate) fn shift_player_to_kiln(&mut self, from_hotbar: bool, index: usize) {
+        let Some(Panel::Kiln(ki)) = self.panel else { return };
+        let slot = if from_hotbar {
+            self.save.hotbar.get(index).copied()
+        } else {
+            self.save.bag.get(index).copied()
+        };
+        let Some(mut slot) = slot.filter(|s| !s.is_empty()) else { return };
+        let dest_fuel = craft::fuel_of(slot.id).is_some() && craft::smelt(slot.id).is_none();
+        let Some(kiln) = self.save.kilns.get_mut(ki) else { return };
+        let dest = if dest_fuel { &mut kiln.fuel } else { &mut kiln.input };
+        if dest.is_empty() {
+            *dest = slot;
+            slot = Slot::empty();
+        } else if dest.id == slot.id && !craft::is_tool(slot.id) {
+            let room = craft::stack_of(slot.id).saturating_sub(dest.count);
+            let n = room.min(slot.count);
+            dest.count += n;
+            slot.count -= n;
+            if slot.count == 0 {
+                slot = Slot::empty();
+            }
+        }
+        let src = if from_hotbar { &mut self.save.hotbar } else { &mut self.save.bag };
+        if let Some(cell) = src.get_mut(index) {
+            *cell = slot;
+        }
+    }
+}
+
+struct Spire {
+    q: i64,
+    r: i64,
+    top: i32,
+    height: i32,
+    wants: Vec<u8>,
+}
+
+fn spire_of(gen: &tidewake_core::columns::Generator, rq: i64, rr: i64) -> Option<Spire> {
+    let hsh = hash_ints(gen.h, &[rq, rr, 77]);
+    if (hsh & 0xFFFF) as f64 / 65536.0 >= gen.spire_rate {
+        return None;
+    }
+    let m = REGION - 20;
+    let q = rq * REGION + 10 + ((hsh >> 16) % m as u64) as i64;
+    let r = rr * REGION + 10 + ((hsh >> 32) % m as u64) as i64;
+    let col = gen.sample(q, r);
+    if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
+        return None;
+    }
+    let mut rng = PyRng::seed_u64(hsh);
+    let n = if rng.random() < 0.7 { 2 } else { 3 };
+    let mut pool = [id::CRYSTAL, id::BLOOM, id::VINE, id::CLAY, id::MOSSROCK, id::CLOUDSTUFF, id::LANTERN, id::WATER];
+    let mut wants = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = rng.randbelow((pool.len() - i) as u64) as usize;
+        wants.push(pool[j]);
+        pool[j] = pool[pool.len() - 1 - i];
+    }
+    Some(Spire { q, r, top: col.top, height: 7 + ((hsh >> 48) % 6) as i32, wants })
+}
+
+fn needs_line(rows: &[Vec<Option<Ing>>]) -> String {
+    let parts: Vec<String> = craft::recipe_needs(rows)
+        .into_iter()
+        .map(|(ing, n)| format!("{n} {}", craft::ing_name(ing)))
+        .collect();
+    let line = parts.join(", ");
+    if line.chars().count() > 44 { format!("{}…", line.chars().take(43).collect::<String>()) } else { line }
+}
+
+fn format_rows(rows: &[Vec<Option<Ing>>]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| match c {
+                    None => "-".into(),
+                    Some(Ing::Id(id)) => id.to_string(),
+                    Some(Ing::Group(g)) => (*g).to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}

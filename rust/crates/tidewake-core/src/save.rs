@@ -191,10 +191,16 @@ impl SkySave {
 
     /// Add items to the hotbar, then the bag. Returns how many did not fit.
     pub fn give(&mut self, id: u16, count: u16) -> u16 {
+        self.give_stack(Slot::fresh(id, count))
+    }
+
+    pub fn give_stack(&mut self, slot: Slot) -> u16 {
+        if slot.is_empty() {
+            return 0;
+        }
         self.ensure_inv();
-        let uses = craft::fresh_uses(id);
-        let left = crate::bag::add_into(&mut self.hotbar, id, count, uses);
-        crate::bag::add_into(&mut self.bag, id, left, uses)
+        let left = crate::bag::add_into(&mut self.hotbar, slot.id, slot.count, slot.uses);
+        crate::bag::add_into(&mut self.bag, slot.id, left, slot.uses)
     }
 
     pub fn count_item(&self, id: u16) -> u16 {

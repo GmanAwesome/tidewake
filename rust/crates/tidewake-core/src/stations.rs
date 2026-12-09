@@ -14,6 +14,9 @@ pub struct Kiln {
     pub fuel: Slot,
     pub output: Slot,
     pub burn: f32,
+    /// Burn time this fuel started with, so the flame can shrink.
+    #[serde(default)]
+    pub burn_max: f32,
     pub prog: f32,
 }
 
@@ -27,6 +30,7 @@ impl Kiln {
             fuel: Slot { id: 0, count: 0, uses: 0 },
             output: Slot { id: 0, count: 0, uses: 0 },
             burn: 0.0,
+            burn_max: 0.0,
             prog: 0.0,
         }
     }
@@ -40,6 +44,7 @@ impl Kiln {
         if self.burn <= 0.0 && can {
             if let Some(burn) = craft::fuel_of(self.fuel.id).filter(|_| self.fuel.count > 0) {
                 self.burn = burn * SMELT_TIME;
+                self.burn_max = self.burn;
                 self.fuel.count -= 1;
                 if self.fuel.count == 0 {
                     self.fuel.id = 0;
