@@ -5,6 +5,7 @@
 
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod audio;
 mod figure;
 mod game;
 mod play;
