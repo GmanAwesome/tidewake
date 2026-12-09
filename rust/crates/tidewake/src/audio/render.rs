@@ -716,6 +716,25 @@ mod tests {
     }
 
     #[test]
+    fn dump_full_when_asked() {
+        let Ok(spec) = std::env::var("TIDEWAKE_AUDIO_FULL") else { return };
+        let Ok(dir) = std::env::var("TIDEWAKE_AUDIO_OUT") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let names: Vec<&str> = if spec == "all" { ALL_SONGS.to_vec() } else { spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect() };
+        for name in names {
+            let rendered = render_song(name);
+            let bytes: Vec<u8> = rendered.pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("{name}-full.pcm")), bytes).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}-full.txt")),
+                format!("peak {}\nrms {}\nnans {}\nframes {}\n", rendered.peak, rendered.rms, rendered.nans, rendered.pcm.len() / 2),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn dump_previews_when_asked() {
         let Ok(dir) = std::env::var("TIDEWAKE_AUDIO_OUT") else { return };
         let dir = std::path::PathBuf::from(dir);

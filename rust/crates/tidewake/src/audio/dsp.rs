@@ -275,6 +275,20 @@ mod tests {
     }
 
     #[test]
+    fn lowpass_matches_numpy_rfft() {
+        let n = 64;
+        let mut x = vec![0.0; n];
+        for (i, s) in x.iter_mut().enumerate() {
+            *s = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / SR).sin();
+        }
+        let y = Dsp::new().lowpass(&x, 1000.0);
+        let expect = [-0.05450332, -0.01134803, 0.03608344, 0.08696687, 0.14051309, 0.19597464, 0.25264773, 0.30987505];
+        for (a, b) in y.iter().zip(expect) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+    }
+
+    #[test]
     fn percentile_matches_numpy() {
         let v = percentile_linear(vec![0.0, 1.0, 3.0, 4.0, 10.0], 95.0);
         assert!((v - 8.8).abs() < 1e-9, "{v}");
