@@ -170,7 +170,7 @@ impl RenderWorld {
         if let Some(mesh) = entities.as_ref() {
             draws.push(mesh);
         }
-        gpu.render(clear, draws, ui)
+        gpu.render_world(clear, draws, ui, true, false).map(|_| ())
     }
 
     /// Menus that hide the sky (the loading screen) still draw the UI.
@@ -185,34 +185,53 @@ impl RenderWorld {
         if let Some(mesh) = entities.as_ref() {
             draws.push(mesh);
         }
-        gpu.render_rgba(clear, draws, ui)
+        gpu.render_world(clear, draws, ui, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
         self.inv_vp = inv_vp;
-        let _kept_for_the_next_shader = self.inv_vp;
         let sky = self.sky;
+        let lit = crate::atmo::light(sky.time);
         let gpu = &self.gpu;
+        gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
+        gpu.write_clouds(vp, cam, &sky, &lit);
+        let cloud_y = crate::atmo::cloud_y(cam[1]);
         for section in self.sections.values() {
-            let uni = section_uni(vp, cam, section.offset, sky, section.lod);
+            let uni = section_uni(vp, cam, section.offset, sky, &lit, section.lod, cloud_y);
             gpu.write_uni(&section.mesh, &uni);
         }
         if let Some(mesh) = &self.entities {
-            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, 0);
+            // Entities are already camera-relative, so the origin and the
+            // camera passed in here are both zero. Height fog still needs the
+            // real camera height, which is `cloud_y`.
+            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, 0, cloud_y);
             gpu.write_uni(mesh, &uni);
         }
     }
 
 }
 
-fn section_uni(vp: [[f32; 4]; 4], cam: [f32; 3], offset: [f32; 3], sky: Atmosphere, lod: u8) -> FrameUni {
-    // Group 0 is vp / camera / atmosphere. Group 1 is `offset` (the section
-    // origin). The live shader adds them: position + (origin - camera).
+fn section_uni(
+    vp: [[f32; 4]; 4],
+    cam: [f32; 3],
+    offset: [f32; 3],
+    sky: Atmosphere,
+    lit: &crate::atmo::Light,
+    lod: u8,
+    cloud_y: f32,
+) -> FrameUni {
+    let end = if lod == 0 { 180.0 } else { 300.0 };
+    let fog = crate::atmo::fog_color(sky.horizon, sky.zenith);
+    let cloud = [sky.cloud_top[0] * 0.92, sky.cloud_top[1] * 0.92, sky.cloud_top[2] * 0.92];
     FrameUni {
         vp,
-        offset: [offset[0] - cam[0], offset[1] - cam[1], offset[2] - cam[2], 28.0],
-        fog: [sky.fog[0], sky.fog[1], sky.fog[2], if lod == 0 { 150.0 } else { 220.0 }],
-        sun: [sky.sun_color[0], sky.sun_color[1], sky.sun_color[2], 0.0],
+        offset: [offset[0] - cam[0], offset[1] - cam[1], offset[2] - cam[2], end * 0.45],
+        fog: [fog[0], fog[1], fog[2], end],
+        sun: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], 0.0],
+        cloud: [cloud[0], cloud[1], cloud[2], cloud_y],
+        sun_dir: [lit.light_dir[0], lit.light_dir[1], lit.light_dir[2], lit.dusk],
+        amb_top: [lit.amb_top[0], lit.amb_top[1], lit.amb_top[2], 0.0],
+        amb_bot: [lit.amb_bot[0], lit.amb_bot[1], lit.amb_bot[2], lit.glow],
     }
 }
 

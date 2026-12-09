@@ -3,6 +3,7 @@
 //! `Gpu` is the `RenderWorld`: `upload` upserts a section mesh, `write_sky`
 //! sets the atmosphere, and `render` draws one frame.
 
+mod atmo;
 mod world;
 pub use world::{Atmosphere, RenderWorld, SectionKey};
 
@@ -13,43 +14,66 @@ use winit::window::Window;
 use tidewake_mesh::Vert;
 use tidewake_ui::{UiVert, ATLAS};
 
-/// Soft Lighttide sky. The Python renderer clears to a mix of horizon and zenith.
+/// Warm Lighttide clear: horizon pulled a little toward the zenith, as `renderer.py` does.
 #[allow(dead_code)]
 pub const SKY_CLEAR: wgpu::Color = wgpu::Color {
-    r: 0.62,
-    g: 0.78,
-    b: 0.92,
+    r: 0.91,
+    g: 0.87,
+    b: 0.87,
     a: 1.0,
 };
 
 #[allow(dead_code)]
-pub const FOG: [f32; 3] = [0.62, 0.78, 0.92];
+pub const FOG: [f32; 3] = [0.91, 0.87, 0.87];
 
-/// Lighttide (t = 0) through Dusktide (t = 1). One full cycle is 720 seconds.
+/// Lighttide through Dusktide. Colours are the `tide.py` keys, not a flat blue.
 #[allow(dead_code)]
 pub fn tide_colors(time: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
-    let t = ((time / 720.0) * std::f32::consts::TAU).sin().mul_add(0.5, 0.5);
-    let mix = |a: [f32; 3], b: [f32; 3]| {
-        [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-        ]
+    let d = atmo::dusk_amount(time);
+    let lit = atmo::light(time);
+    let zenith = if d < 0.5 {
+        mix3([0.46, 0.66, 0.94], [0.36, 0.40, 0.70], d / 0.5)
+    } else {
+        mix3([0.36, 0.40, 0.70], [0.07, 0.08, 0.22], (d - 0.5) / 0.5)
     };
-    (
-        mix([0.45, 0.66, 0.90], [0.16, 0.10, 0.32]),
-        mix([0.72, 0.84, 0.96], [0.62, 0.34, 0.52]),
-        mix([1.0, 0.96, 0.84], [0.90, 0.48, 0.58]),
-    )
+    let horizon = if d < 0.5 {
+        mix3([0.96, 0.89, 0.86], [1.00, 0.66, 0.52], d / 0.5)
+    } else {
+        mix3([1.00, 0.66, 0.52], [0.38, 0.28, 0.50], (d - 0.5) / 0.5)
+    };
+    let _ = lit;
+    (zenith, horizon, lit.sun_col)
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SkyUni {
+    inv_vp: [[f32; 4]; 4],
     zenith: [f32; 4],
     horizon: [f32; 4],
-    sun: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_col: [f32; 4],
+    moon_dir: [f32; 4],
+    /// x = time, y = dusk.
     misc: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CloudUni {
+    vp: [[f32; 4]; 4],
+    /// xy = snap, z = time, w = camera-relative sea height.
+    snap: [f32; 4],
+    /// xy = camera modulo the noise period, z = fog end, w = dusk.
+    cam_mod: [f32; 4],
+    sun_col: [f32; 4],
+    cloud_col: [f32; 4],
+    deep_col: [f32; 4],
+    fog_col: [f32; 4],
 }
 
 #[repr(C)]
@@ -60,7 +84,15 @@ pub struct FrameUni {
     pub offset: [f32; 4],
     /// rgb = fog colour. w = fog end.
     pub fog: [f32; 4],
+    /// rgb = sun colour. w unused.
     pub sun: [f32; 4],
+    /// rgb = cloud colour used by height fog. w = camera-relative cloud height.
+    pub cloud: [f32; 4],
+    /// xyz = light direction. w = dusk.
+    pub sun_dir: [f32; 4],
+    pub amb_top: [f32; 4],
+    /// rgb = ambient from below. w = glow.
+    pub amb_bot: [f32; 4],
 }
 
 pub struct GpuMesh {
@@ -86,6 +118,13 @@ pub struct Gpu {
     sky_pipeline: wgpu::RenderPipeline,
     sky_bind: wgpu::BindGroup,
     sky_buf: wgpu::Buffer,
+    cloud_pipeline: wgpu::RenderPipeline,
+    cloud_bind: wgpu::BindGroup,
+    cloud_buf: wgpu::Buffer,
+    cloud_vbuf: wgpu::Buffer,
+    cloud_ibuf: wgpu::Buffer,
+    cloud_n: u32,
+    _noise: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
@@ -231,6 +270,8 @@ impl Gpu {
         let depth = depth_view(&device, config.width, config.height);
         let (ui_pipeline, ui_bind, ui_tex) = ui_pipeline(&device, format);
         let (sky_pipeline, sky_bind, sky_buf) = sky_pipeline(&device, format);
+        let (cloud_pipeline, cloud_bind, cloud_buf, cloud_vbuf, cloud_ibuf, cloud_n, noise) =
+            cloud_pipeline(&device, &queue, format);
 
         Ok(Self {
             surface,
@@ -247,6 +288,13 @@ impl Gpu {
             sky_pipeline,
             sky_bind,
             sky_buf,
+            cloud_pipeline,
+            cloud_bind,
+            cloud_buf,
+            cloud_vbuf,
+            cloud_ibuf,
+            cloud_n,
+            _noise: noise,
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
@@ -254,13 +302,49 @@ impl Gpu {
     }
 
     pub fn write_sky(&self, zenith: [f32; 3], horizon: [f32; 3], sun: [f32; 3], time: f32) {
+        let lit = atmo::light(time);
+        self.write_sky_frame([[0.0; 4]; 4], zenith, horizon, sun, time, &lit);
+    }
+
+    pub(crate) fn write_sky_frame(
+        &self,
+        inv_vp: [[f32; 4]; 4],
+        zenith: [f32; 3],
+        horizon: [f32; 3],
+        sun: [f32; 3],
+        time: f32,
+        lit: &atmo::Light,
+    ) {
         let uni = SkyUni {
+            inv_vp,
             zenith: [zenith[0], zenith[1], zenith[2], 1.0],
             horizon: [horizon[0], horizon[1], horizon[2], 1.0],
-            sun: [sun[0], sun[1], sun[2], 1.0],
-            misc: [self.config.height as f32, time, self.config.width as f32, 0.0],
+            sun_dir: [lit.sun_dir[0], lit.sun_dir[1], lit.sun_dir[2], 0.0],
+            sun_col: [sun[0], sun[1], sun[2], 1.0],
+            moon_dir: [lit.moon_dir[0], lit.moon_dir[1], lit.moon_dir[2], 0.0],
+            misc: [time, lit.dusk, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.sky_buf, 0, bytemuck::bytes_of(&uni));
+    }
+
+    pub(crate) fn write_clouds(&self, vp: [[f32; 4]; 4], cam: [f32; 3], sky: &crate::Atmosphere, lit: &atmo::Light) {
+        let step = 6.0f32;
+        let snap_x = cam[0].rem_euclid(step);
+        let snap_z = cam[2].rem_euclid(step);
+        let period = 1024.0f32;
+        let uni = CloudUni {
+            vp,
+            snap: [snap_x, snap_z, sky.time % 10000.0, atmo::CLOUD_WORLD_Y - cam[1]],
+            cam_mod: [(cam[0] - snap_x).rem_euclid(period), (cam[2] - snap_z).rem_euclid(period), 260.0, lit.dusk],
+            sun_col: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], 1.0],
+            cloud_col: [sky.cloud_top[0], sky.cloud_top[1], sky.cloud_top[2], 1.0],
+            deep_col: [sky.cloud_deep[0], sky.cloud_deep[1], sky.cloud_deep[2], 1.0],
+            fog_col: {
+                let f = atmo::fog_color(sky.horizon, sky.zenith);
+                [f[0], f[1], f[2], 1.0]
+            },
+        };
+        self.queue.write_buffer(&self.cloud_buf, 0, bytemuck::bytes_of(&uni));
     }
 
     pub fn upload_atlas(&self, pixels: &[u8]) {
@@ -345,7 +429,7 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
     ) -> Result<(), String> {
-        self.render_inner(clear, draws, ui, false).map(|_| ())
+        self.render_inner(clear, draws, ui, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -355,7 +439,18 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
     ) -> Result<Vec<u8>, String> {
-        self.render_inner(clear, draws, ui, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, ui, true, true)?.ok_or_else(|| "no pixels".into())
+    }
+
+    pub(crate) fn render_world<'a>(
+        &mut self,
+        clear: wgpu::Color,
+        draws: impl IntoIterator<Item = &'a GpuMesh>,
+        ui: &[UiVert],
+        clouds: bool,
+        readback: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.render_inner(clear, draws, ui, readback, clouds)
     }
 
     fn render_inner<'a>(
@@ -364,6 +459,7 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
         readback: bool,
+        clouds: bool,
     ) -> Result<Option<Vec<u8>>, String> {
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -445,6 +541,31 @@ impl Gpu {
                 pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.n_idx, 0, 0..1);
             }
+        }
+        if clouds && self.cloud_n > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cloud-sea"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.cloud_pipeline);
+            pass.set_bind_group(0, &self.cloud_bind, &[]);
+            pass.set_vertex_buffer(0, self.cloud_vbuf.slice(..));
+            pass.set_index_buffer(self.cloud_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.cloud_n, 0, 0..1);
         }
         if !ui.is_empty() {
             use wgpu::util::DeviceExt;
@@ -660,31 +781,337 @@ fn sky_pipeline(
     (pipeline, bind, buf)
 }
 
+fn cloud_pipeline(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u32, wgpu::Texture) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("clouds"),
+        source: wgpu::ShaderSource::Wgsl(CLOUD_SHADER.into()),
+    });
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cloud-u"),
+        size: std::mem::size_of::<CloudUni>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let (noise, noise_view, noise_samp) = noise_texture(device, queue);
+    let (vbuf, ibuf, n_idx) = cloud_grid(device);
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("clouds"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("clouds"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&noise_samp) },
+        ],
+    });
+    let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("clouds"),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("clouds"),
+        layout: Some(&pipe_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    // The view is held by the bind group. Keep the texture too.
+    let _ = noise_view;
+    let _ = noise_samp;
+    (pipeline, bind, buf, vbuf, ibuf, n_idx, noise)
+}
+
+fn cloud_grid(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+    use wgpu::util::DeviceExt;
+    let n = 80i32;
+    let step = 6.0f32;
+    let mut verts = Vec::with_capacity(((n + 1) * (n + 1)) as usize);
+    for iz in 0..=n {
+        for ix in 0..=n {
+            let x = (ix as f32 - n as f32 * 0.5) * step;
+            let z = (iz as f32 - n as f32 * 0.5) * step;
+            verts.push([x, z]);
+        }
+    }
+    let mut idx = Vec::with_capacity((n * n * 6) as usize);
+    let row = (n + 1) as u32;
+    for iz in 0..n as u32 {
+        for ix in 0..n as u32 {
+            let a = iz * row + ix;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            idx.extend([a, c, b, b, c, d]);
+        }
+    }
+    let n_idx = idx.len() as u32;
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cloud-v"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cloud-i"),
+        contents: bytemuck::cast_slice(&idx),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (vbuf, ibuf, n_idx)
+}
+
+fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
+    const N: u32 = 256;
+    let pixels = tile_noise(N);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cloud-noise"),
+        size: wgpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(N * 2), rows_per_image: Some(N) },
+        wgpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&Default::default());
+    let samp = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("cloud-noise"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        ..Default::default()
+    });
+    (tex, view, samp)
+}
+
+fn tile_noise(n: u32) -> Vec<u8> {
+    let hash = |ix: i32, iy: i32, salt: i32| -> f32 {
+        let mut x = (ix as u32).wrapping_mul(374761393) ^ (iy as u32).wrapping_mul(668265263) ^ (salt as u32).wrapping_mul(1440662683);
+        x = (x ^ (x >> 13)).wrapping_mul(1274126177);
+        (x & 0x00ff_ffff) as f32 / 16_777_215.0
+    };
+    let sample = |u: f32, v: f32, salt: i32| -> f32 {
+        let x0 = u.floor() as i32;
+        let y0 = v.floor() as i32;
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let ux = fx * fx * (3.0 - 2.0 * fx);
+        let uy = fy * fy * (3.0 - 2.0 * fy);
+        let period = n as i32;
+        let h = |x: i32, y: i32| hash(x.rem_euclid(period), y.rem_euclid(period), salt);
+        let a = h(x0, y0);
+        let b = h(x0 + 1, y0);
+        let c = h(x0, y0 + 1);
+        let d = h(x0 + 1, y0 + 1);
+        let ab = a + (b - a) * ux;
+        let cd = c + (d - c) * ux;
+        ab + (cd - ab) * uy
+    };
+    let mut px = vec![0u8; (n * n * 2) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let u = x as f32 / n as f32 * 8.0;
+            let v = y as f32 / n as f32 * 8.0;
+            let r = sample(u, v, 1);
+            let g = sample(u * 2.0, v * 2.0, 2);
+            let i = ((y * n + x) * 2) as usize;
+            px[i] = (r * 255.0) as u8;
+            px[i + 1] = (g * 255.0) as u8;
+        }
+    }
+    px
+}
+
+const CLOUD_SHADER: &str = r#"
+struct U {
+    vp: mat4x4<f32>,
+    snap: vec4<f32>,
+    cam_mod: vec4<f32>,
+    sun_col: vec4<f32>,
+    cloud_col: vec4<f32>,
+    deep_col: vec4<f32>,
+    fog_col: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var noise_tex: texture_2d<f32>;
+@group(0) @binding(2) var noise_samp: sampler;
+
+struct Vin { @location(0) pos: vec2<f32> }
+struct Vout {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) h: f32,
+}
+
+fn sample_h(wp: vec2<f32>) -> f32 {
+    let period = 1024.0;
+    let a = textureSampleLevel(noise_tex, noise_samp, (wp + vec2<f32>(u.snap.z * 1.1, u.snap.z * 0.4)) / period, 0.0).r;
+    let b = textureSampleLevel(noise_tex, noise_samp, (wp * 4.0 - vec2<f32>(u.snap.z * 2.3, -u.snap.z * 1.7)) / period, 0.0).g;
+    return a * 0.75 + b * 0.25;
+}
+
+@vertex
+fn vs(i: Vin) -> Vout {
+    let rel = i.pos - u.snap.xy;
+    let wp = rel + u.cam_mod.xy;
+    let h = sample_h(wp);
+    let y = u.snap.w + (h - 0.5) * 9.0;
+    var o: Vout;
+    o.rel = vec3<f32>(rel.x, y, rel.y);
+    o.h = h;
+    o.clip = u.vp * vec4<f32>(o.rel, 1.0);
+    return o;
+}
+
+@fragment
+fn fs(i: Vout) -> @location(0) vec4<f32> {
+    let dx = dpdx(i.rel);
+    let dy = dpdy(i.rel);
+    var n = normalize(cross(dx, dy));
+    if (n.y < 0.0) { n = -n; }
+    let t = smoothstep(0.25, 0.85, i.h);
+    var c = mix(u.deep_col.rgb, u.cloud_col.rgb, t);
+    c = c * (0.75 + 0.25 * n.y);
+    c = c + u.sun_col.rgb * pow(t, 3.0) * 0.12;
+    let d = length(i.rel.xz);
+    let f = smoothstep(u.cam_mod.z * 0.35, u.cam_mod.z * 1.4, d);
+    return vec4<f32>(mix(c, u.fog_col.rgb, f), 1.0);
+}
+"#;
+
 const SKY_SHADER: &str = r#"
 struct U {
+    inv_vp: mat4x4<f32>,
     zenith: vec4<f32>,
     horizon: vec4<f32>,
-    sun: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_col: vec4<f32>,
+    moon_dir: vec4<f32>,
     misc: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 
+struct Vout {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+}
+
 @vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> Vout {
     let x = f32(i32(i & 1u) * 4 - 1);
     let y = f32(i32(i & 2u) * 2 - 1);
-    return vec4<f32>(x, y, 0.0, 1.0);
+    var o: Vout;
+    o.clip = vec4<f32>(x, y, 0.9999, 1.0);
+    o.ndc = vec2<f32>(x, y);
+    return o;
+}
+
+fn hash3(p: vec3<f32>) -> f32 {
+    return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
 }
 
 @fragment
-fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let h = max(u.misc.x, 1.0);
-    let t = clamp(pos.y / h, 0.0, 1.0);
-    var col = mix(u.horizon.rgb, u.zenith.rgb, smoothstep(0.0, 0.75, 1.0 - t));
-    let sun_uv = vec2<f32>(u.misc.z * 0.72, h * (0.28 + 0.25 * sin(u.misc.y * 0.008)));
-    let d = length(pos.xy - sun_uv) / h;
-    col = col + u.sun.rgb * smoothstep(0.08, 0.0, d);
-    return vec4<f32>(col, 1.0);
+fn fs(i: Vout) -> @location(0) vec4<f32> {
+    let w = u.inv_vp * vec4<f32>(i.ndc, 1.0, 1.0);
+    let d = normalize(w.xyz / max(abs(w.w), 0.0001) * sign(w.w));
+    let h = d.y;
+    var c = mix(u.horizon.rgb, u.zenith.rgb, pow(clamp(h, 0.0, 1.0), 0.55));
+    c = mix(c, u.horizon.rgb * 0.92, clamp(-h * 3.0, 0.0, 1.0));
+    let s = max(dot(d, normalize(u.sun_dir.xyz)), 0.0);
+    let dusk = u.misc.y;
+    let time = u.misc.x;
+    c = c + u.sun_col.rgb * (pow(s, 900.0) * 3.0 + pow(s, 30.0) * 0.25 + pow(s, 4.0) * 0.08) * (1.0 - dusk * 0.6);
+    let m = dot(d, normalize(u.moon_dir.xyz));
+    let ang = acos(clamp(m, -1.0, 1.0));
+    let ringm = smoothstep(0.012, 0.0, abs(ang - 0.10)) + 0.35 * smoothstep(0.006, 0.0, abs(ang - 0.135));
+    let disc = smoothstep(0.085, 0.075, ang) * 0.25;
+    c = c + vec3<f32>(0.95, 0.90, 1.0) * (ringm * 0.9 + disc) * dusk;
+    let g = floor(d * 220.0);
+    let st = step(0.9965, hash3(g)) * smoothstep(0.0, 0.25, h);
+    let tw = 0.6 + 0.4 * sin(time * 2.0 + hash3(g + vec3<f32>(3.1, 3.1, 3.1)) * 40.0);
+    c = c + vec3<f32>(st * tw) * dusk * 0.9;
+    let band = sin(d.x * 4.0 + sin(d.z * 3.0 + time * 0.07) * 2.0 + time * 0.05);
+    let au = smoothstep(0.6, 1.0, band) * smoothstep(0.15, 0.45, h) * smoothstep(0.95, 0.5, h);
+    c = c + mix(vec3<f32>(0.2, 0.9, 0.7), vec3<f32>(0.7, 0.4, 1.0), d.z * 0.5 + 0.5) * au * 0.35 * dusk;
+    return vec4<f32>(c, 1.0);
 }
 "#;
 
@@ -821,6 +1248,10 @@ struct U {
     offset: vec4<f32>,
     fog: vec4<f32>,
     sun: vec4<f32>,
+    cloud: vec4<f32>,
+    sun_dir: vec4<f32>,
+    amb_top: vec4<f32>,
+    amb_bot: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -838,7 +1269,7 @@ struct Vout {
     @location(0) lit: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) tex: vec2<f32>,
-    @location(3) fogf: f32,
+    @location(3) rel: vec3<f32>,
 }
 
 @vertex
@@ -847,20 +1278,28 @@ fn vs(i: Vin) -> Vout {
     var o: Vout;
     o.clip = u.vp * vec4<f32>(p, 1.0);
     let n = normalize(i.nrm);
-    let sun = normalize(u.sun.xyz);
-    let ndl = max(dot(n, sun), 0.0);
-    let wrap = ndl * 0.5 + 0.5;
-    // tide.py ambients, then shaders.py shade(): amb * 0.9 plus the sun term.
-    let amb = mix(vec3<f32>(0.42, 0.44, 0.55), vec3<f32>(0.75, 0.74, 0.80), n.y * 0.5 + 0.5);
+    let sun = normalize(u.sun_dir.xyz);
+    let diff = max(dot(n, sun), 0.0);
+    let wrap = max(dot(n, sun) * 0.5 + 0.5, 0.0);
+    let sky = 1.0;
+    let sun_k = smoothstep(0.5, 1.0, sky);
+    let amb = mix(u.amb_bot.rgb, u.amb_top.rgb, n.y * 0.5 + 0.5);
     let side = 1.0 - step(0.5, abs(n.y));
     let grad = mix(0.80, 1.0, clamp(i.uv.y, 0.0, 1.0));
     let shade = mix(1.0, grad, side);
-    let light = amb * 0.9 + vec3<f32>(1.0, 0.96, 0.86) * (ndl * 0.55 + wrap * 0.12);
+    let light = amb * 0.9 * (0.18 + 0.82 * sky) + u.sun.rgb * (diff * 0.55 * sun_k + wrap * 0.12 * sky);
     o.lit = i.col * light * shade;
     o.uv = i.uv;
     o.tex = i.tex;
-    o.fogf = smoothstep(u.offset.w, u.fog.w, length(p));
+    o.rel = p;
     return o;
+}
+
+fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    let f = smoothstep(u.offset.w, u.fog.w, length(pos));
+    let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
+    let lifted = mix(c, u.cloud.rgb, h * 0.85);
+    return mix(lifted, u.fog.xyz, f);
 }
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
@@ -879,10 +1318,10 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         let sample = textureSample(atlas, atlas_samp, suv);
         detail = sample.r * 2.0;
         let glow = sample.g;
-        let lit = tone(i.lit * detail + vec3<f32>(1.05, 0.92, 0.62) * glow);
-        return vec4<f32>(mix(lit, u.fog.xyz, i.fogf * (1.0 - glow * 0.65)), 1.0);
+        let lit = fogged(tone(i.lit * detail + vec3<f32>(1.05, 0.92, 0.62) * glow), i.rel);
+        return vec4<f32>(lit, 1.0);
     }
-    let lit = tone(i.lit * detail);
-    return vec4<f32>(mix(lit, u.fog.xyz, i.fogf), 1.0);
+    let lit = fogged(tone(i.lit * detail), i.rel);
+    return vec4<f32>(lit, 1.0);
 }
 "#;
