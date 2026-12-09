@@ -1,0 +1,502 @@
+//! The world the window draws. Sections live here, keyed so a near mesh and a
+//! far mesh of the same column never share a slot.
+//!
+//! The live shader still reads one packed `FrameUni` per draw. On the CPU that
+//! uniform is split the way the next shader will bind it:
+//! `@group(0)` is the frame (`vp`, `inv_vp`, camera, time, `Atmosphere`) and
+//! `@group(1)` is the section's world offset. `frame` writes the packed uniform
+//! from those two pieces, so the picture does not change.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use winit::window::Window;
+
+use tidewake_mesh::{MeshData, Vert};
+use tidewake_ui::UiVert;
+
+use crate::{FrameUni, Gpu, GpuLight, GpuMesh, PackedBufs, PackedDraw, PackedFrame, SectionUni};
+
+/// Sky the frame is drawn under. Colours match `tide::atmosphere`.
+#[derive(Clone, Copy)]
+pub struct Atmosphere {
+    pub zenith: [f32; 3],
+    pub horizon: [f32; 3],
+    pub sun_dir: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub fog: [f32; 3],
+    pub cloud_top: [f32; 3],
+    pub cloud_deep: [f32; 3],
+    pub time: f32,
+}
+
+impl Default for Atmosphere {
+    fn default() -> Self {
+        Self {
+            zenith: [0.46, 0.66, 0.94],
+            horizon: [0.96, 0.89, 0.86],
+            sun_dir: [0.4, 0.8, 0.2],
+            sun_color: [1.0, 0.93, 0.82],
+            fog: [0.96, 0.89, 0.86],
+            cloud_top: [1.0, 0.97, 0.96],
+            cloud_deep: [0.78, 0.76, 0.90],
+            time: 0.0,
+        }
+    }
+}
+
+/// `(column q, column r, section y, lod)`. `lod` 0 is near, 1 is far.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SectionKey {
+    pub cq: i32,
+    pub cr: i32,
+    pub sy: i32,
+    pub lod: u8,
+}
+
+struct Section {
+    opaque: Option<PackedBufs>,
+    cutout: Option<PackedBufs>,
+    trans: Option<PackedBufs>,
+    lights: Vec<tidewake_mesh::PointLight>,
+    origin: [f32; 3],
+    #[allow(dead_code)]
+    lod: u8,
+}
+
+struct DrawSlot {
+    key: SectionKey,
+    pass: u8,
+    slot: u32,
+}
+
+/// GPU world. `RedrawRequested` calls `frame` and does not build buffers itself.
+pub struct RenderWorld {
+    gpu: Gpu,
+    sections: HashMap<SectionKey, Section>,
+    entities: Option<GpuMesh>,
+    sky: Atmosphere,
+    /// Last inverse view-projection. The live shader does not read it yet.
+    inv_vp: [[f32; 4]; 4],
+    clouds: bool,
+    /// World-space fog end. Python uses `max(detail, far) * CHUNK_SPAN * 0.98`.
+    fog_end: f32,
+    /// Sections that survived the frustum this frame, in draw order.
+    drawn: Vec<DrawSlot>,
+    /// Uniform bytes written for the last prepare (frame once, then one section slot each).
+    pub uniform_bytes: usize,
+    pub sections_drawn: usize,
+    pub sections_total: usize,
+}
+
+impl RenderWorld {
+    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+        Ok(Self {
+            gpu: Gpu::new(window)?,
+            sections: HashMap::new(),
+            entities: None,
+            sky: Atmosphere::default(),
+            inv_vp: [[0.0; 4]; 4],
+            clouds: true,
+            fog_end: 384.0 * 0.98,
+            drawn: Vec::new(),
+            uniform_bytes: 0,
+            sections_drawn: 0,
+            sections_total: 0,
+        })
+    }
+
+    pub fn set_clouds(&mut self, on: bool) {
+        self.clouds = on;
+    }
+
+    /// Fog start stays at 45% of this distance, matching `renderer.draw`.
+    pub fn set_fog_end(&mut self, end: f32) {
+        self.fog_end = end.max(32.0);
+    }
+
+    pub fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    pub fn set_vsync(&mut self, on: bool) {
+        self.gpu.set_vsync(on);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.gpu.resize(width, height);
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.gpu.aspect()
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        self.gpu.adapter_name()
+    }
+
+    pub fn upload_atlas(&self, pixels: &[u8]) {
+        self.gpu.upload_atlas(pixels);
+    }
+
+    /// Replace one section. `world_offset` is the column origin the live
+    /// vertices are relative to (x, 0, z). Packed vertices will use the
+    /// section origin instead.
+    pub fn upsert_section(&mut self, key: SectionKey, world_offset: [f32; 3], mesh: &MeshData) {
+        let any = !mesh.packed_opaque.idx.is_empty()
+            || !mesh.packed_cutout.idx.is_empty()
+            || !mesh.packed_translucent.idx.is_empty();
+        if !any {
+            self.sections.remove(&key);
+            return;
+        }
+        let origin = [world_offset[0], world_offset[1] + key.sy as f32 * 16.0 * 0.85, world_offset[2]];
+        let section = Section {
+            opaque: self.gpu.upload_packed(&mesh.packed_opaque.verts, &mesh.packed_opaque.idx),
+            cutout: self.gpu.upload_packed(&mesh.packed_cutout.verts, &mesh.packed_cutout.idx),
+            trans: self.gpu.upload_packed(&mesh.packed_translucent.verts, &mesh.packed_translucent.idx),
+            lights: mesh.lights.clone(),
+            origin,
+            lod: key.lod,
+        };
+        if section.opaque.is_none() && section.cutout.is_none() && section.trans.is_none() {
+            self.sections.remove(&key);
+            return;
+        }
+        self.sections.insert(key, section);
+    }
+
+    pub fn remove_section(&mut self, key: SectionKey) {
+        self.sections.remove(&key);
+    }
+
+    pub fn remove_column(&mut self, cq: i32, cr: i32) {
+        self.sections.retain(|key, _| key.cq != cq || key.cr != cr);
+    }
+
+    /// Drop one lod of a column so a near mesh and a far mesh never both draw.
+    pub fn remove_lod(&mut self, cq: i32, cr: i32, lod: u8) {
+        self.sections.retain(|key, _| key.cq != cq || key.cr != cr || key.lod != lod);
+    }
+
+    pub fn clear_sections(&mut self) {
+        self.sections.clear();
+        self.entities = None;
+    }
+
+    pub fn set_sky(&mut self, atmo: Atmosphere) {
+        self.sky = atmo;
+        self.gpu.write_sky(atmo.zenith, atmo.horizon, atmo.sun_color, atmo.time);
+    }
+
+    /// Wanderer, creatures, guides, and the selection box. Vertices are already
+    /// camera-relative, so their section offset is zero.
+    pub fn set_entities(&mut self, verts: &[Vert], idx: &[u32]) {
+        if idx.is_empty() {
+            self.entities = None;
+            return;
+        }
+        self.entities = Some(self.gpu.upload(verts, idx));
+    }
+
+    /// Draw one isometric block icon into the frame. `slot` is a material id.
+    /// `x, y, w, h` are framebuffer pixels, origin at the top left.
+    /// Call this before `frame`. The UV of that cell is `icon_uv`.
+    pub fn draw_icon(&mut self, slot: u32, x: f32, y: f32, w: f32, h: f32) {
+        self.gpu.push_icon(slot, x, y, w, h);
+    }
+
+    pub fn icon_uv(&self, slot: u32) -> [f32; 4] {
+        crate::icons::uv_rect(slot)
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    pub fn triangle_count(&self) -> u32 {
+        let mut n = 0u32;
+        for s in self.sections.values() {
+            let add = |m: &Option<PackedBufs>| m.as_ref().map(|b| b.n_idx).unwrap_or(0);
+            n += (add(&s.opaque) + add(&s.cutout) + add(&s.trans)) / 3;
+        }
+        if let Some(e) = &self.entities {
+            n += e.n_idx / 3;
+        }
+        n
+    }
+
+    pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
+        self.prepare(cam, vp, inv_vp);
+        self.draw(cam, vp, ui, front, clear, false).map(|_| ())
+    }
+
+    /// Menus that hide the sky (the loading screen) still draw the UI.
+    pub fn frame_ui(&mut self, ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
+        self.gpu.render(clear, std::iter::empty(), ui, front)
+    }
+
+    pub fn frame_rgba(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {
+        self.prepare(cam, vp, inv_vp);
+        self.draw(cam, vp, ui, front, clear, true)?.ok_or_else(|| "no pixels".into())
+    }
+
+    fn draw(&mut self, _cam: [f32; 3], _vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color, readback: bool) -> Result<Option<Vec<u8>>, String> {
+        let clouds = self.clouds;
+        let mut opaque = Vec::new();
+        let mut cutout = Vec::new();
+        let mut trans = Vec::new();
+        for slot in &self.drawn {
+            let Some(section) = self.sections.get(&slot.key) else { continue };
+            let mesh = match slot.pass {
+                0 => section.opaque.as_ref(),
+                1 => section.cutout.as_ref(),
+                _ => section.trans.as_ref(),
+            };
+            let Some(mesh) = mesh else { continue };
+            let draw = PackedDraw { mesh, slot: slot.slot };
+            match slot.pass {
+                0 => opaque.push(draw),
+                1 => cutout.push(draw),
+                _ => trans.push(draw),
+            }
+        }
+        let ents: Vec<&GpuMesh> = self.entities.iter().collect();
+        self.gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, front, clouds, readback)
+    }
+
+    fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
+        self.inv_vp = inv_vp;
+        let sky = self.sky;
+        let lit = crate::atmo::light(sky.time);
+        let gpu = &self.gpu;
+        gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
+        gpu.write_clouds(vp, cam, &sky, &lit);
+        let cloud_y = crate::atmo::cloud_y(cam[1]);
+        let fog_end = self.fog_end;
+        let (lights, nlights) = gather_lights(&self.sections, cam, lit.dusk);
+        let frame = packed_frame(vp, cam, sky, &lit, fog_end, cloud_y, &lights, nlights);
+        gpu.write_packed_frame(&frame);
+        let mut bytes = std::mem::size_of::<PackedFrame>();
+        self.drawn.clear();
+        self.sections_total = self.sections.len();
+        let mut slot = 0u32;
+        let slots = gpu.sect_slots();
+        let keys: Vec<SectionKey> = self.sections.keys().copied().collect();
+        let mut drawn_sections = 0usize;
+        for key in keys {
+            let Some(section) = self.sections.get(&key) else { continue };
+            if !section_visible(section.origin, cam, vp) {
+                continue;
+            }
+            let passes = [
+                (0u8, section.opaque.is_some()),
+                (1, section.cutout.is_some()),
+                (2, section.trans.is_some()),
+            ];
+            if !passes.iter().any(|(_, on)| *on) {
+                continue;
+            }
+            drawn_sections += 1;
+            for (pass, on) in passes {
+                if !on || slot >= slots {
+                    continue;
+                }
+                let uni = SectionUni {
+                    offset: [section.origin[0] - cam[0], section.origin[1] - cam[1], section.origin[2] - cam[2], fog_end * 0.45],
+                    pass: [pass as f32, 0.0, 0.0, 0.0],
+                };
+                gpu.write_packed_section(slot, &uni);
+                bytes += gpu.sect_align() as usize;
+                self.drawn.push(DrawSlot { key, pass, slot });
+                slot += 1;
+            }
+        }
+        self.uniform_bytes = bytes;
+        self.sections_drawn = drawn_sections;
+        if let Some(mesh) = &self.entities {
+            // Entities are already camera-relative, so both the origin and the
+            // subtracted camera are zero. `cam` is still stored for the packed
+            // shader; the figure shader ignores it.
+            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
+            // Keep the real camera on the uniform so a later packed figure pass
+            // can rebuild world positions. Figures themselves are camera-relative.
+            let mut uni = uni;
+            uni.cam = [cam[0], cam[1], cam[2], 0.0];
+            gpu.write_uni(mesh, &uni);
+        }
+    }
+
+}
+
+fn packed_frame(
+    vp: [[f32; 4]; 4],
+    cam: [f32; 3],
+    sky: Atmosphere,
+    lit: &crate::atmo::Light,
+    fog_end: f32,
+    cloud_y: f32,
+    lights: &[GpuLight; 32],
+    nlights: u32,
+) -> PackedFrame {
+    let fog = crate::atmo::fog_color(sky.horizon, sky.zenith);
+    let cloud = [sky.cloud_top[0] * 0.92, sky.cloud_top[1] * 0.92, sky.cloud_top[2] * 0.92];
+    PackedFrame {
+        vp,
+        fog: [fog[0], fog[1], fog[2], fog_end],
+        sun: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], sky.time],
+        cloud: [cloud[0], cloud[1], cloud[2], cloud_y],
+        sun_dir: [lit.light_dir[0], lit.light_dir[1], lit.light_dir[2], lit.dusk],
+        amb_top: [lit.amb_top[0], lit.amb_top[1], lit.amb_top[2], 0.0],
+        amb_bot: [lit.amb_bot[0], lit.amb_bot[1], lit.amb_bot[2], lit.glow],
+        cam: [cam[0], cam[1], cam[2], 0.0],
+        stage: [0.0, nlights as f32, 1.0, 0.0],
+        lights: *lights,
+    }
+}
+
+/// Section AABB against the camera-relative view-projection. Extent covers one 16×16×16 hex section.
+pub fn section_visible(origin: [f32; 3], cam: [f32; 3], vp: [[f32; 4]; 4]) -> bool {
+    let min = [origin[0] - cam[0] - 1.0, origin[1] - cam[1] - 1.0, origin[2] - cam[2] - 1.0];
+    let max = [min[0] + 30.0, min[1] + 16.0 * 0.85 + 2.0, min[2] + 26.0];
+    aabb_in_frustum(min, max, vp)
+}
+
+fn aabb_in_frustum(min: [f32; 3], max: [f32; 3], vp: [[f32; 4]; 4]) -> bool {
+    let row = |i: usize| [vp[0][i], vp[1][i], vp[2][i], vp[3][i]];
+    let add = |a: [f32; 4], b: [f32; 4], s: f32| [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2], a[3] + s * b[3]];
+    let r0 = row(0);
+    let r1 = row(1);
+    let r2 = row(2);
+    let r3 = row(3);
+    let planes = [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), add(r3, r2, 1.0), add(r3, r2, -1.0)];
+    for p in planes {
+        let mut outside = true;
+        for x in [min[0], max[0]] {
+            for y in [min[1], max[1]] {
+                for z in [min[2], max[2]] {
+                    if p[0] * x + p[1] * y + p[2] * z + p[3] >= 0.0 {
+                        outside = false;
+                    }
+                }
+            }
+        }
+        if outside {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_split_is_smaller_than_a_frame_per_section() {
+        let frame = std::mem::size_of::<PackedFrame>();
+        let full = std::mem::size_of::<FrameUni>();
+        assert!(full >= 1200, "{full}");
+        assert!(frame < full, "{frame} {full}");
+        assert_eq!(std::mem::size_of::<SectionUni>(), 32);
+        // Before: 3 passes × full uniform. After: one frame plus one aligned slot per pass.
+        // Eight visible sections, three passes each. The frame uniform is written once.
+        let n = 8;
+        let before = n * 3 * full;
+        let after = frame + n * 3 * 256;
+        assert!(after * 3 < before, "before {before} after {after}");
+    }
+
+    #[test]
+    fn a_sideways_section_is_outside_a_forward_frustum() {
+        // Identity clip: a point is inside when each plane test is non-negative.
+        // Use a perspective that looks down -Z by feeding a simple matrix whose
+        // near box contains the origin and rejects a box far to the side.
+        let vp = perspective(70.0_f32.to_radians(), 16.0 / 9.0, 0.08, 400.0);
+        assert!(section_visible([0.0, 0.0, -8.0], [0.0, 0.0, 0.0], vp));
+        assert!(!section_visible([400.0, 0.0, 8.0], [0.0, 0.0, 0.0], vp));
+    }
+
+    fn perspective(fov: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+        let f = 1.0 / (fov * 0.5).tan();
+        let nf = 1.0 / (near - far);
+        // Column-major, OpenGL-style, then the same wgpu z remap the game uses.
+        let gl = [
+            [f / aspect, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
+            [0.0, 0.0, (far + near) * nf, -1.0],
+            [0.0, 0.0, 2.0 * far * near * nf, 0.0],
+        ];
+        let mut out = [[0.0; 4]; 4];
+        for c in 0..4 {
+            let z = gl[c][2];
+            let w = gl[c][3];
+            out[c] = [gl[c][0], gl[c][1], 0.5 * z + 0.5 * w, w];
+        }
+        out
+    }
+}
+
+fn section_uni(
+    vp: [[f32; 4]; 4],
+    cam: [f32; 3],
+    origin: [f32; 3],
+    sky: Atmosphere,
+    lit: &crate::atmo::Light,
+    fog_end: f32,
+    cloud_y: f32,
+    pass: f32,
+    lights: &[GpuLight; 32],
+    nlights: u32,
+) -> FrameUni {
+    let end = fog_end;
+    let fog = crate::atmo::fog_color(sky.horizon, sky.zenith);
+    let cloud = [sky.cloud_top[0] * 0.92, sky.cloud_top[1] * 0.92, sky.cloud_top[2] * 0.92];
+    FrameUni {
+        vp,
+        offset: [origin[0] - cam[0], origin[1] - cam[1], origin[2] - cam[2], end * 0.45],
+        fog: [fog[0], fog[1], fog[2], end],
+        sun: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], sky.time],
+        cloud: [cloud[0], cloud[1], cloud[2], cloud_y],
+        sun_dir: [lit.light_dir[0], lit.light_dir[1], lit.light_dir[2], lit.dusk],
+        amb_top: [lit.amb_top[0], lit.amb_top[1], lit.amb_top[2], 0.0],
+        amb_bot: [lit.amb_bot[0], lit.amb_bot[1], lit.amb_bot[2], lit.glow],
+        cam: [cam[0], cam[1], cam[2], 0.0],
+        pass: [pass, nlights as f32, 1.0, 0.0],
+        lights: *lights,
+    }
+}
+
+fn gather_lights(sections: &HashMap<SectionKey, Section>, cam: [f32; 3], dusk: f32) -> ([GpuLight; 32], u32) {
+    let mut cand: Vec<(f32, GpuLight)> = Vec::new();
+    let boost = 0.45 + 0.75 * dusk;
+    for section in sections.values() {
+        for light in &section.lights {
+            let p = [
+                light.pos_rad[0] + section.origin[0] - cam[0],
+                light.pos_rad[1] + section.origin[1] - cam[1],
+                light.pos_rad[2] + section.origin[2] - cam[2],
+            ];
+            let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let rad = light.pos_rad[3].max(0.5);
+            if d > rad + 6.0 {
+                continue;
+            }
+            let score = d / rad;
+            cand.push((
+                score,
+                GpuLight {
+                    pos_rad: [p[0], p[1], p[2], rad],
+                    color: [light.rgb_emit[0] * boost, light.rgb_emit[1] * boost, light.rgb_emit[2] * boost, 1.0],
+                },
+            ));
+        }
+    }
+    cand.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let n = cand.len().min(32);
+    let mut lights = [GpuLight { pos_rad: [0.0, 0.0, 0.0, 1.0], color: [0.0; 4] }; 32];
+    for (i, (_, light)) in cand.into_iter().take(n).enumerate() {
+        lights[i] = light;
+    }
+    (lights, n as u32)
+}

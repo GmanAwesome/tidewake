@@ -1,0 +1,411 @@
+//! The wanderer, copied from `tidewake/models.py` `wanderer`.
+//!
+//! Plain unclothed base figure. Feet at y = 0, face toward local -z, back toward +z.
+//! The glutes are stepped boxes sunk into the recessed pelvis. The front of the
+//! hips stays the smooth pelvis prism: no genitals and no frontal bulge.
+
+use tidewake_mesh::{CpuMesh, Vert};
+use tidewake_core::hex;
+
+const SKIN: [f32; 3] = [0.90, 0.74, 0.62];
+const HAIR: [f32; 3] = [0.28, 0.20, 0.18];
+
+/// Lesson guides and creatures. `name` picks a guide's cloth colour from `tutorial.NPCS`.
+pub fn mob_mesh(kind: &str, name: Option<&str>, time: f32, walking: bool) -> CpuMesh {
+    let mut mesh = if kind == "guide" {
+        guide(guide_color(name.unwrap_or("Willow")), time)
+    } else {
+        creature(kind, time, walking)
+    };
+    let s: f32 = match kind {
+        "brute" => 1.7,
+        "skywhale" => 3.4,
+        "mossturtle" => 1.25,
+        "skyjelly" => 1.35,
+        "cloudray" => 2.1,
+        _ => 1.0,
+    };
+    if (s - 1.0).abs() > 0.001 {
+        for v in &mut mesh.verts {
+            v.pos[0] *= s;
+            v.pos[1] *= s;
+            v.pos[2] *= s;
+        }
+    }
+    mesh
+}
+
+fn guide_color(name: &str) -> [f32; 3] {
+    match name {
+        "Bram" => [0.55, 0.62, 0.48],
+        "Tess" => [0.78, 0.58, 0.62],
+        "Cole" => [0.70, 0.50, 0.40],
+        "Mira" => [0.62, 0.70, 0.78],
+        "Finn" => [0.50, 0.68, 0.72],
+        "Sela" => [0.62, 0.58, 0.40],
+        "Lumen" => [0.92, 0.78, 0.48],
+        _ => [0.86, 0.72, 0.58],
+    }
+}
+
+/// A clothed lesson-island person. Feet at y = 0, face toward -z. From `models.guide`.
+pub fn guide(color: [f32; 3], time: f32) -> CpuMesh {
+    let bob = (time * 2.2).sin() * 0.015;
+    let cloth = scale(color, 0.92);
+    let hair = [color[0] * 0.55 + 0.15, color[1] * 0.55 + 0.10, color[2] * 0.55 + 0.12];
+    let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
+    prisms(&mut mesh, &[-0.09, 0.09], &[0.02, 0.02], 0.0, 0.42, 0.07, scale(cloth, 0.8), scale(cloth, 0.8));
+    prisms(&mut mesh, &[0.0], &[0.02], 0.40, 1.05 + bob, 0.22, cloth, scale(cloth, 0.9));
+    prisms(&mut mesh, &[0.0], &[0.00], 1.05 + bob, 1.32 + bob, 0.16, SKIN, scale(SKIN, 0.92));
+    prisms(&mut mesh, &[0.0], &[0.08], 1.24 + bob, 1.42 + bob, 0.17, hair, hair);
+    prisms(&mut mesh, &[-0.065, 0.065], &[-0.145, -0.145], 1.18 + bob, 1.25 + bob, 0.042, [0.95, 0.93, 0.90], [0.95, 0.93, 0.90]);
+    prisms(&mut mesh, &[-0.065, 0.065], &[-0.16, -0.16], 1.19 + bob, 1.24 + bob, 0.022, [0.10, 0.08, 0.08], [0.10, 0.08, 0.08]);
+    prisms(&mut mesh, &[0.0], &[-0.16], 1.10 + bob, 1.135 + bob, 0.03, [0.55, 0.32, 0.30], [0.55, 0.32, 0.30]);
+    prisms(&mut mesh, &[-0.28, 0.28], &[0.02, 0.02], 0.70 + bob, 1.00 + bob, 0.06, cloth, scale(cloth, 0.9));
+    mesh
+}
+
+pub fn creature(kind: &str, time: f32, walking: bool) -> CpuMesh {
+    let swing = if walking { (time * 9.0).sin() * 0.09 } else { 0.0 };
+    let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
+    match kind {
+        "woolhop" => woolhop(&mut mesh, swing),
+        "pebblebeak" => pebblebeak(&mut mesh, time, walking),
+        "mossback" => mossback(&mut mesh, swing, [0.46, 0.68, 0.42], [0.72, 0.66, 0.50], false),
+        "mossturtle" => mossback(&mut mesh, swing, [0.40, 0.62, 0.38], [0.74, 0.68, 0.50], true),
+        "gloomling" | "brute" => {
+            gloom(&mut mesh, time, walking);
+            let squash = 1.0 + if walking { 0.18 * (time * 7.0).sin() } else { 0.05 * (time * 2.0).sin() };
+            for v in &mut mesh.verts {
+                v.pos[1] *= squash;
+            }
+        }
+        "skywhale" => skywhale(&mut mesh, time),
+        "fairy" => fairy(&mut mesh, time),
+        "skyjelly" => skyjelly(&mut mesh, time),
+        "cloudray" => cloudray(&mut mesh, time),
+        "crystalbeetle" => beetle(&mut mesh, time, walking),
+        "islekit" => islekit(&mut mesh, time, walking),
+        "guide" => return guide(guide_color("Willow"), time),
+        _ => woolhop(&mut mesh, swing),
+    }
+    mesh
+}
+
+fn woolhop(mesh: &mut CpuMesh, swing: f32) {
+    let fluff = [0.99, 0.95, 0.90];
+    let face = [0.40, 0.32, 0.36];
+    let legs = [(-0.22, -0.25, swing), (0.22, -0.25, -swing), (-0.22, 0.25, -swing), (0.22, 0.25, swing)];
+    for (x, z, s) in legs {
+        prisms(mesh, &[x], &[z], s.max(0.0), 0.36 + s, 0.08, face, face);
+    }
+    prisms(mesh, &[0.0], &[0.02], 0.32, 0.86, 0.50, fluff, scale(fluff, 0.92));
+    prisms(mesh, &[0.0], &[0.02], 0.86, 0.96, 0.36, fluff, scale(fluff, 0.92));
+    prisms(mesh, &[0.0], &[-0.52], 0.58, 0.98, 0.22, face, face);
+    prisms(mesh, &[0.0], &[-0.48], 0.98, 1.06, 0.18, fluff, fluff);
+    prisms(mesh, &[-0.1, 0.1], &[-0.71, -0.71], 0.80, 0.86, 0.035, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+}
+
+fn pebblebeak(mesh: &mut CpuMesh, time: f32, walking: bool) {
+    let c = [0.98, 0.86, 0.70];
+    let leg = [0.95, 0.62, 0.30];
+    let bob = if walking { (time * 9.0).sin().abs() * 0.03 } else { 0.0 };
+    prisms(mesh, &[-0.08, 0.08], &[0.0, 0.0], 0.0, 0.22 + bob, 0.035, leg, leg);
+    prisms(mesh, &[0.0], &[0.04], 0.2 + bob, 0.52 + bob, 0.24, c, scale(c, 0.92));
+    prisms(mesh, &[0.0], &[0.22], 0.42 + bob, 0.60 + bob, 0.12, scale(c, 0.9), scale(c, 0.85));
+    prisms(mesh, &[0.0], &[-0.18], 0.50 + bob, 0.76 + bob, 0.13, c, scale(c, 0.95));
+    prisms(mesh, &[0.0], &[-0.33], 0.58 + bob, 0.64 + bob, 0.05, leg, leg);
+    prisms(mesh, &[0.0], &[-0.16], 0.76 + bob, 0.82 + bob, 0.06, [0.95, 0.45, 0.45], [0.95, 0.45, 0.45]);
+    prisms(mesh, &[-0.07, 0.07], &[-0.28, -0.28], 0.66 + bob, 0.70 + bob, 0.025, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+}
+
+fn mossback(mesh: &mut CpuMesh, swing: f32, shell: [f32; 3], skin: [f32; 3], turtle: bool) {
+    for (x, z) in [(-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)] {
+        let h = if turtle { 0.16 } else { 0.2 };
+        prisms(mesh, &[x], &[z], 0.0, h, if turtle { 0.08 } else { 0.09 }, skin, skin);
+    }
+    let moss = if turtle { [0.46, 0.72, 0.40] } else { scale(shell, 1.05) };
+    prisms(mesh, &[0.0], &[0.0], if turtle { 0.12 } else { 0.14 }, if turtle { 0.40 } else { 0.42 }, if turtle { 0.58 } else { 0.55 }, shell, scale(shell, 0.8));
+    prisms(mesh, &[0.0], &[0.0], if turtle { 0.40 } else { 0.42 }, 0.56, if turtle { 0.42 } else { 0.38 }, moss, scale(shell, 0.85));
+    let neck = if turtle { -0.62 - swing * 0.4 } else { -0.58 - swing * 0.5 };
+    prisms(mesh, &[0.0], &[neck], if turtle { 0.16 } else { 0.18 }, if turtle { 0.36 } else { 0.38 }, 0.16, skin, skin);
+    prisms(mesh, &[-0.07, 0.07], &[if turtle { -0.76 } else { -0.72 }, if turtle { -0.76 } else { -0.72 }], if turtle { 0.28 } else { 0.30 }, if turtle { 0.32 } else { 0.34 }, 0.025, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    if turtle {
+        prisms(mesh, &[-0.16, 0.14], &[0.10, -0.08], 0.56, 0.78, 0.05, [0.40, 0.70, 0.38], [0.40, 0.70, 0.38]);
+        prisms(mesh, &[0.08], &[0.06], 0.74, 0.86, 0.05, [0.92, 0.55, 0.70], scale([0.92, 0.55, 0.70], 0.85));
+    }
+}
+
+fn gloom(mesh: &mut CpuMesh, _time: f32, _walking: bool) {
+    let c = [0.30, 0.22, 0.46];
+    let eye = [1.0, 0.86, 0.50];
+    prisms(mesh, &[0.0], &[0.0], 0.0, 0.55, 0.40, c, scale(c, 0.8));
+    prisms(mesh, &[0.0], &[0.0], 0.55, 0.68, 0.28, scale(c, 1.1), scale(c, 0.9));
+    prisms(mesh, &[-0.14, 0.14], &[-0.37, -0.37], 0.32, 0.44, 0.07, eye, eye);
+    prisms(mesh, &[-0.24, 0.24], &[0.0, 0.0], 0.68, 0.84, 0.06, scale(c, 1.2), c);
+}
+
+fn skywhale(mesh: &mut CpuMesh, time: f32) {
+    let tail = (time * 1.4).sin() * 0.16;
+    let flap = (time * 0.9).sin() * 0.06;
+    let skin = [0.78, 0.88, 0.94];
+    let belly = [0.94, 0.96, 0.98];
+    let mark = [0.62, 0.74, 0.86];
+    let eye = [0.12, 0.16, 0.22];
+    prisms(mesh, &[0.0], &[-1.35], 0.38, 0.78, 0.18, skin, belly);
+    prisms(mesh, &[0.0], &[-1.55], 0.48, 0.68, 0.10, scale(skin, 0.96), belly);
+    prisms(mesh, &[-0.16, 0.16], &[-1.38, -1.38], 0.62, 0.70, 0.035, eye, eye);
+    prisms(mesh, &[0.0], &[-0.85], 0.32, 0.84, 0.26, skin, belly);
+    prisms(mesh, &[0.0], &[-0.15], 0.28, 0.86, 0.32, skin, belly);
+    prisms(mesh, &[0.0], &[-0.20], 0.20, 0.42, 0.22, belly, belly);
+    prisms(mesh, &[0.0], &[0.50], 0.34, 0.80, 0.22, skin, mark);
+    prisms(mesh, &[0.0], &[0.95 + tail * 0.4], 0.40, 0.72, 0.12, skin, mark);
+    prisms(mesh, &[-0.42, 0.42], &[1.28 + tail, 1.28 + tail], 0.52, 0.64, 0.10, mark, skin);
+    prisms(mesh, &[0.0], &[1.42 + tail], 0.50, 0.66, 0.08, mark, skin);
+    prisms(mesh, &[-0.55, 0.55], &[-0.15, -0.15], 0.40 + flap, 0.50 + flap, 0.16, mark, skin);
+    prisms(mesh, &[-0.78, 0.78], &[0.05, 0.05], 0.38 + flap, 0.46 + flap, 0.10, mark, skin);
+    prisms(mesh, &[0.0], &[-0.10], 0.84, 0.98, 0.06, mark, mark);
+}
+
+fn fairy(mesh: &mut CpuMesh, time: f32) {
+    let flutter = (time * 18.0).sin() * 0.06;
+    let glow = [1.0, 0.86, 0.55];
+    let wing = [0.85, 0.95, 1.0];
+    let core = [1.0, 0.95, 0.80];
+    prisms(mesh, &[0.0], &[0.0], 0.04, 0.22, 0.07, glow, core);
+    prisms(mesh, &[0.0], &[0.0], 0.10, 0.18, 0.04, core, core);
+    prisms(mesh, &[-0.16, 0.16], &[0.0, 0.0], 0.10 + flutter, 0.20 + flutter, 0.05, wing, wing);
+}
+
+fn skyjelly(mesh: &mut CpuMesh, time: f32) {
+    let pulse = 0.02 * (time * 2.2).sin();
+    let trail = (time * 2.4).sin() * 0.06;
+    let bell = [0.72, 0.88, 1.0];
+    let glow = [0.95, 0.80, 1.0];
+    let tent = [0.80, 0.70, 0.95];
+    prisms(mesh, &[0.0], &[0.0], 0.42 + pulse, 0.78 + pulse, 0.32, bell, scale(bell, 0.85));
+    prisms(mesh, &[0.0], &[0.0], 0.34 + pulse, 0.50 + pulse, 0.22, glow, glow);
+    prisms(mesh, &[0.0], &[0.0], 0.70 + pulse, 0.84 + pulse, 0.18, scale(bell, 1.05), glow);
+    for (x, z, s) in [(-0.16, -0.08, 1.0), (0.16, -0.08, -1.0), (-0.08, 0.16, 1.0), (0.08, 0.16, -1.0), (0.0, -0.18, 0.5)] {
+        prisms(mesh, &[x], &[z], 0.0, 0.42 + trail * s, 0.035, tent, tent);
+    }
+}
+
+fn cloudray(mesh: &mut CpuMesh, time: f32) {
+    let flap = (time * 1.8).sin() * 0.08;
+    let glide = (time * 0.9).sin() * 0.04;
+    let skin = [0.90, 0.94, 0.98];
+    let shade = [0.70, 0.80, 0.90];
+    let belly = [0.96, 0.98, 1.0];
+    let eye = [0.16, 0.18, 0.24];
+    prisms(mesh, &[0.0], &[-0.72], 0.18 + glide, 0.32 + glide, 0.08, skin, shade);
+    prisms(mesh, &[0.0], &[-0.42], 0.14 + glide, 0.36 + glide, 0.14, skin, belly);
+    prisms(mesh, &[0.0], &[0.05], 0.12 + glide, 0.36 + glide, 0.18, skin, belly);
+    prisms(mesh, &[0.0], &[0.50 + flap * 0.2], 0.16 + glide, 0.30 + glide, 0.10, shade, skin);
+    prisms(mesh, &[0.0], &[0.82 + flap * 0.3], 0.18 + glide, 0.26 + glide, 0.05, shade, skin);
+    prisms(mesh, &[-0.40, 0.40], &[-0.05, -0.05], 0.16 + flap, 0.28 + flap, 0.22, shade, skin);
+    prisms(mesh, &[-0.78, 0.78], &[0.08, 0.08], 0.14 + flap, 0.26 + flap, 0.26, shade, belly);
+    prisms(mesh, &[-1.12, 1.12], &[0.18, 0.18], 0.16 + flap, 0.24 + flap, 0.16, skin, shade);
+    prisms(mesh, &[-0.06, 0.06], &[-0.78, -0.78], 0.24 + glide, 0.30 + glide, 0.03, eye, eye);
+}
+
+fn beetle(mesh: &mut CpuMesh, time: f32, walking: bool) {
+    let bob = if walking { (time * 14.0).sin().abs() * 0.02 } else { 0.0 };
+    let car = [0.55, 0.78, 0.92];
+    let shine = [0.80, 0.92, 1.0];
+    let leg = [0.30, 0.34, 0.42];
+    prisms(mesh, &[-0.16, 0.16, -0.16, 0.16], &[-0.10, -0.10, 0.12, 0.12], 0.0, 0.10 + bob, 0.03, leg, leg);
+    prisms(mesh, &[0.0], &[0.02], 0.08 + bob, 0.26 + bob, 0.18, car, scale(car, 0.8));
+    prisms(mesh, &[0.0], &[-0.16], 0.14 + bob, 0.24 + bob, 0.08, shine, car);
+    prisms(mesh, &[-0.05, 0.05], &[-0.28, -0.28], 0.20 + bob, 0.34 + bob, 0.015, shine, shine);
+}
+
+fn islekit(mesh: &mut CpuMesh, time: f32, walking: bool) {
+    let dart = if walking { (time * 11.0).sin() * 0.05 } else { 0.0 };
+    let fur = [0.86, 0.78, 0.62];
+    let ear = [0.78, 0.62, 0.48];
+    let nose = [0.40, 0.28, 0.28];
+    prisms(mesh, &[-0.10, 0.10], &[-0.10 + dart, 0.10 - dart], 0.0, 0.16, 0.04, ear, ear);
+    prisms(mesh, &[0.0], &[0.02], 0.14, 0.34, 0.16, fur, scale(fur, 0.9));
+    prisms(mesh, &[0.0], &[-0.18], 0.22, 0.40, 0.11, fur, scale(fur, 0.92));
+    prisms(mesh, &[-0.07, 0.07], &[-0.16, -0.16], 0.38, 0.52, 0.04, ear, ear);
+    prisms(mesh, &[0.0], &[-0.28], 0.26, 0.30, 0.03, nose, nose);
+    prisms(mesh, &[-0.05, 0.05], &[-0.26, -0.26], 0.32, 0.36, 0.02, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+}
+
+pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
+    let bob = (time * 2.2).sin() * 0.015;
+    let swing = if walking { (time * 8.0).sin() * 0.12 } else { 0.0 };
+    let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
+    let skin = SKIN;
+    let side = scale(skin, 0.96);
+    // legs
+    prisms(&mut mesh, &[-0.09, 0.09], &[0.02 + swing * 0.15, 0.02 - swing * 0.15], 0.0, 0.48, 0.07, skin, side);
+    // upper torso (back near z 0.24), pelvis, recessed hips
+    prisms(&mut mesh, &[0.0], &[0.02], 0.72 + bob, 1.10 + bob, 0.22, skin, side);
+    prisms(&mut mesh, &[0.0], &[0.02], 0.62 + bob, 0.78 + bob, 0.20, skin, side);
+    prisms(&mut mesh, &[0.0], &[-0.02], 0.46 + bob, 0.72 + bob, 0.18, skin, side);
+    // Hip hexes sit inside the pelvis so their points do not flare into a skirt.
+    prisms(&mut mesh, &[-0.14, 0.14], &[0.02], 0.48 + bob, 0.70 + bob, 0.08, skin, side);
+    // head, hair, eyes, mouth
+    prisms(&mut mesh, &[0.0], &[0.00], 1.10 + bob, 1.36 + bob, 0.16, skin, scale(skin, 0.92));
+    prisms(&mut mesh, &[0.0], &[0.08], 1.26 + bob, 1.46 + bob, 0.17, HAIR, HAIR);
+    prisms(&mut mesh, &[-0.065, 0.065], &[-0.145, -0.145], 1.235 + bob, 1.305 + bob, 0.042, [0.95, 0.93, 0.90], [0.95, 0.93, 0.90]);
+    prisms(&mut mesh, &[-0.065, 0.065], &[-0.16, -0.16], 1.245 + bob, 1.295 + bob, 0.022, [0.10, 0.08, 0.08], [0.10, 0.08, 0.08]);
+    prisms(&mut mesh, &[0.0], &[-0.16], 1.155 + bob, 1.19 + bob, 0.03, [0.55, 0.32, 0.30], [0.55, 0.32, 0.30]);
+    // arms
+    prisms(&mut mesh, &[-0.30, 0.30], &[0.02 + swing, 0.02 - swing], 0.72 + bob, 1.05 + bob, 0.06, skin, side);
+    // glutes: stepped boxes per side, sunk into the pelvis. A gap at x = 0 is
+    // the cleft. Lower boxes taper into the thighs. Nothing else is added in front.
+    prisms(&mut mesh, &[-0.06, 0.06], &[0.18, 0.18], 0.60 + bob, 0.73 + bob, 0.08, scale(skin, 1.05), scale(skin, 1.00));
+    prisms(&mut mesh, &[-0.07, 0.07], &[0.17, 0.17], 0.52 + bob, 0.68 + bob, 0.09, scale(skin, 1.02), scale(skin, 0.96));
+    prisms(&mut mesh, &[-0.065, 0.065], &[0.12, 0.12], 0.46 + bob, 0.56 + bob, 0.07, scale(skin, 0.93), scale(skin, 0.88));
+    prisms(&mut mesh, &[0.0], &[0.12], 0.52 + bob, 0.70 + bob, 0.035, scale(skin, 0.86), scale(skin, 0.84));
+    mesh
+}
+
+/// Move the figure so its feet sit on the player and its face (-z) looks along `yaw`.
+/// Vertices come out camera-relative, matching the terrain shader with a zero offset.
+pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
+    // yaw 0 looks along -z, which is the face. No extra half turn.
+    let ang = yaw;
+    let (s, c) = (ang.sin(), ang.cos());
+    let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
+    for v in &mesh.verts {
+        let (x, y, z) = (v.pos[0], v.pos[1], v.pos[2]);
+        let (nx, ny, nz) = (v.nrm[0], v.nrm[1], v.nrm[2]);
+        let wx = x * c + z * s;
+        let wz = -x * s + z * c;
+        let nwx = nx * c + nz * s;
+        let nwz = -nx * s + nz * c;
+        out.verts.push(Vert {
+            pos: [
+                wx + (feet[0] - cam[0]) as f32,
+                y + (feet[1] - cam[1]) as f32,
+                wz + (feet[2] - cam[2]) as f32,
+            ],
+            nrm: [nwx, ny, nwz],
+            col: v.col,
+            uv: [0.0, 0.0],
+            tex: [-1.0, 0.0],
+        });
+    }
+    out
+}
+
+fn scale(c: [f32; 3], k: f32) -> [f32; 3] {
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+fn prisms(mesh: &mut CpuMesh, xs: &[f32], zs: &[f32], y0: f32, y1: f32, rad: f32, top: [f32; 3], side: [f32; 3]) {
+    let n = xs.len().max(zs.len());
+    let corners = hex::corners();
+    for i in 0..n {
+        let x = xs[if xs.len() == 1 { 0 } else { i }];
+        let z = zs[if zs.len() == 1 { 0 } else { i }];
+        one_prism(mesh, &corners, x, z, y0, y1, rad, top, side);
+    }
+}
+
+fn one_prism(mesh: &mut CpuMesh, corners: &[(f64, f64); 6], cx: f32, cz: f32, y0: f32, y1: f32, rad: f32, top: [f32; 3], side: [f32; 3]) {
+    let mut ring = [[0.0f32; 3]; 6];
+    for (i, (dx, dz)) in corners.iter().enumerate() {
+        ring[i] = [cx + (*dx as f32) * rad, 0.0, cz + (*dz as f32) * rad];
+    }
+    cap(mesh, &ring, y1, true, top);
+    // underside is the side colour, darkened the way models.prisms does
+    cap(mesh, &ring, y0, false, scale(side, 0.85 * 0.8));
+    let bot = scale(side, 0.85 * 0.80);
+    for d in 0..6 {
+        let a = ring[(d + 5) % 6];
+        let b = ring[d];
+        let bottom_a = [a[0], y0, a[2]];
+        let bottom_b = [b[0], y0, b[2]];
+        let top_a = [a[0], y1, a[2]];
+        let top_b = [b[0], y1, b[2]];
+        let n = side_normal(bottom_a, bottom_b, cx, cz);
+        // same corner order as mesher._faces_side, which faces outward
+        tri(mesh, bottom_a, top_b, bottom_b, n, bot, side, side);
+        tri(mesh, bottom_a, top_a, top_b, n, bot, side, side);
+    }
+}
+
+fn side_normal(a: [f32; 3], b: [f32; 3], cx: f32, cz: f32) -> [f32; 3] {
+    let ex = b[0] - a[0];
+    let ez = b[2] - a[2];
+    let len = (ex * ex + ez * ez).sqrt().max(1e-5);
+    let mut n = [ez / len, 0.0, -ex / len];
+    let mid_x = (a[0] + b[0]) * 0.5 - cx;
+    let mid_z = (a[2] + b[2]) * 0.5 - cz;
+    if n[0] * mid_x + n[2] * mid_z < 0.0 {
+        n = [-n[0], 0.0, -n[2]];
+    }
+    n
+}
+
+fn cap(mesh: &mut CpuMesh, ring: &[[f32; 3]; 6], y: f32, up: bool, col: [f32; 3]) {
+    let n = if up { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] };
+    let mut x = 0.0;
+    let mut z = 0.0;
+    for p in ring {
+        x += p[0];
+        z += p[2];
+    }
+    let c = [x / 6.0, y, z / 6.0];
+    for i in 0..6 {
+        let a = i;
+        let b = (i + 1) % 6;
+        // Same winding as the terrain caps: upward faces are counter-clockwise from above.
+        let (a, b) = if up { (b, a) } else { (a, b) };
+        tri(mesh, c, [ring[a][0], y, ring[a][2]], [ring[b][0], y, ring[b][2]], n, col, col, col);
+    }
+}
+
+fn tri(mesh: &mut CpuMesh, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3], ca: [f32; 3], cb: [f32; 3], cc: [f32; 3]) {
+    let base = mesh.verts.len() as u32;
+    mesh.verts.push(Vert::plain(a, n, ca));
+    mesh.verts.push(Vert::plain(b, n, cb));
+    mesh.verts.push(Vert::plain(c, n, cc));
+    mesh.idx.extend([base, base + 1, base + 2]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_of_the_hips_stays_smooth() {
+        let mesh = wanderer(0.0, false);
+        assert!(mesh.verts.len() > 100);
+        // Pelvis front is about z = -0.20. A frontal bulge would pass -0.25.
+        // The glutes reach past z = 0.22 on the back.
+        let mut front = 0.0f32;
+        let mut saw_back = false;
+        for v in &mesh.verts {
+            let y = v.pos[1];
+            let z = v.pos[2];
+            if (0.40..0.80).contains(&y) {
+                front = front.min(z);
+            }
+            if z > 0.22 && (0.50..0.73).contains(&y) {
+                saw_back = true;
+            }
+        }
+        assert!(saw_back, "rounded glutes sit on the back (+z)");
+        assert!(front >= -0.25, "hips stick forward to {front}");
+    }
+
+    #[test]
+    fn creatures_are_not_the_same_grey_box() {
+        let whale = creature("skywhale", 0.2, false);
+        let ray = creature("cloudray", 0.2, false);
+        let kit = creature("islekit", 0.2, true);
+        let guide_mesh = guide([0.55, 0.62, 0.48], 0.0);
+        assert!(whale.verts.iter().any(|v| v.pos[0].abs() > 0.7), "whale has pectoral fins");
+        assert!(ray.verts.iter().any(|v| v.pos[0].abs() > 1.0), "ray has a wing sheet");
+        assert!(kit.verts.len() > 40);
+        assert!(guide_mesh.verts.len() > 80);
+        let cloth = guide_mesh.verts.iter().any(|v| (v.col[1] - 0.57).abs() < 0.05);
+        assert!(cloth, "Bram's guide wears his own cloth colour");
+    }
+}

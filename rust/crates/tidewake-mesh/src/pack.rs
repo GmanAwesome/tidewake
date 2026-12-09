@@ -1,0 +1,741 @@
+//! Packed section meshes: `PackVert` opaque, cutout, and translucent passes.
+//!
+//! Lighting follows `mesher.py`: corner AO on caps, sky light from roofs, and
+//! emissive values that propagate across the one-cell border so a lantern in
+//! the next section still reaches this one.
+
+use tidewake_core::config::{CHUNK, LAYER};
+use tidewake_core::hex::{self, center};
+use tidewake_core::materials::{self, id, KIND_FULL, KIND_GLASS, KIND_SLAB, KIND_WATER};
+
+use super::{pad_index, MeshData, PackVert, PackedMesh, PointLight, PACK_SCALE};
+
+const LAYER_F: f32 = LAYER as f32;
+
+struct Mesh {
+    opaque: PackedMesh,
+    cutout: PackedMesh,
+    trans: PackedMesh,
+    lights: Vec<PointLight>,
+    origin_y: f32,
+}
+
+pub fn build(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
+    let at = |lx: i32, ly: i32, lz: i32| -> u8 {
+        if (-1..17).contains(&lx) && (-1..17).contains(&ly) && (-1..17).contains(&lz) {
+            snap.blocks[pad_index(lx, ly, lz)]
+        } else {
+            0
+        }
+    };
+    let (sky, torch) = light_grids(&at);
+    let q0 = snap.key.cq as i64 * CHUNK as i64;
+    let r0 = snap.key.cr as i64 * CHUNK as i64;
+    let (ox, oz) = center(q0, r0);
+    let corners = hex::corners();
+    let y_base = snap.key.sy * 16;
+    let mut mesh = Mesh {
+        opaque: PackedMesh::empty(),
+        cutout: PackedMesh::empty(),
+        trans: PackedMesh::empty(),
+        lights: Vec::new(),
+        origin_y: y_base as f32 * LAYER_F,
+    };
+    for lq in 0..CHUNK {
+        for lr in 0..CHUNK {
+            let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
+            let dx = (cx - ox) as f32;
+            let dz = (cz - oz) as f32;
+            let realm = realm_of(snap, lq, lr);
+            if lod {
+                lod_column(&mut mesh, &at, &sky, &torch, &corners, lq, lr, dx, dz, y_base, realm);
+            } else {
+                for ly in 0..16 {
+                    let bid = at(lq, ly, lr);
+                    if bid == 0 {
+                        continue;
+                    }
+                    cell(&mut mesh, &at, &sky, &torch, &corners, lq, ly, lr, dx, dz, y_base, realm, bid);
+                }
+            }
+        }
+    }
+    mesh.lights.sort_by(|a, b| b.pos_rad[3].partial_cmp(&a.pos_rad[3]).unwrap_or(std::cmp::Ordering::Equal));
+    mesh.lights.truncate(32);
+    MeshData {
+        opaque: super::CpuMesh { verts: Vec::new(), idx: Vec::new() },
+        cutout: super::CpuMesh { verts: Vec::new(), idx: Vec::new() },
+        translucent: super::CpuMesh { verts: Vec::new(), idx: Vec::new() },
+        lights: mesh.lights,
+        packed_opaque: mesh.opaque,
+        packed_cutout: mesh.cutout,
+        packed_translucent: mesh.trans,
+    }
+}
+
+fn realm_of(snap: &tidewake_core::stream::PaddedSnapshot, lq: i32, lr: i32) -> u8 {
+    if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) {
+        snap.realm[(lq * CHUNK + lr) as usize].min(19)
+    } else {
+        0
+    }
+}
+
+fn cell(
+    mesh: &mut Mesh,
+    at: &dyn Fn(i32, i32, i32) -> u8,
+    sky: &[u8],
+    torch: &[u8],
+    corners: &[(f64, f64); 6],
+    lq: i32,
+    ly: i32,
+    lr: i32,
+    dx: f32,
+    dz: f32,
+    y_base: i32,
+    realm: u8,
+    bid: u8,
+) {
+    let mat = materials::get(bid);
+    let yb = (y_base + ly) as f32 * LAYER_F;
+    let bits = (bid as u16) | ((realm as u16) << 8);
+    let sway = sway_of(bid);
+    let emit = emit_byte(bid);
+    if let Some((rgb, rad)) = light_of(bid) {
+        mesh.lights.push(PointLight {
+            pos_rad: [dx, (yb + LAYER_F * 0.55) - mesh.origin_y, dz, rad],
+            rgb_emit: [rgb[0], rgb[1], rgb[2], 1.0],
+        });
+    }
+    if is_cross(bid) {
+        cross(mesh, dx, dz, yb, bits, sway, sample(sky, lq, ly, lr), emit.max(sample(torch, lq, ly, lr)));
+        return;
+    }
+    if mat.kind == materials::KIND_DECO {
+        deco_prisms(mesh, dx, dz, yb, bid, bits, sway, sample(sky, lq, ly, lr), emit, corners);
+        return;
+    }
+    let pass = if is_leaf(bid) {
+        Pass::Cutout
+    } else if mat.kind == KIND_WATER || mat.kind == KIND_GLASS {
+        Pass::Trans
+    } else {
+        Pass::Opaque
+    };
+    let top_h = if mat.kind == KIND_SLAB { 0.5 } else { 1.0 };
+    let mut yt = yb + top_h * LAYER_F;
+    if mat.kind == KIND_WATER && !is_water(at(lq, ly + 1, lr)) {
+        yt = yb + 0.82 * LAYER_F;
+    }
+    let above = at(lq, ly + 1, lr);
+    let below = at(lq, ly - 1, lr);
+    if show_cap(bid, above, true) {
+        let (e, s) = face_light(emit, sky, torch, lq, ly + 1, lr);
+        cap(mesh, pass, corners, dx, dz, yt, true, bits, top_ao(at, lq, ly, lr), s, e, sway);
+    }
+    if show_cap(bid, below, false) {
+        let (e, s) = face_light(emit, sky, torch, lq, ly - 1, lr);
+        cap(mesh, pass, corners, dx, dz, yb, false, bits, [2; 6], s, e, sway);
+    }
+    for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
+        let nid = at(lq + dq, ly, lr + dr);
+        if hide_side(bid, nid) {
+            continue;
+        }
+        let (e, s) = face_light(emit, sky, torch, lq + dq, ly, lr + dr);
+        side(mesh, pass, corners, dx, dz, yb, yt, d, bits, s, e, sway);
+    }
+}
+
+fn lod_column(
+    mesh: &mut Mesh,
+    at: &dyn Fn(i32, i32, i32) -> u8,
+    sky: &[u8],
+    torch: &[u8],
+    corners: &[(f64, f64); 6],
+    lq: i32,
+    lr: i32,
+    dx: f32,
+    dz: f32,
+    y_base: i32,
+    realm: u8,
+) {
+    let mut ly = 0;
+    while ly < 16 {
+        let bid = at(lq, ly, lr);
+        let class = lod_class(bid);
+        if class == 0 {
+            ly += 1;
+            continue;
+        }
+        let y0 = ly;
+        while ly + 1 < 16 && at(lq, ly + 1, lr) == bid {
+            ly += 1;
+        }
+        let y1 = ly;
+        ly += 1;
+        let pass = if class == 1 { Pass::Cutout } else if class == 2 || class == 3 { Pass::Trans } else { Pass::Opaque };
+        let bits = (bid as u16) | ((realm as u16) << 8);
+        let sway = if class == 1 { 60 } else { 0 };
+        let yb = (y_base + y0) as f32 * LAYER_F;
+        let mut yt = (y_base + y1 + 1) as f32 * LAYER_F;
+        if class == 2 && !is_water(at(lq, y1 + 1, lr)) {
+            yt -= 0.18 * LAYER_F;
+        }
+        let above = at(lq, y1 + 1, lr);
+        let below = at(lq, y0 - 1, lr);
+        if !lod_covers(above, class) {
+            let (e, s) = face_light(0, sky, torch, lq, y1 + 1, lr);
+            cap(mesh, pass, corners, dx, dz, yt, true, bits, [0; 6], s, e, sway);
+        }
+        if !lod_covers(below, class) {
+            let (e, s) = face_light(0, sky, torch, lq, y0 - 1, lr);
+            cap(mesh, pass, corners, dx, dz, yb, false, bits, [2; 6], s, e, sway);
+        }
+        for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
+            let mut run: Option<i32> = None;
+            for y in y0..=y1 {
+                let nid = at(lq + dq, y, lr + dr);
+                let blocked = lod_covers(nid, class);
+                if blocked {
+                    if let Some(s0) = run.take() {
+                        let (e, sk) = face_light(0, sky, torch, lq + dq, y, lr + dr);
+                        side(mesh, pass, corners, dx, dz, (y_base + s0) as f32 * LAYER_F, (y_base + y) as f32 * LAYER_F, d, bits, sk, e, sway);
+                    }
+                } else if run.is_none() {
+                    run = Some(y);
+                }
+            }
+            if let Some(s0) = run {
+                let (e, sk) = face_light(0, sky, torch, lq + dq, y1, lr + dr);
+                side(mesh, pass, corners, dx, dz, (y_base + s0) as f32 * LAYER_F, (y_base + y1 + 1) as f32 * LAYER_F, d, bits, sk, e, sway);
+            }
+        }
+    }
+}
+
+/// 0 skip, 1 leaf, 2 water, 3 glass, 4 solid terrain.
+fn lod_class(bid: u8) -> u8 {
+    if bid == 0 || is_wood(bid) || materials::get(bid).kind == materials::KIND_DECO {
+        0
+    } else if is_leaf(bid) {
+        1
+    } else if is_water(bid) {
+        2
+    } else if materials::get(bid).kind == KIND_GLASS {
+        3
+    } else if materials::get(bid).kind == KIND_FULL || materials::get(bid).kind == KIND_SLAB {
+        4
+    } else {
+        0
+    }
+}
+
+/// Wood and leaves do not count as covers, so a trunk does not punch a hole in
+/// the ground and does not become a far pillar.
+fn lod_covers(bid: u8, class: u8) -> bool {
+    if class == 2 {
+        return is_water(bid) || (occludes(bid) && !is_wood(bid) && !is_leaf(bid));
+    }
+    if class == 3 {
+        return materials::get(bid).kind == KIND_GLASS || (occludes(bid) && !is_wood(bid) && !is_leaf(bid));
+    }
+    if class == 1 {
+        return is_leaf(bid) || (occludes(bid) && !is_wood(bid));
+    }
+    occludes(bid) && !is_wood(bid) && !is_leaf(bid)
+}
+
+#[derive(Clone, Copy)]
+enum Pass { Opaque, Cutout, Trans }
+
+fn buf<'a>(mesh: &'a mut Mesh, pass: Pass) -> &'a mut PackedMesh {
+    match pass {
+        Pass::Opaque => &mut mesh.opaque,
+        Pass::Cutout => &mut mesh.cutout,
+        Pass::Trans => &mut mesh.trans,
+    }
+}
+
+fn push(mesh: &mut Mesh, pass: Pass, pos: [f32; 3], nidx: u8, ao: u8, sky: u8, emit: u8, uv: u8, sway: u8, mat: u16) {
+    let s = PACK_SCALE;
+    let origin_y = mesh.origin_y;
+    buf(mesh, pass).verts.push(PackVert {
+        pos: [
+            (pos[0] * s).round() as i16,
+            ((pos[1] - origin_y) * s).round() as i16,
+            (pos[2] * s).round() as i16,
+        ],
+        normal_idx: nidx,
+        ao,
+        sky,
+        emit,
+        uv_corner: uv,
+        sway,
+        mat_id: mat,
+        reserved: 0,
+    });
+}
+
+fn cap(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32, y: f32, up: bool, mat: u16, ao: [u8; 6], sky: u8, emit: u8, sway: u8) {
+    let nidx = if up { 6 } else { 7 };
+    let order = if up { [0usize, 5, 4, 3, 2, 1] } else { [0, 1, 2, 3, 4, 5] };
+    let b = buf(mesh, pass).verts.len() as u32;
+    for i in order {
+        let p = [dx + corners[i].0 as f32, y, dz + corners[i].1 as f32];
+        push(mesh, pass, p, nidx, ao[i], sky, emit, i as u8, sway, mat);
+    }
+    let dst = buf(mesh, pass);
+    for i in 1..5 {
+        dst.idx.extend([b, b + i, b + i + 1]);
+    }
+}
+
+fn side(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32, yb: f32, yt: f32, d: usize, mat: u16, sky: u8, emit: u8, sway: u8) {
+    let i0 = (d + 5) % 6;
+    let i1 = d;
+    let a = [dx + corners[i0].0 as f32, yb, dz + corners[i0].1 as f32];
+    let e = [dx + corners[i0].0 as f32, yt, dz + corners[i0].1 as f32];
+    let c = [dx + corners[i1].0 as f32, yt, dz + corners[i1].1 as f32];
+    let b = [dx + corners[i1].0 as f32, yb, dz + corners[i1].1 as f32];
+    let base = buf(mesh, pass).verts.len() as u32;
+    for (p, uv) in [(a, 0u8), (e, 1), (c, 2), (b, 3)] {
+        push(mesh, pass, p, d as u8, 0, sky, emit, uv, sway, mat);
+    }
+    buf(mesh, pass).idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn cross(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, mat: u16, sway: u8, sky: u8, emit: u8) {
+    let yt = yb + LAYER_F * 0.72;
+    let w = 0.28;
+    let quads = [([-w, -w], [w, w]), ([-w, w], [w, -w])];
+    for (a, b) in quads {
+        let p0 = [dx + a[0], yb, dz + a[1]];
+        let p1 = [dx + b[0], yb, dz + b[1]];
+        let p2 = [dx + b[0], yt, dz + b[1]];
+        let p3 = [dx + a[0], yt, dz + a[1]];
+        let n = normal_index([p1[0] - p0[0], 0.0, p1[2] - p0[2]]);
+        let opp = (n + 3) % 6;
+        quad(mesh, Pass::Cutout, [p0, p3, p2, p1], n, mat, sky, emit, sway);
+        quad(mesh, Pass::Cutout, [p0, p1, p2, p3], opp, mat, sky, emit, sway);
+    }
+}
+
+fn quad(mesh: &mut Mesh, pass: Pass, p: [[f32; 3]; 4], nidx: u8, mat: u16, sky: u8, emit: u8, sway: u8) {
+    let b = buf(mesh, pass).verts.len() as u32;
+    for (i, pos) in p.into_iter().enumerate() {
+        push(mesh, pass, pos, nidx, 0, sky, emit, i as u8, sway, mat);
+    }
+    buf(mesh, pass).idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+}
+
+fn deco_prisms(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, bid: u8, mat: u16, sway: u8, sky: u8, emit: u8, corners: &[(f64, f64); 6]) {
+    let parts = parts_of(bid);
+    let pass = if is_bush(bid) { Pass::Cutout } else { Pass::Opaque };
+    for (rad, a, b, _top) in parts {
+        let y0 = yb + a * LAYER_F;
+        let y1 = yb + b * LAYER_F;
+        let mut scaled = [(0.0, 0.0); 6];
+        for i in 0..6 {
+            scaled[i] = (corners[i].0 * (*rad as f64), corners[i].1 * (*rad as f64));
+        }
+        cap(mesh, pass, &scaled, dx, dz, y1, true, mat, [0; 6], sky, emit, sway);
+        cap(mesh, pass, &scaled, dx, dz, y0, false, mat, [1; 6], sky, emit, sway);
+        for d in 0..6 {
+            side(mesh, pass, &scaled, dx, dz, y0, y1, d, mat, sky, emit, sway);
+        }
+    }
+}
+
+fn parts_of(bid: u8) -> &'static [(f32, f32, f32, bool)] {
+    use id::*;
+    match bid {
+        CRYSTAL => &[(0.42, 0.0, 0.72, true), (0.24, 0.72, 1.05, true)],
+        VINE => &[(0.2, 0.0, 1.0, true)],
+        LANTERN => &[(0.18, 0.15, 0.22, false), (0.30, 0.22, 0.72, true), (0.16, 0.72, 0.80, false)],
+        GLOWCAP => &[(0.13, 0.0, 0.62, false), (0.56, 0.60, 0.86, true)],
+        LUMEN_SHARD => &[(0.30, 0.45, 1.0, true), (0.16, 0.12, 0.45, true)],
+        BEDROLL => &[(0.80, 0.0, 0.16, false), (0.62, 0.16, 0.30, true)],
+        GLOWSTICK => &[(0.07, 0.0, 0.62, false), (0.13, 0.62, 0.86, true)],
+        BERRY_BUSH => &[(0.10, 0.0, 0.20, false), (0.52, 0.18, 0.62, true), (0.30, 0.62, 0.78, true)],
+        MUSHROOM => &[(0.08, 0.0, 0.28, false), (0.28, 0.26, 0.44, true)],
+        PEBBLE => &[(0.22, 0.0, 0.16, false), (0.14, 0.10, 0.22, true)],
+        SHRUB => &[(0.10, 0.0, 0.18, false), (0.42, 0.14, 0.52, true), (0.28, 0.48, 0.70, true)],
+        DOOR | LADDER => &[(0.72, 0.0, 1.0, true)],
+        SIGNPOST => &[(0.08, 0.0, 0.92, false), (0.36, 0.62, 0.86, true)],
+        _ => &[(0.35, 0.0, 0.75, true)],
+    }
+}
+
+fn show_cap(self_id: u8, neighbor: u8, top: bool) -> bool {
+    let k = materials::get(self_id).kind;
+    if k == KIND_WATER {
+        return !is_water(neighbor) && !occludes(neighbor);
+    }
+    if k == KIND_GLASS {
+        return materials::get(neighbor).kind != KIND_GLASS && !occludes(neighbor);
+    }
+    if k == KIND_SLAB {
+        return !occludes(neighbor) || !top;
+    }
+    !occludes(neighbor)
+}
+
+fn hide_side(self_id: u8, neighbor: u8) -> bool {
+    let k = materials::get(self_id).kind;
+    if k == KIND_SLAB {
+        return false;
+    }
+    if k == KIND_WATER {
+        return is_water(neighbor) || occludes(neighbor);
+    }
+    if k == KIND_GLASS {
+        return materials::get(neighbor).kind == KIND_GLASS || occludes(neighbor);
+    }
+    occludes(neighbor)
+}
+
+fn occludes(bid: u8) -> bool {
+    materials::get(bid).kind == KIND_FULL
+}
+
+fn is_water(bid: u8) -> bool {
+    materials::get(bid).kind == KIND_WATER
+}
+
+fn is_leaf(bid: u8) -> bool {
+    matches!(bid, id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY | id::VIOLET_CANOPY | id::GOLDEN_CANOPY)
+}
+
+fn is_wood(bid: u8) -> bool {
+    matches!(bid, id::HEARTWOOD | id::CEDAR_HEARTWOOD | id::PALE_HEARTWOOD | id::DARK_HEARTWOOD)
+}
+
+fn is_cross(bid: u8) -> bool {
+    matches!(
+        bid,
+        id::GRASS | id::WILDFLOWER | id::SPROUT | id::VINE | id::REEDS | id::PETALS | id::BLOOM | id::SKYWHEAT | id::SWEETROOT_CROP | id::BERRY_CROP
+    )
+}
+
+fn is_bush(bid: u8) -> bool {
+    matches!(bid, id::BERRY_BUSH | id::SHRUB | id::MUSHROOM | id::GLOWCAP)
+}
+
+fn sway_of(bid: u8) -> u8 {
+    match bid {
+        id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY | id::VIOLET_CANOPY | id::GOLDEN_CANOPY => 60,
+        id::VINE | id::SPROUT | id::REEDS => 200,
+        id::BLOOM => 160,
+        id::BERRY_BUSH | id::BERRY_CROP => 90,
+        id::PETALS => 120,
+        id::GRASS => 180,
+        id::WILDFLOWER => 140,
+        id::SHRUB => 80,
+        id::SKYWHEAT | id::SWEETROOT_CROP => 150,
+        _ => 0,
+    }
+}
+
+fn emit_byte(bid: u8) -> u8 {
+    (materials::get(bid).emit * 15.0).round().clamp(0.0, 15.0) as u8
+}
+
+fn light_of(bid: u8) -> Option<([f32; 3], f32)> {
+    use id::*;
+    let known = match bid {
+        CRYSTAL => Some(([0.45, 0.80, 1.0], 7.0)),
+        BLOOM => Some(([1.0, 0.55, 0.75], 5.0)),
+        LANTERN => Some(([1.0, 0.78, 0.45], 11.0)),
+        GLOWCAP => Some(([0.40, 1.0, 0.85], 6.0)),
+        AWAKE_SPIRE => Some(([0.80, 0.70, 1.0], 16.0)),
+        LUMEN_SHARD => Some(([0.70, 0.55, 1.0], 6.0)),
+        CLOUDSTUFF => Some(([0.9, 0.9, 1.0], 3.0)),
+        GLOWSTICK => Some(([1.0, 0.72, 0.40], 9.0)),
+        AETHERITE_ORE => Some(([0.75, 0.50, 1.0], 4.0)),
+        EMBERITE_ORE => Some(([1.0, 0.50, 0.25], 3.0)),
+        LUMEN_LAMP => Some(([1.0, 0.86, 0.60], 13.0)),
+        KILN => Some(([1.0, 0.55, 0.30], 4.0)),
+        EMBER_LAMP => Some(([1.0, 0.50, 0.22], 13.0)),
+        AETHER_LAMP => Some(([0.72, 0.48, 1.0], 13.0)),
+        VERDIGRIS_LAMP => Some(([0.35, 0.90, 0.75], 13.0)),
+        STARSTONE => Some(([0.50, 0.40, 0.90], 4.0)),
+        POLISHED_STARSTONE => Some(([0.55, 0.45, 0.95], 5.0)),
+        STARSTONE_TILES => Some(([0.50, 0.40, 0.90], 4.0)),
+        WAYSTONE => Some(([0.75, 0.65, 1.0], 10.0)),
+        TIDEWELL => Some(([1.0, 0.84, 0.45], 12.0)),
+        _ => None,
+    };
+    if known.is_some() {
+        return known;
+    }
+    let m = materials::get(bid);
+    if m.emit >= 0.45 {
+        Some((m.top, 4.0 + m.emit * 4.0))
+    } else {
+        None
+    }
+}
+
+fn normal_index(edge: [f32; 3]) -> u8 {
+    let len = (edge[0] * edge[0] + edge[2] * edge[2]).sqrt().max(1e-5);
+    let n = [edge[2] / len, 0.0, -edge[0] / len];
+    const SIDE: [[f32; 2]; 6] = [
+        [1.0, 0.0],
+        [0.5, 0.8660254],
+        [-0.5, 0.8660254],
+        [-1.0, 0.0],
+        [-0.5, -0.8660254],
+        [0.5, -0.8660254],
+    ];
+    let mut best = 0u8;
+    let mut score = -1e9f32;
+    for (i, s) in SIDE.iter().enumerate() {
+        let d = s[0] * n[0] + s[1] * n[2];
+        if d > score {
+            score = d;
+            best = i as u8;
+        }
+    }
+    best
+}
+
+fn top_ao(at: &dyn Fn(i32, i32, i32) -> u8, lq: i32, ly: i32, lr: i32) -> [u8; 6] {
+    let mut occ = [false; 6];
+    for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
+        occ[d] = occludes(at(lq + dq, ly + 1, lr + dr));
+    }
+    let mut ao = [0u8; 6];
+    for i in 0..6 {
+        ao[i] = u8::from(occ[i]) + u8::from(occ[(i + 5) % 6]);
+    }
+    ao
+}
+
+fn sample(grid: &[u8], lx: i32, ly: i32, lz: i32) -> u8 {
+    if (-1..17).contains(&lx) && (-1..17).contains(&ly) && (-1..17).contains(&lz) {
+        grid[pad_index(lx, ly, lz)]
+    } else {
+        15
+    }
+}
+
+fn face_light(block_emit: u8, sky: &[u8], torch: &[u8], lx: i32, ly: i32, lz: i32) -> (u8, u8) {
+    (block_emit.max(sample(torch, lx, ly, lz)), sample(sky, lx, ly, lz))
+}
+
+fn light_grids(at: &dyn Fn(i32, i32, i32) -> u8) -> (Vec<u8>, Vec<u8>) {
+    let n = 18 * 18 * 18;
+    let mut sky = vec![15u8; n];
+    let mut torch = vec![0u8; n];
+    for ly in -1..17 {
+        for lz in -1..17 {
+            for lx in -1..17 {
+                let bid = at(lx, ly, lz);
+                if materials::get(bid).emit > 0.0 {
+                    torch[pad_index(lx, ly, lz)] = emit_byte(bid);
+                }
+            }
+        }
+    }
+    for lx in -1..17 {
+        for lz in -1..17 {
+            for ly in -1..17 {
+                let above = (ly + 1..17).any(|y| blocks_sky(at(lx, y, lz)));
+                let below = (-1..ly).any(|y| blocks_sky(at(lx, y, lz)));
+                let leaf = (ly + 1..17).any(|y| is_leaf(at(lx, y, lz)));
+                let s = if above && below {
+                    3
+                } else if above {
+                    9
+                } else if leaf {
+                    12
+                } else {
+                    15
+                };
+                sky[pad_index(lx, ly, lz)] = s;
+            }
+        }
+    }
+    for _ in 0..12 {
+        let prev = torch.clone();
+        for ly in -1..17 {
+            for lz in -1..17 {
+                for lx in -1..17 {
+                    if blocks_torch(at(lx, ly, lz)) {
+                        continue;
+                    }
+                    let i = pad_index(lx, ly, lz);
+                    let mut m = prev[i];
+                    for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+                        let nx = lx + dx;
+                        let ny = ly + dy;
+                        let nz = lz + dz;
+                        if !((-1..17).contains(&nx) && (-1..17).contains(&ny) && (-1..17).contains(&nz)) {
+                            continue;
+                        }
+                        let p = prev[pad_index(nx, ny, nz)];
+                        if p > 0 {
+                            m = m.max(p - 1);
+                        }
+                    }
+                    torch[i] = m;
+                }
+            }
+        }
+    }
+    (sky, torch)
+}
+
+fn blocks_sky(bid: u8) -> bool {
+    occludes(bid) && !is_leaf(bid)
+}
+
+fn blocks_torch(bid: u8) -> bool {
+    occludes(bid) && !is_leaf(bid)
+}
+
+/// RGBA8 material lookup, 256 wide and 2 tall. Row 0 is the top colour with
+/// emission in alpha. Row 1 is the side colour with a flag in alpha:
+/// 1 glass, 2 water, 3 leaf, 4 crossed plant.
+pub fn material_lut() -> Vec<u8> {
+    let mut px = vec![0u8; 256 * 2 * 4];
+    for i in 0..materials::N.min(256) {
+        let m = materials::get(i as u8);
+        let flag: u8 = if is_leaf(i as u8) {
+            3
+        } else if m.kind == KIND_GLASS {
+            1
+        } else if m.kind == KIND_WATER {
+            2
+        } else if is_cross(i as u8) {
+            4
+        } else {
+            0
+        };
+        let top = i * 4;
+        px[top] = (m.top[0] * 255.0) as u8;
+        px[top + 1] = (m.top[1] * 255.0) as u8;
+        px[top + 2] = (m.top[2] * 255.0) as u8;
+        px[top + 3] = (m.emit.clamp(0.0, 1.0) * 255.0) as u8;
+        let side = 256 * 4 + i * 4;
+        px[side] = (m.side[0] * 255.0) as u8;
+        px[side + 1] = (m.side[1] * 255.0) as u8;
+        px[side + 2] = (m.side[2] * 255.0) as u8;
+        px[side + 3] = flag;
+    }
+    px
+}
+
+/// 64×1 RGBA8. 0..19 turf, 20..39 canopy, 40..44 rose bands. From `materials.py`.
+pub fn realm_tints() -> Vec<u8> {
+    const TURF: [[f32; 3]; 20] = [
+        [0.56, 0.80, 0.44], [0.82, 0.76, 0.46], [0.72, 0.78, 0.48], [0.93, 0.96, 1.0],
+        [0.47, 0.66, 0.47], [0.40, 0.62, 0.36], [0.88, 0.82, 0.58], [0.62, 0.50, 0.86],
+        [0.78, 0.74, 0.58], [0.30, 0.48, 0.34], [0.72, 0.58, 0.82], [0.22, 0.20, 0.20],
+        [0.90, 0.88, 0.78], [0.28, 0.24, 0.48], [0.82, 0.90, 0.94], [0.22, 0.58, 0.50],
+        [0.66, 0.84, 0.54], [0.74, 0.56, 0.30], [0.40, 0.70, 0.80], [0.86, 0.74, 0.36],
+    ];
+    const CANOPY: [[f32; 3]; 20] = [
+        [0.42, 0.70, 0.40], [0.93, 0.66, 0.38], [0.62, 0.74, 0.40], [0.48, 0.66, 0.62],
+        [0.38, 0.58, 0.40], [0.50, 0.72, 0.42], [0.78, 0.80, 0.46], [0.84, 0.56, 0.92],
+        [0.62, 0.66, 0.40], [0.22, 0.40, 0.28], [0.86, 0.56, 0.78], [0.28, 0.22, 0.22],
+        [0.70, 0.78, 0.58], [0.62, 0.48, 0.90], [0.70, 0.86, 0.88], [0.18, 0.62, 0.48],
+        [0.96, 0.70, 0.82], [0.92, 0.46, 0.22], [0.62, 0.84, 0.96], [0.96, 0.80, 0.30],
+    ];
+    const ROSE: [[f32; 3]; 5] = [
+        [0.93, 0.64, 0.56], [0.97, 0.80, 0.67], [0.84, 0.54, 0.52], [0.98, 0.88, 0.76], [0.90, 0.70, 0.60],
+    ];
+    let mut px = vec![0u8; 64 * 4];
+    let put = |px: &mut [u8], i: usize, c: [f32; 3]| {
+        px[i * 4] = (c[0] * 255.0) as u8;
+        px[i * 4 + 1] = (c[1] * 255.0) as u8;
+        px[i * 4 + 2] = (c[2] * 255.0) as u8;
+        px[i * 4 + 3] = 255;
+    };
+    for (i, c) in TURF.iter().enumerate() {
+        put(&mut px, i, *c);
+    }
+    for (i, c) in CANOPY.iter().enumerate() {
+        put(&mut px, 20 + i, *c);
+    }
+    for (i, c) in ROSE.iter().enumerate() {
+        put(&mut px, 40 + i, *c);
+    }
+    px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidewake_core::stream::{PaddedSnapshot, SectionKey};
+
+    fn snap(cells: &[((i32, i32, i32), u8)]) -> PaddedSnapshot {
+        let mut blocks = Box::new([0u8; 18 * 18 * 18]);
+        for ((x, y, z), id) in cells {
+            blocks[pad_index(*x, *y, *z)] = *id;
+        }
+        PaddedSnapshot {
+            key: SectionKey { cq: 0, cr: 0, sy: 3, lod: 0 },
+            blocks,
+            realm: [0; 256],
+            version: 0,
+            edit: 0,
+        }
+    }
+
+    #[test]
+    fn meadow_turf_is_lime_and_azure_is_cyan() {
+        let px = realm_tints();
+        let meadow = &px[0..3];
+        assert!(meadow[0] > meadow[2] && meadow[1] > meadow[0], "meadow lime {meadow:?}");
+        let azure = &px[18 * 4..18 * 4 + 3];
+        assert!(azure[2] > azure[1] && azure[1] > azure[0], "azure cyan {azure:?}");
+        // Bytes of REALM_TURF[0] = (0.56, 0.80, 0.44).
+        assert!((meadow[0] as i32 - 143).abs() <= 1);
+        assert!((meadow[1] as i32 - 204).abs() <= 1);
+        assert!((meadow[2] as i32 - 112).abs() <= 1);
+    }
+
+    #[test]
+    fn shared_side_of_two_stones_is_culled_and_the_underside_remains() {
+        let s = snap(&[((0, 0, 0), id::STONE), ((1, 0, 0), id::STONE)]);
+        let data = build(&s, false);
+        assert_eq!(data.packed_opaque.idx.len(), 108, "two cells, one shared side gone");
+        assert!(data.packed_opaque.verts.iter().any(|v| v.normal_idx == 7), "taper underside");
+        assert!(data.packed_cutout.idx.is_empty());
+    }
+
+    #[test]
+    fn water_is_translucent_and_grass_is_cutout_with_sway() {
+        let water = build(&snap(&[((2, 1, 2), id::WATER)]), false);
+        assert!(water.packed_opaque.idx.is_empty());
+        assert!(!water.packed_translucent.idx.is_empty());
+        let grass = build(&snap(&[((3, 1, 3), id::GRASS)]), false);
+        assert!(!grass.packed_cutout.idx.is_empty());
+        assert!(grass.packed_cutout.verts.iter().any(|v| v.sway > 0));
+        assert_eq!(grass.packed_cutout.verts[0].mat_id & 0xff, id::GRASS as u16);
+    }
+
+    #[test]
+    fn glass_is_see_through_and_a_lantern_is_a_point_light() {
+        let glass = build(&snap(&[((1, 2, 1), id::GLASS)]), false);
+        assert!(!glass.packed_translucent.idx.is_empty());
+        assert!(glass.packed_opaque.idx.is_empty());
+        let lamp = build(&snap(&[((4, 2, 4), id::LANTERN)]), false);
+        assert_eq!(lamp.lights.len(), 1);
+        assert!((lamp.lights[0].pos_rad[3] - 11.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lod_skips_wood_pillars_and_keeps_the_island_bottom() {
+        let wood = build(&snap(&[((0, 4, 0), id::HEARTWOOD), ((0, 5, 0), id::HEARTWOOD)]), true);
+        assert!(wood.packed_opaque.idx.is_empty(), "trunks are not far pillars");
+        let island = build(&snap(&[((1, 2, 1), id::STONE), ((1, 3, 1), id::TURF)]), true);
+        assert!(island.packed_opaque.verts.iter().any(|v| v.normal_idx == 7));
+        assert!(island.packed_opaque.verts.iter().any(|v| v.normal_idx == 6));
+        let buried = island.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6 || v.normal_idx == 7).count();
+        // turf top, turf bottom hidden by stone, stone top hidden, stone bottom shown: one up, one down
+        assert_eq!(buried, 12, "internal cap between stone and turf is gone, got {buried}");
+    }
+}
