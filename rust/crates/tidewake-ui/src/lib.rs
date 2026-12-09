@@ -202,7 +202,8 @@ impl Writer<'_> {
         self.quad(x, y, w, h, uv, uv, uv, uv, col);
     }
 
-    /// A filled rounded rectangle. The corners are circle fans.
+    /// A filled rounded rectangle. Each corner is only its outer quarter-circle,
+    /// so a translucent fill does not stack on itself and bloom at the caps.
     pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, col: [f32; 4]) {
         let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
         if r < 0.5 {
@@ -212,10 +213,49 @@ impl Writer<'_> {
         self.rect(x + r, y, w - r * 2.0, h, col);
         self.rect(x, y + r, r, h - r * 2.0, col);
         self.rect(x + w - r, y + r, r, h - r * 2.0, col);
-        self.circle(x + r, y + r, r, col);
-        self.circle(x + w - r, y + r, r, col);
-        self.circle(x + r, y + h - r, r, col);
-        self.circle(x + w - r, y + h - r, r, col);
+        // Screen y grows downward: 0 is right, π/2 is down.
+        self.corner(x + r, y + r, r, std::f32::consts::PI, col);
+        self.corner(x + w - r, y + r, r, std::f32::consts::PI * 1.5, col);
+        self.corner(x + w - r, y + h - r, r, 0.0, col);
+        self.corner(x + r, y + h - r, r, std::f32::consts::FRAC_PI_2, col);
+    }
+
+    /// A quarter-circle fan. `start` is the first edge, sweeping a right angle clockwise in screen space.
+    fn corner(&mut self, cx: f32, cy: f32, r: f32, start: f32, col: [f32; 4]) {
+        let uv = 0.5 / ATLAS as f32;
+        let n = 6;
+        let sweep = std::f32::consts::FRAC_PI_2;
+        for i in 0..n {
+            let a0 = start + sweep * i as f32 / n as f32;
+            let a1 = start + sweep * (i + 1) as f32 / n as f32;
+            for p in [
+                self.clip(cx, cy),
+                self.clip(cx + a0.cos() * r, cy + a0.sin() * r),
+                self.clip(cx + a1.cos() * r, cy + a1.sin() * r),
+            ] {
+                self.verts.push(UiVert { pos: p, uv: [uv, uv], col });
+            }
+        }
+    }
+
+    /// A stroked segment, for the reticle and wayfinder ticks.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col: [f32; 4]) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        let t = thickness.max(1.0) * 0.5;
+        let px = -dy / len * t;
+        let py = dx / len * t;
+        let uv = 0.5 / ATLAS as f32;
+        let p = [
+            self.clip(x0 + px, y0 + py),
+            self.clip(x1 + px, y1 + py),
+            self.clip(x1 - px, y1 - py),
+            self.clip(x0 - px, y0 - py),
+        ];
+        for i in [0, 1, 2, 0, 2, 3] {
+            self.verts.push(UiVert { pos: p[i], uv: [uv, uv], col });
+        }
     }
 
     /// A rectangular outline of `thickness` pixels.
@@ -281,5 +321,22 @@ pub struct Button {
 impl Button {
     pub fn hit(&self, mx: f32, my: f32) -> bool {
         mx >= self.x && mx <= self.x + self.w && my >= self.y && my <= self.y + self.h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corners_do_not_redraw_a_full_disc() {
+        let mut fonts = Fonts::load();
+        let mut verts = Vec::new();
+        let mut icons = Vec::new();
+        let mut ui = Writer { fonts: &mut fonts, verts: &mut verts, icons: &mut icons, w: 200.0, h: 200.0 };
+        ui.round_rect(10.0, 10.0, 80.0, 40.0, 12.0, [1.0, 1.0, 1.0, 0.4]);
+        // 3 body rects (18 verts) + 4 quarter fans of 6 triangles (72 verts).
+        // A full disc on each corner is 12*3*4 = 144 verts and blooms where it overlaps the body.
+        assert_eq!(verts.len(), 18 + 72);
     }
 }
