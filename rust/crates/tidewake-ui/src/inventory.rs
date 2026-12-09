@@ -1,9 +1,7 @@
 //! Backpack, Tinker Bench, kiln, chest and the Path.
 //! Slot rectangles are the ones that are drawn, in the same arrangement as `inventory_ui.py`.
 
-use tidewake_core::path;
-
-use crate::screens::{draw_item, from_bottom, Screen, UiAction, UiInput, UiModel, UiSlot};
+use crate::screens::{draw_item, from_bottom, Screen, UiAction, UiInput, UiModel, UiPathNode, UiSlot};
 use crate::{Button, Writer};
 
 const SLOT_BG: [f32; 4] = [0.93, 0.91, 0.96, 1.0];
@@ -78,7 +76,7 @@ pub(crate) fn interact(model: &UiModel, input: &UiInput) -> Vec<UiAction> {
             }
         }
         Screen::Path => {
-            let (panel, nodes, detail) = path_layout(input.fw, input.fh, model.path_scroll);
+            let (panel, nodes, detail) = path_layout(input.fw, input.fh, model.path_scroll, &model.path);
             let _ = (panel, detail);
             if input.scroll.abs() > 0.05 {
                 let step = if input.scroll > 0.0 { 28.0 } else { -28.0 };
@@ -207,14 +205,14 @@ pub(crate) fn draw_chest(ui: &mut Writer, model: &UiModel, input: &UiInput) {
 }
 
 pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
-    let (panel, nodes, detail) = path_layout(input.fw, input.fh, model.path_scroll);
+    let (panel, nodes, detail) = path_layout(input.fw, input.fh, model.path_scroll, &model.path);
     veil(ui, input.fw, input.fh);
     panel_box(ui, panel);
-    let have: Vec<&str> = model.achieved.iter().map(|s| s.as_str()).collect();
+    let remembered = model.path.iter().filter(|n| n.done).count();
     ui.text(0, "The Path", panel.x + 28.0, panel.y + 36.0, 26.0, INK, false);
     ui.text(
         1,
-        &format!("{} of {} remembered with this sky", have.len(), path::NODES.len()),
+        &format!("{remembered} of {} remembered with this sky", model.path.len()),
         panel.x + 180.0,
         panel.y + 38.0,
         13.0,
@@ -222,16 +220,11 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         false,
     );
     let nodes_pos: Vec<(usize, Button)> = nodes;
-    for (i, node) in path::NODES.iter().enumerate() {
+    for (i, node) in model.path.iter().enumerate() {
         let Some(parent) = node.parent else { continue };
-        let Some(pi) = path::NODES.iter().position(|n| n.id == parent) else { continue };
-        let Some((_, a)) = nodes_pos.iter().find(|(k, _)| *k == pi) else { continue };
+        let Some((_, a)) = nodes_pos.iter().find(|(k, _)| *k == parent) else { continue };
         let Some((_, b)) = nodes_pos.iter().find(|(k, _)| *k == i) else { continue };
-        let col = if have.contains(&parent) && have.contains(&node.id) {
-            ACCENT
-        } else {
-            [0.80, 0.76, 0.84, 1.0]
-        };
+        let col = if model.path[parent].done && node.done { ACCENT } else { [0.80, 0.76, 0.84, 1.0] };
         let x0 = a.x + a.w;
         let y0 = a.y + a.h * 0.5;
         let x1 = b.x;
@@ -244,11 +237,10 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         ui.rect(mx, y1 - 1.2, (x1 - mx).max(2.0), 2.4, col);
     }
     for (i, rect) in &nodes_pos {
-        let node = path::NODES[*i];
-        let on = have.contains(&node.id);
-        let locked = node.parent.is_some_and(|p| !have.contains(&p));
+        let node = &model.path[*i];
+        let locked = node.parent.is_some_and(|p| !model.path[p].done);
         let sel = *i == model.path_sel;
-        let (bg, ink) = if on {
+        let (bg, ink) = if node.done {
             (ACCENT, WHITE)
         } else if locked {
             ([0.90, 0.88, 0.93, 1.0], [0.50, 0.46, 0.58, 1.0])
@@ -259,21 +251,21 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         if sel || rect.hit(input.cursor[0], input.cursor[1]) {
             ui.border(rect.x, rect.y, rect.w, rect.h, 2.0, ACCENT);
         }
-        ui.text(2, node.title, rect.x + rect.w * 0.5, rect.y + rect.h * 0.68, 13.0, ink, true);
+        ui.text(2, &node.title, rect.x + rect.w * 0.5, rect.y + rect.h * 0.68, 13.0, ink, true);
     }
     ui.round_rect(detail.x, detail.y, detail.w, detail.h, 12.0, [0.97, 0.95, 0.98, 1.0]);
-    let node = path::NODES.get(model.path_sel).unwrap_or(&path::NODES[0]);
-    let status = if have.contains(&node.id) {
+    let Some(node) = model.path.get(model.path_sel).or(model.path.first()) else { return };
+    let status = if node.done {
         "Remembered with this sky"
-    } else if node.parent.is_some_and(|p| !have.contains(&p)) {
+    } else if node.parent.is_some_and(|p| !model.path[p].done) {
         "Locked until you finish the step before"
     } else {
         "Not yet — here is how"
     };
-    ui.text(0, node.title, detail.x + 16.0, detail.y + 28.0, 20.0, INK, false);
+    ui.text(0, &node.title, detail.x + 16.0, detail.y + 28.0, 20.0, INK, false);
     let sw = ui.fonts.width(1, status, 12.0);
-    ui.text(1, status, detail.x + detail.w - 16.0 - sw, detail.y + 28.0, 12.0, if have.contains(&node.id) { ACCENT } else { MUTED }, false);
-    ui.text(1, node.how, detail.x + 16.0, detail.y + 58.0, 14.0, INK, false);
+    ui.text(1, status, detail.x + detail.w - 16.0 - sw, detail.y + 28.0, 12.0, if node.done { ACCENT } else { MUTED }, false);
+    ui.text(1, &node.how, detail.x + 16.0, detail.y + 58.0, 14.0, INK, false);
 }
 
 fn draw_book(ui: &mut Writer, model: &UiModel, input: &UiInput, book: Button) {
@@ -545,7 +537,7 @@ fn kiln_layout(fw: f32, fh: f32) -> Station {
     Station { panel, cells }
 }
 
-fn path_layout(fw: f32, fh: f32, scroll: f32) -> (Button, Vec<(usize, Button)>, Button) {
+fn path_layout(fw: f32, fh: f32, scroll: f32, nodes_in: &[UiPathNode]) -> (Button, Vec<(usize, Button)>, Button) {
     let pw = 1040.0_f32.min(fw - 20.0);
     let ph = 660.0_f32.min(fh - 20.0);
     let px = (fw - pw) * 0.5;
@@ -559,7 +551,7 @@ fn path_layout(fw: f32, fh: f32, scroll: f32) -> (Button, Vec<(usize, Button)>, 
     let oy = panel.y + 78.0 - scroll;
     let floor = panel.y + ph - 148.0;
     let mut nodes = Vec::new();
-    for (i, node) in path::NODES.iter().enumerate() {
+    for (i, node) in nodes_in.iter().enumerate() {
         let x = ox + node.col as f32 * (nw + gap_x);
         let y = oy + node.row as f32 * (nh + gap_y);
         if y >= panel.y + 64.0 && y + nh < floor && x + nw < panel.x + pw - 8.0 {

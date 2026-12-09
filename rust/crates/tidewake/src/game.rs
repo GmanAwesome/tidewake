@@ -23,7 +23,7 @@ use tidewake_core::settings::Settings;
 use winit::window::Window;
 
 use tidewake_render::{RenderWorld, SectionKey};
-use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput, UiModel, UiSlot};
+use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput, UiModel, UiPathNode, UiSlot};
 
 use crate::music::{self, Theme};
 use crate::pool;
@@ -194,21 +194,6 @@ impl Keys {
         }
     }
 }
-
-fn world_screen(screen: Screen) -> bool {
-    matches!(
-        screen,
-        Screen::Play
-            | Screen::Pause
-            | Screen::Journal
-            | Screen::Backpack
-            | Screen::Kiln
-            | Screen::Chest
-            | Screen::Path
-            | Screen::Loading
-    )
-}
-
 
 #[derive(Clone, Copy)]
 pub(crate) enum Panel {
@@ -457,7 +442,7 @@ impl Game {
 
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
         self.toast_left = (self.toast_left - dt).max(0.0);
-        let playing = world_screen(self.screen);
+        let playing = self.screen.is_world();
         let dusk = tide::dusk_amount(tide::phase_of(self.time)) > 0.55;
         let theme = if !playing {
             Theme::Title
@@ -476,7 +461,7 @@ impl Game {
             self.time += dt;
             self.cam.yaw += dt * 0.12;
             self.player.yaw = self.cam.yaw;
-        } else if !world_screen(self.screen) {
+        } else if !self.screen.is_world() {
             return;
         } else {
             self.advance_tide(dt);
@@ -1398,9 +1383,25 @@ impl Game {
             kiln_hint,
             path_sel: self.path_sel,
             path_scroll: self.path_scroll,
+            path: self.path_nodes(),
             achieved: self.save.stats.achieved.clone(),
             look_hint: self.look_hint.clone(),
         }
+    }
+
+    fn path_nodes(&self) -> Vec<UiPathNode> {
+        let nodes = tidewake_core::path::NODES;
+        nodes
+            .iter()
+            .map(|node| UiPathNode {
+                title: node.title.into(),
+                how: node.how.into(),
+                parent: node.parent.and_then(|id| nodes.iter().position(|n| n.id == id)),
+                col: node.col,
+                row: node.row,
+                done: self.save.stats.achieved.iter().any(|a| a == node.id),
+            })
+            .collect()
     }
 
     fn kiln_view(&self) -> (UiSlot, UiSlot, UiSlot, f32, f32, String) {

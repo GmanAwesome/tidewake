@@ -292,6 +292,14 @@ pub fn match_grid(grid: &[Vec<Option<u16>>]) -> Option<(u16, u16)> {
     None
 }
 
+/// First id that is not a block. The icon atlas stores these in order after the block cells.
+pub const ITEM_LO: u16 = 256;
+
+/// Highest item id in the recipe book.
+pub fn item_hi() -> u16 {
+    book().names.keys().copied().filter(|id| *id >= ITEM_LO).max().unwrap_or(ITEM_LO)
+}
+
 pub const STICK: u16 = 256;
 pub const BERRIES: u16 = 266;
 pub const WHEAT: u16 = 315;

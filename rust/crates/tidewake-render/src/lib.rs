@@ -146,7 +146,6 @@ pub struct Gpu {
     icon_bind: wgpu::BindGroup,
     _icon_tex: wgpu::Texture,
     icon_verts: Vec<icons::IconVert>,
-    pub(crate) front_verts: Vec<UiVert>,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
@@ -335,7 +334,6 @@ impl Gpu {
             icon_bind,
             _icon_tex: icon_tex,
             icon_verts: Vec::new(),
-            front_verts: Vec::new(),
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
@@ -511,8 +509,9 @@ impl Gpu {
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
+        front: &[UiVert],
     ) -> Result<(), String> {
-        self.render_inner(clear, draws, &[], &[], &[], ui, false, false).map(|_| ())
+        self.render_inner(clear, draws, &[], &[], &[], ui, front, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -521,8 +520,9 @@ impl Gpu {
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
+        front: &[UiVert],
     ) -> Result<Vec<u8>, String> {
-        self.render_inner(clear, draws, &[], &[], &[], ui, true, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, &[], &[], &[], ui, front, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
@@ -533,10 +533,11 @@ impl Gpu {
         cutout: &'a [&'a GpuMesh],
         trans: &'a [&'a GpuMesh],
         ui: &[UiVert],
+        front: &[UiVert],
         clouds: bool,
         readback: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.render_inner(clear, entities, opaque, cutout, trans, ui, readback, clouds)
+        self.render_inner(clear, entities, opaque, cutout, trans, ui, front, readback, clouds)
     }
 
     fn render_inner<'a>(
@@ -547,6 +548,7 @@ impl Gpu {
         cutout: &[&'a GpuMesh],
         trans: &[&'a GpuMesh],
         ui: &[UiVert],
+        front: &[UiVert],
         readback: bool,
         clouds: bool,
     ) -> Result<Option<Vec<u8>>, String> {
@@ -728,7 +730,6 @@ impl Gpu {
             drop(pass);
             self.icon_verts.clear();
         }
-        let front = std::mem::take(&mut self.front_verts);
         if !front.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

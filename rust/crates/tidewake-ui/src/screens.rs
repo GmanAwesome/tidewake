@@ -21,6 +21,13 @@ pub enum Screen {
     Path,
 }
 
+impl Screen {
+    /// Play, and every screen drawn over a live sky. Title, skies, new sky, and settings are not.
+    pub fn is_world(self) -> bool {
+        !matches!(self, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum UiAction {
     OpenSkies,
@@ -94,6 +101,17 @@ impl UiSlot {
         let max_uses = tidewake_core::craft::fresh_uses(id) as i32;
         Self { id, label: label.into(), count, uses: max_uses, max_uses }
     }
+}
+
+/// One step on the Path, already resolved for the open sky.
+#[derive(Clone, Debug)]
+pub struct UiPathNode {
+    pub title: String,
+    pub how: String,
+    pub parent: Option<usize>,
+    pub col: i32,
+    pub row: i32,
+    pub done: bool,
 }
 
 /// One row in the recipe book.
@@ -183,6 +201,7 @@ pub struct UiModel {
     pub kiln_hint: String,
     pub path_sel: usize,
     pub path_scroll: f32,
+    pub path: Vec<UiPathNode>,
     pub achieved: Vec<String>,
     pub look_hint: String,
 }
@@ -1065,7 +1084,7 @@ pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, cou
     };
     let cx = x + size * 0.5;
     let cy = y + size * 0.42;
-    if id > 0 && ((id as usize) < materials::N || (256..=334).contains(&id)) {
+    if id > 0 && ((id as usize) < materials::N || (craft::ITEM_LO..=craft::item_hi()).contains(&id)) {
         ui.spots.push(IconSpot { id: id as u32, x, y, w: size, h: size });
     } else if craft::food_of(id) > 0 {
         ui.circle(cx, cy, size * 0.32, col);
@@ -1361,6 +1380,22 @@ mod tests {
             let py = (title[0].y + 12.0) as f64 * scale;
             assert!(title[0].hit(to_logical(px, scale), to_logical(py, scale)));
         }
+    }
+
+    #[test]
+    fn play_and_its_overlays_are_the_world() {
+        assert!(Screen::Play.is_world());
+        assert!(Screen::Pause.is_world());
+        assert!(Screen::Journal.is_world());
+        assert!(Screen::Backpack.is_world());
+        assert!(Screen::Kiln.is_world());
+        assert!(Screen::Chest.is_world());
+        assert!(Screen::Path.is_world());
+        assert!(Screen::Loading.is_world());
+        assert!(!Screen::Title.is_world());
+        assert!(!Screen::Skies.is_world());
+        assert!(!Screen::NewSky.is_world());
+        assert!(!Screen::Settings.is_world());
     }
 
     #[test]

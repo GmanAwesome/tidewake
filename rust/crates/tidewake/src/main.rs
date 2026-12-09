@@ -22,7 +22,7 @@ use tidewake_core::tide;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
@@ -259,16 +259,6 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(game) = self.game.as_ref() {
-                    let lim = game.prefs.fps_limit;
-                    if lim > 0 {
-                        let frame = 1.0 / lim as f32;
-                        let elapsed = self.last_draw.elapsed().as_secs_f32();
-                        if elapsed + 0.001 < frame {
-                            std::thread::sleep(std::time::Duration::from_secs_f32(frame - elapsed));
-                        }
-                    }
-                }
                 self.last_draw = Instant::now();
                 let (pixels, shown_fps, gen_ms, cam_y, fps_n, quit) = {
                     let Some(game) = self.game.as_mut() else { return };
@@ -369,7 +359,6 @@ impl ApplicationHandler for App {
                 }
                 let (lw, lh) = game::logical_size(&window);
                 let (ui, front, icons) = self.game.as_mut().unwrap().ui(lw, lh);
-                self.gpu.as_mut().unwrap().set_front(&front);
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
                 let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;
@@ -412,7 +401,7 @@ impl ApplicationHandler for App {
                 let shot = std::env::var("TIDEWAKE_SHOT").ok();
                 let take = shot.is_some() && self.frame_limit.is_some_and(|lim| self.frames + 1 >= lim);
                 let rendered = if take {
-                    match world.frame_rgba(cam, vp, inv_vp, &ui, clear) {
+                    match world.frame_rgba(cam, vp, inv_vp, &ui, &front, clear) {
                         Ok(px) => {
                             let size = window.inner_size();
                             if let Err(err) = write_ppm(shot.as_deref().unwrap_or("shot.ppm"), size.width, size.height, &px) {
@@ -425,9 +414,9 @@ impl ApplicationHandler for App {
                         Err(err) => Err(err),
                     }
                 } else if playing {
-                    world.frame(cam, vp, inv_vp, &ui, clear)
+                    world.frame(cam, vp, inv_vp, &ui, &front, clear)
                 } else {
-                    world.frame_ui(&ui, clear)
+                    world.frame_ui(&ui, &front, clear)
                 };
                 if let Err(err) = rendered {
                     log::error!("render failed: {err}");
@@ -446,6 +435,13 @@ impl ApplicationHandler for App {
                     ));
                 }
                 self.frames = self.frames.saturating_add(1);
+                if let Some(game) = self.game.as_ref() {
+                    if let Some(pace) = frame_pace(game) {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_draw + pace));
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::Poll);
+                    }
+                }
                 if self.frame_limit.is_some_and(|lim| self.frames >= lim) {
                     log::info!(
                         "drew {} frame(s) at {:.0} fps, {} chunks, {} tris, {} ui, last gen {:.1} ms, cam y {:.1} (layer {:.0})",
@@ -486,6 +482,16 @@ impl ApplicationHandler for App {
             window.request_redraw();
         }
     }
+}
+
+/// How long to wait before the next redraw. Menus stay at 60 when VSync and the limit are both off.
+fn frame_pace(game: &Game) -> Option<std::time::Duration> {
+    let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.screen.is_world() {
+        60
+    } else {
+        game.prefs.fps_limit
+    };
+    (lim > 0).then(|| std::time::Duration::from_secs_f32(1.0 / lim as f32))
 }
 
 fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
