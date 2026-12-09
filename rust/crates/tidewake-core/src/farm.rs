@@ -54,6 +54,46 @@ pub fn is_crop(mat: u8) -> bool {
     crop(mat).is_some()
 }
 
+/// Still water within two cells, on this level or the one below. Matches `farming.hydrated`.
+pub fn hydrated<W: crate::player::Cells + ?Sized>(world: &W, q: i64, r: i64, y: i32) -> bool {
+    use crate::hex::hex_distance;
+    use crate::materials::id;
+    for dq in -2..=2 {
+        for dr in -2..=2 {
+            if hex_distance(0, 0, dq, dr) > 2 {
+                continue;
+            }
+            for dy in [0, -1] {
+                if world.get(q + dq, r + dr, y + dy) == id::WATER {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Python's random yield. `roll` is 0..1. Ripe plants give produce and a seed.
+pub fn harvest_roll(mat: u8, meta: u8, roll: f32) -> Vec<(u16, u16)> {
+    let Some((produce, _fixed, seed)) = crop(mat) else { return Vec::new() };
+    let roll = roll.clamp(0.0, 0.999);
+    let (lo, hi) = match produce {
+        WHEAT => (1u16, 2u16),
+        crate::craft::BERRIES => (2, 4),
+        _ => (1, 2),
+    };
+    if meta >= STAGES - 1 {
+        let span = (hi - lo + 1) as f32;
+        let n = lo + (roll * span) as u16;
+        let seeds = 1 + ((roll * 7.0).fract() * 2.0) as u16;
+        vec![(produce, n.min(hi)), (seed, seeds.clamp(1, 2))]
+    } else if roll < 0.5 {
+        vec![(seed, 1)]
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

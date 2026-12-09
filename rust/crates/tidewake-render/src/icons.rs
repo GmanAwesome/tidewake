@@ -18,7 +18,7 @@ pub fn pipeline(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Textur
     let pixels = rgba();
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("icon-atlas"),
-        size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: ATLAS_W, height: ATLAS_H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -29,8 +29,8 @@ pub fn pipeline(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::Textur
     queue.write_texture(
         wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         &pixels,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(ATLAS * 4), rows_per_image: Some(ATLAS) },
-        wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(ATLAS_W * 4), rows_per_image: Some(ATLAS_H) },
+        wgpu::Extent3d { width: ATLAS_W, height: ATLAS_H, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     let samp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -128,34 +128,50 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
 "#;
 use tidewake_core::materials::{self, KIND_DECO, KIND_GLASS, KIND_WATER};
 
-pub const ATLAS: u32 = 1024;
+pub const COLS: u32 = 16;
+/// Wide enough for one row of cells. Item ids continue down the atlas, so it is taller than it is wide.
+pub const ATLAS_W: u32 = COLS * CELL;
+/// 22 rows: block ids and items through `craft::item_hi` (row 20) with one spare.
+pub const ATLAS_H: u32 = 22 * CELL;
 pub const CELL: u32 = 64;
+/// Non-block items from `craft::ITEM_LO`, each a 64×64 RGBA cell, in id order.
+const ITEM_ICONS: &[u8] = include_bytes!("item_icons.bin");
 
 pub fn rgba() -> Vec<u8> {
-    let mut img = vec![0u8; (ATLAS * ATLAS * 4) as usize];
+    let mut img = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
     let n = materials::N.min(256);
     for id in 1..n {
         let cell = raster(id as u8);
         blit(&mut img, id as u32, &cell);
     }
+    let lo = tidewake_core::craft::ITEM_LO as u32;
+    let hi = tidewake_core::craft::item_hi() as u32;
+    let stride = (CELL * CELL * 4) as usize;
+    for id in lo..=hi {
+        let start = (id as usize - lo as usize) * stride;
+        if start + stride <= ITEM_ICONS.len() {
+            blit(&mut img, id, &ITEM_ICONS[start..start + stride]);
+        }
+    }
     img
 }
 
 pub fn uv_rect(slot: u32) -> [f32; 4] {
-    let id = slot.min(255);
-    let col = (id % 16) as f32;
-    let row = (id / 16) as f32;
-    let s = CELL as f32 / ATLAS as f32;
-    [col * s, row * s, (col + 1.0) * s, (row + 1.0) * s]
+    let id = slot.min(COLS * (ATLAS_H / CELL) - 1);
+    let col = (id % COLS) as f32;
+    let row = (id / COLS) as f32;
+    let su = CELL as f32 / ATLAS_W as f32;
+    let sv = CELL as f32 / ATLAS_H as f32;
+    [col * su, row * sv, (col + 1.0) * su, (row + 1.0) * sv]
 }
 
 fn blit(img: &mut [u8], id: u32, cell: &[u8]) {
-    let col = (id % 16) * CELL;
-    let row = (id / 16) * CELL;
+    let col = (id % COLS) * CELL;
+    let row = (id / COLS) * CELL;
     for y in 0..CELL {
         for x in 0..CELL {
             let s = ((y * CELL + x) * 4) as usize;
-            let d = (((row + y) * ATLAS + col + x) * 4) as usize;
+            let d = (((row + y) * ATLAS_W + col + x) * 4) as usize;
             img[d..d + 4].copy_from_slice(&cell[s..s + 4]);
         }
     }
@@ -278,17 +294,34 @@ mod tests {
         assert!(turf.1 > turf.0 && turf.1 > turf.2, "turf icon {turf:?}");
         let glass = cell_alpha(&img, id::GLASS as u32);
         assert!(glass.iter().any(|a| *a > 0 && *a < 255), "glass should be translucent, alphas {glass:?}");
-        assert_eq!(uv_rect(3)[0], 3.0 * 64.0 / 1024.0);
+        assert_eq!(uv_rect(3)[0], 3.0 * 64.0 / ATLAS_W as f32);
+        assert!((uv_rect(tidewake_core::craft::item_hi() as u32)[1]) < 1.0);
+        assert!(cell_has_ink(&img, 316), "Skywheat Loaf should have a pixel icon");
+        assert!(cell_has_ink(&img, 274), "a wooden pick should have a pixel icon");
         let module = naga::front::wgsl::parse_str(ICON_SHADER).expect("icon shader");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
             .validate(&module)
             .expect("icon shader valid");
     }
 
+    fn cell_has_ink(img: &[u8], id: u32) -> bool {
+        let col0 = (id % 16) * CELL;
+        let row0 = (id / 16) * CELL;
+        for y in 0..CELL {
+            for x in 0..CELL {
+                let i = (((row0 + y) * ATLAS_W + col0 + x) * 4) as usize;
+                if img.get(i + 3).copied().unwrap_or(0) > 10 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn sample(img: &[u8], id: u32) -> (u8, u8, u8) {
         let col = (id % 16) * CELL + CELL / 2;
         let row = (id / 16) * CELL + CELL / 2;
-        let i = ((row * ATLAS + col) * 4) as usize;
+        let i = ((row * ATLAS_W + col) * 4) as usize;
         (img[i], img[i + 1], img[i + 2])
     }
 
@@ -298,7 +331,7 @@ mod tests {
         let mut out = Vec::new();
         for y in 0..CELL {
             for x in 0..CELL {
-                let i = (((row0 + y) * ATLAS + col0 + x) * 4) as usize;
+                let i = (((row0 + y) * ATLAS_W + col0 + x) * 4) as usize;
                 if img[i + 3] > 0 {
                     out.push(img[i + 3]);
                 }

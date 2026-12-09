@@ -7,6 +7,7 @@
 
 mod figure;
 mod game;
+mod play;
 mod music;
 mod pool;
 mod sfx;
@@ -21,7 +22,7 @@ use tidewake_core::tide;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
@@ -34,12 +35,14 @@ struct App {
     game: Option<Game>,
     frames: u32,
     frame_limit: Option<u32>,
+    applied_vsync: Option<bool>,
+    last_draw: Instant,
 }
 
 impl App {
     fn new() -> Self {
         let frame_limit = std::env::var("TIDEWAKE_FRAMES").ok().and_then(|s| s.parse().ok());
-        Self { window: None, gpu: None, game: None, frames: 0, frame_limit }
+        Self { window: None, gpu: None, game: None, frames: 0, frame_limit, applied_vsync: None, last_draw: Instant::now() }
     }
 }
 
@@ -81,7 +84,7 @@ impl ApplicationHandler for App {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 window.set_cursor_visible(true);
                 if let Some(game) = self.game.as_mut() {
-                    game.grabbed = false;
+                    game.on_focus_lost();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -100,16 +103,18 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(game) = self.game.as_mut() {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                    };
                     if game.screen == Screen::Play {
-                        let dy = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => y,
-                            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
-                        };
                         if dy.abs() > 0.01 {
                             let step: i32 = if dy > 0.0 { -1 } else { 1 };
                             let n = game.save.selected as i32;
                             game.save.selected = (n + step).rem_euclid(9) as usize;
                         }
+                    } else {
+                        game.wheel += dy;
                     }
                 }
             }
@@ -128,8 +133,13 @@ impl ApplicationHandler for App {
                         } else if button == MouseButton::Right && state == ElementState::Pressed {
                             game.keys.place = true;
                         }
-                    } else if state == ElementState::Pressed {
+                    } else if button == MouseButton::Left && state == ElementState::Pressed {
                         game.clicked = true;
+                    } else if button == MouseButton::Right && state == ElementState::Pressed {
+                        game.right_clicked = true;
+                    }
+                    if button == MouseButton::Left && state == ElementState::Released {
+                        game.released = true;
                     }
                 }
             }
@@ -203,54 +213,19 @@ impl ApplicationHandler for App {
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
                         KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.try_eat(); }
-                        KeyCode::KeyJ if down && (game.screen == Screen::Play || game.screen == Screen::Pause) => {
-                            game.menu_from = game.screen;
-                            game.journal_tab = 0;
-                            game.screen = Screen::Journal;
-                        }
-                        KeyCode::Slash if down && game.screen == Screen::Play => game.command = Some(String::new()),
-                        KeyCode::KeyT if down && game.screen == Screen::Play && game.save.stats.spires >= 3 => {
-                            game.time += 180.0;
-                        }
-                        KeyCode::KeyE if down && game.screen == Screen::Play => {
-                            let _ = window.set_cursor_grab(CursorGrabMode::None);
-                            window.set_cursor_visible(true);
-                            game.grabbed = false;
-                            game.menu_from = Screen::Play;
-                            game.screen = Screen::Backpack;
-                        }
-                        KeyCode::KeyE if down && game.screen == Screen::Backpack => {
-                            game.screen = Screen::Play;
-                        }
-                        KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
-                        KeyCode::KeyG if down && game.screen == Screen::Play => {
-                            if let Some(id) = game.glimmer.next_gift() {
-                                if game.glimmer.buy(id) {
-                                    game.save.stats.gifts += 1;
-                                }
-                            }
-                        }
-                        KeyCode::Digit1 if down => game.save.selected = 0,
-                        KeyCode::Digit2 if down => game.save.selected = 1,
-                        KeyCode::Digit3 if down => game.save.selected = 2,
-                        KeyCode::Digit4 if down => game.save.selected = 3,
-                        KeyCode::Digit5 if down => game.save.selected = 4,
-                        KeyCode::Digit6 if down => game.save.selected = 5,
-                        KeyCode::Digit7 if down => game.save.selected = 6,
-                        KeyCode::Digit8 if down => game.save.selected = 7,
-                        KeyCode::Digit9 if down => game.save.selected = 8,
+                        KeyCode::Slash if down && game.screen == Screen::Play && game.command.is_none() => game.command = Some(String::new()),
+                        KeyCode::KeyF if down && game.screen == Screen::Play && game.command.is_none() => game.deposit_held(),
                         KeyCode::Escape if down => {
                             if game.command.is_some() {
                                 game.command = None;
                                 return;
                             }
-                            if game.screen == Screen::Journal || game.screen == Screen::Backpack || game.screen == Screen::Settings && game.menu_from == Screen::Pause {
-                                game.screen = game.menu_from;
-                                return;
-                            }
-                            if game.panel.is_some() {
-                                game.panel = None;
+                            if game.container_open() || game.screen == Screen::Journal || game.screen == Screen::Settings && game.menu_from == Screen::Pause {
+                                if game.container_open() {
+                                    game.close_container();
+                                } else {
+                                    game.screen = game.menu_from;
+                                }
                                 return;
                             }
                             if game.screen == Screen::Play {
@@ -277,11 +252,14 @@ impl ApplicationHandler for App {
                                 game.load_err = None;
                             }
                         }
-                        _ => {}
+                        _ => {
+                            game.handle_key(code, down);
+                        }
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.last_draw = Instant::now();
                 let (pixels, shown_fps, gen_ms, cam_y, fps_n, quit) = {
                     let Some(game) = self.game.as_mut() else { return };
                     let Some(world) = self.gpu.as_mut() else { return };
@@ -295,6 +273,24 @@ impl ApplicationHandler for App {
                 if quit {
                     event_loop.exit();
                     return;
+                }
+                let release = self.game.as_ref().is_some_and(|g| g.wants_cursor);
+                if release {
+                    let _ = window.set_cursor_grab(CursorGrabMode::None);
+                    window.set_cursor_visible(true);
+                    if let Some(game) = self.game.as_mut() {
+                        game.grabbed = false;
+                        game.wants_cursor = false;
+                    }
+                }
+                let vsync = self.game.as_ref().map(|g| g.prefs.vsync);
+                if let Some(on) = vsync {
+                    if self.applied_vsync != Some(on) {
+                        if let Some(gpu) = self.gpu.as_mut() {
+                            gpu.set_vsync(on);
+                        }
+                        self.applied_vsync = Some(on);
+                    }
                 }
                 if let Some(px) = pixels {
                     if let Some(gpu) = self.gpu.as_ref() {
@@ -362,7 +358,7 @@ impl ApplicationHandler for App {
                     dynamic.idx.extend(cpu.idx.into_iter().map(|i| i + base));
                 }
                 let (lw, lh) = game::logical_size(&window);
-                let (ui, icons) = self.game.as_mut().unwrap().ui(lw, lh);
+                let (ui, front, icons) = self.game.as_mut().unwrap().ui(lw, lh);
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
                 let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;
@@ -411,7 +407,7 @@ impl ApplicationHandler for App {
                 let shot = std::env::var("TIDEWAKE_SHOT").ok();
                 let take = shot.is_some() && self.frame_limit.is_some_and(|lim| self.frames + 1 >= lim);
                 let rendered = if take {
-                    match world.frame_rgba(cam, vp, inv_vp, &ui, clear) {
+                    match world.frame_rgba(cam, vp, inv_vp, &ui, &front, clear) {
                         Ok(px) => {
                             let size = window.inner_size();
                             if let Err(err) = write_ppm(shot.as_deref().unwrap_or("shot.ppm"), size.width, size.height, &px) {
@@ -424,9 +420,9 @@ impl ApplicationHandler for App {
                         Err(err) => Err(err),
                     }
                 } else if playing {
-                    world.frame(cam, vp, inv_vp, &ui, clear)
+                    world.frame(cam, vp, inv_vp, &ui, &front, clear)
                 } else {
-                    world.frame_ui(&ui, clear)
+                    world.frame_ui(&ui, &front, clear)
                 };
                 if let Err(err) = rendered {
                     log::error!("render failed: {err}");
@@ -445,6 +441,13 @@ impl ApplicationHandler for App {
                     ));
                 }
                 self.frames = self.frames.saturating_add(1);
+                if let Some(game) = self.game.as_ref() {
+                    if let Some(pace) = frame_pace(game) {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_draw + pace));
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::Poll);
+                    }
+                }
                 if self.frame_limit.is_some_and(|lim| self.frames >= lim) {
                     log::info!(
                         "drew {} frame(s) at {:.0} fps, {} chunks, {} tris, {} ui, last gen {:.1} ms, cam y {:.1} (layer {:.0})",
@@ -485,6 +488,16 @@ impl ApplicationHandler for App {
             window.request_redraw();
         }
     }
+}
+
+/// How long to wait before the next redraw. Menus stay at 60 when VSync and the limit are both off.
+fn frame_pace(game: &Game) -> Option<std::time::Duration> {
+    let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.screen.is_world() {
+        60
+    } else {
+        game.prefs.fps_limit
+    };
+    (lim > 0).then(|| std::time::Duration::from_secs_f32(1.0 / lim as f32))
 }
 
 fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {

@@ -3,9 +3,12 @@
 //!
 //! This crate does not use wgpu. `present` turns a `UiInput` into a `UiFrame`.
 
+mod inventory;
 mod screens;
 
-pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
+pub use inventory::book_page_rows;
+
+pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiPathNode, UiRecipe, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
 pub struct PlayerView {
@@ -158,6 +161,8 @@ pub struct Writer<'a> {
     pub icons: &'a mut Vec<UiVert>,
     /// Block icons the renderer paints from the isometric atlas.
     pub spots: &'a mut Vec<IconSpot>,
+    /// Counts and durability, drawn after the icon atlas so they sit on top of the pictures.
+    pub front: &'a mut Vec<crate::UiVert>,
     pub w: f32,
     pub h: f32,
 }
@@ -283,7 +288,20 @@ impl Writer<'_> {
         }
     }
 
-    pub fn text(&mut self, which: u8, text: &str, mut x: f32, y: f32, px: f32, col: [f32; 4], center: bool) {
+    pub fn text_front(&mut self, which: u8, text: &str, x: f32, y: f32, px: f32, col: [f32; 4], center: bool) {
+        self.write_text(which, text, x, y, px, col, center, true);
+    }
+
+    pub fn rect_front(&mut self, x: f32, y: f32, w: f32, h: f32, col: [f32; 4]) {
+        let uv = 0.5 / ATLAS as f32;
+        self.quad_into(x, y, w, h, uv, uv, uv, uv, col, true);
+    }
+
+    pub fn text(&mut self, which: u8, text: &str, x: f32, y: f32, px: f32, col: [f32; 4], center: bool) {
+        self.write_text(which, text, x, y, px, col, center, false);
+    }
+
+    fn write_text(&mut self, which: u8, text: &str, mut x: f32, y: f32, px: f32, col: [f32; 4], center: bool, front: bool) {
         if center {
             x -= self.fonts.width(which, text, px) * 0.5;
         }
@@ -291,13 +309,17 @@ impl Writer<'_> {
             let g = self.fonts.glyph(which, ch, px);
             let gy = y - g.ymin - g.h;
             if g.w > 0.0 && g.h > 0.0 {
-                self.quad(x, gy, g.w, g.h, g.u0, g.v0, g.u1, g.v1, col);
+                self.quad_into(x, gy, g.w, g.h, g.u0, g.v0, g.u1, g.v1, col, front);
             }
             x += g.advance;
         }
     }
 
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32, col: [f32; 4]) {
+        self.quad_into(x, y, w, h, u0, v0, u1, v1, col, false);
+    }
+
+    fn quad_into(&mut self, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32, col: [f32; 4], front: bool) {
         let p = [
             self.clip(x, y),
             self.clip(x + w, y),
@@ -306,8 +328,9 @@ impl Writer<'_> {
         ];
         let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
         let idx = [0, 1, 2, 0, 2, 3];
+        let dest = if front { &mut *self.front } else { &mut *self.verts };
         for i in idx {
-            self.verts.push(UiVert { pos: p[i], uv: uv[i], col });
+            dest.push(UiVert { pos: p[i], uv: uv[i], col });
         }
     }
 }
@@ -336,7 +359,8 @@ mod tests {
         let mut verts = Vec::new();
         let mut icons = Vec::new();
         let mut spots = Vec::new();
-        let mut ui = Writer { fonts: &mut fonts, verts: &mut verts, icons: &mut icons, spots: &mut spots, w: 200.0, h: 200.0 };
+        let mut front = Vec::new();
+        let mut ui = Writer { fonts: &mut fonts, verts: &mut verts, icons: &mut icons, spots: &mut spots, front: &mut front, w: 200.0, h: 200.0 };
         ui.round_rect(10.0, 10.0, 80.0, 40.0, 12.0, [1.0, 1.0, 1.0, 0.4]);
         // 3 body rects (18 verts) + 4 quarter fans of 6 triangles (72 verts).
         // A full disc on each corner is 12*3*4 = 144 verts and blooms where it overlaps the body.

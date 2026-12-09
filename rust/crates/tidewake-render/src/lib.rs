@@ -484,6 +484,14 @@ impl Gpu {
         self.config.width as f32 / self.config.height.max(1) as f32
     }
 
+    pub fn set_vsync(&mut self, on: bool) {
+        let mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -577,9 +585,10 @@ impl Gpu {
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
+        front: &[UiVert],
     ) -> Result<(), String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, none, none, none, ui, false, false).map(|_| ())
+        self.render_inner(clear, draws, none, none, none, ui, front, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -588,9 +597,10 @@ impl Gpu {
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
+        front: &[UiVert],
     ) -> Result<Vec<u8>, String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, none, none, none, ui, true, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
@@ -601,10 +611,11 @@ impl Gpu {
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
         ui: &[UiVert],
+        front: &[UiVert],
         clouds: bool,
         readback: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.render_inner(clear, entities, opaque, cutout, trans, ui, readback, clouds)
+        self.render_inner(clear, entities, opaque, cutout, trans, ui, front, readback, clouds)
     }
 
     fn render_inner<'a>(
@@ -615,6 +626,7 @@ impl Gpu {
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
         ui: &[UiVert],
+        front: &[UiVert],
         readback: bool,
         clouds: bool,
     ) -> Result<Option<Vec<u8>>, String> {
@@ -747,6 +759,29 @@ impl Gpu {
             pass.set_pipeline(&self.pack.trans);
             draw_packed(&mut pass, &self.pack_bind, self.sect_align, trans);
         }
+        if !ui.is_empty() {
+            use wgpu::util::DeviceExt;
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ui"),
+                contents: bytemuck::cast_slice(ui),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.ui_pipeline);
+            pass.set_bind_group(0, &self.ui_bind, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..ui.len() as u32, 0..1);
+        }
         if !self.icon_verts.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -773,15 +808,15 @@ impl Gpu {
             drop(pass);
             self.icon_verts.clear();
         }
-        if !ui.is_empty() {
+        if !front.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ui"),
-                contents: bytemuck::cast_slice(ui),
+                label: Some("ui-front"),
+                contents: bytemuck::cast_slice(&front),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui"),
+                label: Some("ui-front"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -794,7 +829,7 @@ impl Gpu {
             pass.set_pipeline(&self.ui_pipeline);
             pass.set_bind_group(0, &self.ui_bind, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
-            pass.draw(0..ui.len() as u32, 0..1);
+            pass.draw(0..front.len() as u32, 0..1);
         }
         let read = if let Some(tex) = shot.as_ref() {
             Some(copy_color(&self.device, &mut encoder, tex, self.config.width, self.config.height))

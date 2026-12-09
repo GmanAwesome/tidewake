@@ -119,6 +119,10 @@ impl RenderWorld {
         &self.gpu
     }
 
+    pub fn set_vsync(&mut self, on: bool) {
+        self.gpu.set_vsync(on);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.gpu.resize(width, height);
     }
@@ -222,22 +226,22 @@ impl RenderWorld {
         n
     }
 
-    pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
+    pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
         self.prepare(cam, vp, inv_vp);
-        self.draw(cam, vp, ui, clear, false).map(|_| ())
+        self.draw(cam, vp, ui, front, clear, false).map(|_| ())
     }
 
     /// Menus that hide the sky (the loading screen) still draw the UI.
-    pub fn frame_ui(&mut self, ui: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
-        self.gpu.render(clear, std::iter::empty(), ui)
+    pub fn frame_ui(&mut self, ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
+        self.gpu.render(clear, std::iter::empty(), ui, front)
     }
 
-    pub fn frame_rgba(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {
+    pub fn frame_rgba(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {
         self.prepare(cam, vp, inv_vp);
-        self.draw(cam, vp, ui, clear, true)?.ok_or_else(|| "no pixels".into())
+        self.draw(cam, vp, ui, front, clear, true)?.ok_or_else(|| "no pixels".into())
     }
 
-    fn draw(&mut self, _cam: [f32; 3], _vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color, readback: bool) -> Result<Option<Vec<u8>>, String> {
+    fn draw(&mut self, _cam: [f32; 3], _vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color, readback: bool) -> Result<Option<Vec<u8>>, String> {
         let clouds = self.clouds;
         let mut opaque = Vec::new();
         let mut cutout = Vec::new();
@@ -258,7 +262,7 @@ impl RenderWorld {
             }
         }
         let ents: Vec<&GpuMesh> = self.entities.iter().collect();
-        self.gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, clouds, readback)
+        self.gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, front, clouds, readback)
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {

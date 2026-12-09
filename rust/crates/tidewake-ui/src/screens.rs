@@ -16,6 +16,16 @@ pub enum Screen {
     Pause,
     Journal,
     Backpack,
+    Kiln,
+    Chest,
+    Path,
+}
+
+impl Screen {
+    /// Play, and every screen drawn over a live sky. Title, skies, new sky, and settings are not.
+    pub fn is_world(self) -> bool {
+        !matches!(self, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +70,16 @@ pub enum UiAction {
     PrefSet(u8, i32),
     GrabPref(u8),
     CraftPocket,
+    /// `kind`: 0 hotbar, 1 bag, 2 craft grid, 3 output, 4 chest, 5 kiln.
+    SlotPress { kind: u8, index: u16, right: bool, shift: bool },
+    SlotRelease { kind: u8, index: u16 },
+    RecipeClick(u16),
+    BookScroll(i32),
+    CloseContainer,
+    OpenPath,
+    PathPick(usize),
+    PathScroll(f32),
+    DropCursor,
 }
 
 /// One hotbar or backpack cell. An empty label means the slot is empty.
@@ -68,6 +88,41 @@ pub struct UiSlot {
     pub id: u16,
     pub label: String,
     pub count: i32,
+    pub uses: i32,
+    pub max_uses: i32,
+}
+
+impl UiSlot {
+    pub fn empty() -> Self {
+        Self { id: 0, label: String::new(), count: 0, uses: 0, max_uses: 0 }
+    }
+
+    pub fn of(id: u16, label: impl Into<String>, count: i32) -> Self {
+        let max_uses = tidewake_core::craft::fresh_uses(id) as i32;
+        Self { id, label: label.into(), count, uses: max_uses, max_uses }
+    }
+}
+
+/// One step on the Path, already resolved for the open sky.
+#[derive(Clone, Debug)]
+pub struct UiPathNode {
+    pub title: String,
+    pub how: String,
+    pub parent: Option<usize>,
+    pub col: i32,
+    pub row: i32,
+    pub done: bool,
+}
+
+/// One row in the recipe book.
+#[derive(Clone, Debug)]
+pub struct UiRecipe {
+    pub index: u16,
+    pub result: u16,
+    pub count: u16,
+    pub title: String,
+    pub needs: String,
+    pub ready: bool,
 }
 
 /// A mark on the wayfinder. `rel` is degrees, -180..180, with 0 straight ahead.
@@ -128,6 +183,27 @@ pub struct UiModel {
     pub toast_title: String,
     pub toast_sub: String,
     pub toast_left: f32,
+    pub bag: Vec<UiSlot>,
+    pub held: Option<UiSlot>,
+    pub grid: Vec<UiSlot>,
+    /// 2 for the backpack, 3 for a Tinker Bench.
+    pub craft_n: u8,
+    pub output: UiSlot,
+    pub recipes: Vec<UiRecipe>,
+    pub recipe_scroll: i32,
+    pub chest: Vec<UiSlot>,
+    pub kiln_in: UiSlot,
+    pub kiln_fuel: UiSlot,
+    pub kiln_out: UiSlot,
+    /// 0..1 flame, and 0..1 smelt progress.
+    pub kiln_burn: f32,
+    pub kiln_prog: f32,
+    pub kiln_hint: String,
+    pub path_sel: usize,
+    pub path_scroll: f32,
+    pub path: Vec<UiPathNode>,
+    pub achieved: Vec<String>,
+    pub look_hint: String,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -237,6 +313,8 @@ pub struct IconSpot {
 pub struct UiFrame {
     pub font_verts: Vec<crate::UiVert>,
     pub icon_verts: Vec<crate::UiVert>,
+    /// Stack counts, drawn after item icons.
+    pub front_verts: Vec<crate::UiVert>,
     /// Block ids the shell passes to `RenderWorld::draw_icon`.
     pub icons: Vec<IconSpot>,
     pub actions: Vec<UiAction>,
@@ -252,9 +330,26 @@ const LOAD_LINES: [&str; 5] = [
     "Polishing crystals",
 ];
 
+pub fn interface_scale(choice: i32, fw: f32, fh: f32) -> f32 {
+    match choice {
+        1 => 0.8,
+        2 => 1.0,
+        3 => 1.25,
+        4 => 1.5,
+        _ => (fw / 1280.0).min(fh / 720.0).clamp(0.7, 2.5),
+    }
+}
+
 pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
+    let scale = interface_scale(model.prefs.ui_scale, input.fw, input.fh);
+    let mut input = input.clone();
+    input.fw /= scale;
+    input.fh /= scale;
+    input.cursor[0] /= scale;
+    input.cursor[1] /= scale;
     let mut font_verts = Vec::new();
     let mut icon_verts = Vec::new();
+    let mut front_verts = Vec::new();
     let mut icons = Vec::new();
     let fw = input.fw;
     let fh = input.fh;
@@ -264,15 +359,17 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
             verts: &mut font_verts,
             icons: &mut icon_verts,
             spots: &mut icons,
+            front: &mut front_verts,
             w: fw,
             h: fh,
         };
-        draw(&mut ui, model, input);
+        draw(&mut ui, model, &input);
     }
     let mut actions = Vec::new();
     if input.left_pressed {
         actions.extend(hit(model, input.cursor[0], input.cursor[1], fw, fh));
     }
+    actions.extend(crate::inventory::interact(model, &input));
     let typing = model.screen == Screen::NewSky || model.modal == 1;
     if typing {
         if !input.text.is_empty() {
@@ -333,9 +430,16 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
         actions.push(UiAction::PrefSet(2, value));
     }
     let menu = !matches!(model.screen, Screen::Play | Screen::Loading);
+    for icon in &mut icons {
+        icon.x *= scale;
+        icon.y *= scale;
+        icon.w *= scale;
+        icon.h *= scale;
+    }
     UiFrame {
         font_verts,
         icon_verts,
+        front_verts,
         icons,
         actions,
         captures_keyboard: model.screen == Screen::NewSky || model.modal == 1 || model.command.is_some(),
@@ -384,7 +488,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             for (i, (label, b)) in labels.iter().zip(title_buttons(fw, fh)).enumerate() {
                 pill(ui, b, label, i == 0, input);
             }
-            ui.text(1, "The clouds remember everything.", cx, from_bottom(fh, 20.0 * s, 0.0), 14.0 * s, [1.0, 1.0, 1.0, 0.86], true);
+            ui.text(1, "The clouds remember everything.", cx, from_bottom(fh, 36.0 * s, 0.0), 14.0 * s, [1.0, 1.0, 1.0, 0.86], true);
             ui.text(2, "Tidewake 2.1", 16.0, from_bottom(fh, 8.0, 0.0), 13.0, [1.0, 1.0, 1.0, 0.72], false);
         }
         Screen::Skies => {
@@ -527,32 +631,10 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             }
             pill(ui, journal_close(fw, fh), "Close", true, input);
         }
-        Screen::Backpack => {
-            ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.35]);
-            let pw = 640.0_f32.min(fw - 40.0);
-            let ph = 420.0_f32.min(fh - 40.0);
-            let panel = Button { x: (fw - pw) * 0.5, y: (fh - ph) * 0.5, w: pw, h: ph };
-            paper_panel(ui, panel);
-            ui.text(0, "Backpack", panel.x + 26.0, panel.y + 42.0, 26.0, ink, false);
-            ui.text(1, "Craft on the grid. Right-click uses or places. 1-9 picks a slot.", panel.x + 26.0, panel.y + 70.0, 13.0, muted, false);
-            for i in 0..9 {
-                let x = panel.x + 26.0 + (i % 9) as f32 * 64.0;
-                let y = panel.y + 100.0;
-                let on = i == model.selected;
-                ui.round_rect(x, y, 56.0, 56.0, 6.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [1.0, 1.0, 1.0, 0.7] });
-                if let Some(slot) = model.hotbar.get(i) {
-                    if slot.count > 0 && slot.id != 0 {
-                        draw_item(ui, x + 8.0, y + 8.0, 40.0, slot.id, slot.count);
-                    }
-                }
-                ui.text(1, &format!("{}", i + 1), x + 6.0, y + 16.0, 10.0, muted, false);
-            }
-            ui.text(2, "Pocket craft", panel.x + 26.0, panel.y + 190.0, 14.0, ink, false);
-            ui.text(1, "The first four slots are the 2x2 pocket. Heartwood in the first slot becomes Planks.", panel.x + 26.0, panel.y + 214.0, 13.0, muted, false);
-            let craft = Button { x: panel.x + 26.0, y: panel.y + 236.0, w: 180.0, h: 38.0 };
-            pill(ui, craft, "Craft", true, input);
-            pill(ui, backpack_close(fw, fh), "Close", true, input);
-        }
+        Screen::Backpack => crate::inventory::draw_pack(ui, model, input),
+        Screen::Kiln => crate::inventory::draw_kiln(ui, model, input),
+        Screen::Chest => crate::inventory::draw_chest(ui, model, input),
+        Screen::Path => crate::inventory::draw_path(ui, model, input),
         Screen::Loading => {
             ui.rect(0.0, 0.0, fw, fh, [0.95, 0.88, 0.86, 1.0]);
             ui.rect(0.0, 0.0, fw, fh * 0.5, [0.84, 0.82, 0.95, 0.55]);
@@ -661,8 +743,8 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                     let [x, y, z] = model.eye;
                     ui.text(1, &format!("{}  {:.0} fps  {:.0}, {:.0}, {:.0}  layer {:.0}", model.version, model.shown_fps, x, y, z, y / 0.85), 14.0, 78.0, 13.0, white, false);
                 }
-                if let Some(line) = model.panel.as_deref() {
-                    ui.text(2, line, fw * 0.5, fh * 0.5 - 48.0, 14.0, [1.0, 0.95, 0.75, 1.0], true);
+                if !model.look_hint.is_empty() {
+                    ui.text(2, &model.look_hint, fw * 0.5, fh * 0.5 - 64.0, 13.0, [1.0, 0.92, 0.8, 1.0], true);
                 }
                 if let Some(biting) = model.biting {
                     ui.text(2, if biting { "A bite!  Right-click to reel" } else { "Waiting…  the bobber will dip" }, fw * 0.5, fh * 0.5 - 48.0, 14.0, white, true);
@@ -781,7 +863,7 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
             } else if b[1].hit(mx, my) {
                 out.push(UiAction::OpenJournal { tab: 0 });
             } else if b[2].hit(mx, my) {
-                out.push(UiAction::OpenJournal { tab: 3 });
+                out.push(UiAction::OpenPath);
             } else if b[3].hit(mx, my) {
                 out.push(UiAction::OpenSettings);
             } else if b[4].hit(mx, my) {
@@ -799,18 +881,7 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
                 out.push(UiAction::CloseMenu);
             }
         }
-        Screen::Backpack => {
-            let pw = 640.0_f32.min(fw - 40.0);
-            let ph = 420.0_f32.min(fh - 40.0);
-            let px = (fw - pw) * 0.5;
-            let py = (fh - ph) * 0.5;
-            let craft = Button { x: px + 26.0, y: py + 236.0, w: 180.0, h: 38.0 };
-            if craft.hit(mx, my) {
-                out.push(UiAction::CraftPocket);
-            } else if backpack_close(fw, fh).hit(mx, my) {
-                out.push(UiAction::CloseBackpack);
-            }
-        }
+        Screen::Backpack | Screen::Kiln | Screen::Chest | Screen::Path => {}
         _ => {}
     }
     out
@@ -895,8 +966,9 @@ fn hit_sky_modal(mx: f32, my: f32, fw: f32, fh: f32, modal: u8) -> Vec<UiAction>
     out
 }
 
-pub fn ui_scale(fw: f32, fh: f32) -> f32 {
-    (fw / 1280.0).min(fh / 720.0).clamp(0.7, 2.5)
+pub fn ui_scale(_fw: f32, _fh: f32) -> f32 {
+    // `present` already sizes the layout viewport with `interface_scale`.
+    1.0
 }
 
 pub fn title_buttons(fw: f32, fh: f32) -> [Button; 5] {
@@ -906,7 +978,8 @@ pub fn title_buttons(fw: f32, fh: f32) -> [Button; 5] {
     let gap = 54.0 * s;
     let x = (fw - bw) * 0.5;
     // Keep Leave above the tagline. The tagline sits ~20px up and its glyphs rise another ~16.
-    let min_leave = 50.0 * s;
+    // The tagline baseline sits 36px up; its glyphs rise about 16 and descend a little.
+    let min_leave = 72.0 * s;
     let mut y0 = fh * 0.34;
     if y0 - 4.0 * gap < min_leave {
         y0 = min_leave + 4.0 * gap;
@@ -992,7 +1065,7 @@ fn pill(ui: &mut Writer, b: Button, label: &str, primary: bool, input: &UiInput)
     ui.text(2, label, b.x + b.w * 0.5, b.y + lift + b.h * 0.68, 14.0, ink, true);
 }
 
-fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
+pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
     use tidewake_core::craft;
     use tidewake_core::materials;
     let col = if (id as usize) < materials::N {
@@ -1011,7 +1084,7 @@ fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
     };
     let cx = x + size * 0.5;
     let cy = y + size * 0.42;
-    if id > 0 && (id as usize) < materials::N {
+    if id > 0 && ((id as usize) < materials::N || (craft::ITEM_LO..=craft::item_hi()).contains(&id)) {
         ui.spots.push(IconSpot { id: id as u32, x, y, w: size, h: size });
     } else if craft::food_of(id) > 0 {
         ui.circle(cx, cy, size * 0.32, col);
@@ -1026,8 +1099,8 @@ fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
     if count > 1 {
         let label = format!("{count}");
         let tw = ui.fonts.width(2, &label, 11.0);
-        ui.text(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
-        ui.text(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
+        ui.text_front(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
+        ui.text_front(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
     }
 }
 
@@ -1114,10 +1187,10 @@ fn paper_panel(ui: &mut Writer, b: Button) {
 fn journal_body(tab: usize) -> Vec<String> {
     match tab {
         1 => vec![
-            "Press E for the backpack.".into(),
-            "The first four hotbar slots are a 2x2 pocket.".into(),
+            "Press E for the backpack. The 2x2 grid is on the left, the recipe book on the right.".into(),
+            "Shift-click moves a stack. Right-click splits a stack or places one.".into(),
             "Heartwood becomes Planks. Planks become Sticks and a Tinker Bench.".into(),
-            "Right-click a placed bench for the wider grid.".into(),
+            "Right-click a placed bench for the 3x3 grid. Click a recipe to fill it.".into(),
             "A Kiln (stone in a ring) smelts ore, sand, clay and hopmeat.".into(),
         ],
         2 => vec![
@@ -1139,8 +1212,8 @@ fn journal_body(tab: usize) -> Vec<String> {
             "Space — jump, hold to glide, climb vines".into(),
             "Shift — crouch     Ctrl — hurry     C — down".into(),
             "Left click — mine     Right click — place, use, eat".into(),
-            "1-9 / wheel — hotbar     E — backpack     J — journal".into(),
-            "T — tidecall once learned     Enter or / — a command".into(),
+            "1-9 / wheel — hotbar     E — backpack     J or Tab — journal".into(),
+            "Q — drop     P — the Path     T — tidecall once learned".into(),
             "F1 hide HUD    F3 details    F4 dev mode    F fly    F5 camera".into(),
             "Esc — rest".into(),
         ],
@@ -1178,14 +1251,6 @@ fn journal_tabs(fw: f32, fh: f32) -> [Button; 5] {
 fn journal_close(fw: f32, fh: f32) -> Button {
     let panel = journal_panel(fw, fh);
     Button { x: panel.x + panel.w - 170.0, y: panel.y + panel.h - 60.0, w: 140.0, h: 38.0 }
-}
-
-fn backpack_close(fw: f32, fh: f32) -> Button {
-    let pw = 640.0_f32.min(fw - 40.0);
-    let ph = 420.0_f32.min(fh - 40.0);
-    let px = (fw - pw) * 0.5;
-    let py = (fh - ph) * 0.5;
-    Button { x: px + pw - 170.0, y: py + ph - 60.0, w: 140.0, h: 38.0 }
 }
 
 fn settings_controls(panel: Button) -> [Button; 16] {
@@ -1318,10 +1383,26 @@ mod tests {
     }
 
     #[test]
+    fn play_and_its_overlays_are_the_world() {
+        assert!(Screen::Play.is_world());
+        assert!(Screen::Pause.is_world());
+        assert!(Screen::Journal.is_world());
+        assert!(Screen::Backpack.is_world());
+        assert!(Screen::Kiln.is_world());
+        assert!(Screen::Chest.is_world());
+        assert!(Screen::Path.is_world());
+        assert!(Screen::Loading.is_world());
+        assert!(!Screen::Title.is_world());
+        assert!(!Screen::Skies.is_world());
+        assert!(!Screen::NewSky.is_world());
+        assert!(!Screen::Settings.is_world());
+    }
+
+    #[test]
     fn the_tagline_clears_the_leave_button() {
         let (fw, fh) = (1280.0, 720.0);
         let leave = title_buttons(fw, fh)[4];
-        let tag_top = from_bottom(fh, 20.0, 0.0) - 16.0;
+        let tag_top = from_bottom(fh, 36.0, 0.0) - 16.0;
         assert!(tag_top + 0.5 >= leave.y + leave.h, "tag {tag_top} overlaps leave {}", leave.y + leave.h);
     }
 }

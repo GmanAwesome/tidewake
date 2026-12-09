@@ -14,6 +14,9 @@ pub struct Kiln {
     pub fuel: Slot,
     pub output: Slot,
     pub burn: f32,
+    /// Burn time this fuel started with, so the flame can shrink.
+    #[serde(default)]
+    pub burn_max: f32,
     pub prog: f32,
 }
 
@@ -23,10 +26,11 @@ impl Kiln {
             q,
             r,
             y,
-            input: Slot { id: 0, count: 0 },
-            fuel: Slot { id: 0, count: 0 },
-            output: Slot { id: 0, count: 0 },
+            input: Slot { id: 0, count: 0, uses: 0 },
+            fuel: Slot { id: 0, count: 0, uses: 0 },
+            output: Slot { id: 0, count: 0, uses: 0 },
             burn: 0.0,
+            burn_max: 0.0,
             prog: 0.0,
         }
     }
@@ -40,6 +44,7 @@ impl Kiln {
         if self.burn <= 0.0 && can {
             if let Some(burn) = craft::fuel_of(self.fuel.id).filter(|_| self.fuel.count > 0) {
                 self.burn = burn * SMELT_TIME;
+                self.burn_max = self.burn;
                 self.fuel.count -= 1;
                 if self.fuel.count == 0 {
                     self.fuel.id = 0;
@@ -83,7 +88,7 @@ pub struct Chest {
 
 impl Chest {
     pub fn at(q: i64, r: i64, y: i32) -> Self {
-        Self { q, r, y, slots: vec![Slot { id: 0, count: 0 }; 27] }
+        Self { q, r, y, slots: vec![Slot { id: 0, count: 0, uses: 0 }; 27] }
     }
 
     pub fn deposit(&mut self, id: u16, count: u16) -> u16 {
@@ -118,8 +123,8 @@ mod tests {
     #[test]
     fn emberite_smelts_stone_into_polished_stone() {
         let mut kiln = Kiln::at(0, 0, 1);
-        kiln.input = Slot { id: 1, count: 1 };
-        kiln.fuel = Slot { id: 257, count: 1 };
+        kiln.input = Slot { id: 1, count: 1, uses: 0 };
+        kiln.fuel = Slot { id: 257, count: 1, uses: 0 };
         assert!(!kiln.tick(0.05));
         assert_eq!(kiln.fuel.count, 0);
         assert!(kiln.burn > 60.0);
