@@ -1118,7 +1118,6 @@ impl Game {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn withdraw_panel(&mut self) {
         let taken = match self.panel {
             Some(Panel::Kiln(i)) => {

@@ -197,6 +197,7 @@ impl ApplicationHandler for App {
                             game.player.drifting = !game.player.drifting;
                         }
                         KeyCode::F5 if down && game.screen == Screen::Play => game.cycle_view(),
+                        KeyCode::KeyV if down && game.screen == Screen::Play && game.panel.is_some() => game.withdraw_panel(),
                         KeyCode::KeyV if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.screen == Screen::NewSky => game.ui_in.enter = true,
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
