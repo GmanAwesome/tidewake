@@ -272,6 +272,7 @@ fn load_wav(path: &std::path::Path, expect_frames: usize) -> Option<Vec<i16>> {
 }
 
 /// Which song should be playing, given the same inputs as `Audio.pick`.
+#[allow(dead_code)]
 pub fn choose(ctx: PlayCtx, ready: &[&str], day_i: usize, day_t: f32) -> (&'static str, usize, f32) {
     if !ctx.playing {
         return ("windward", day_i, day_t);

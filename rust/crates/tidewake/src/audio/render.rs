@@ -27,6 +27,9 @@ pub fn render_song(name: &str) -> Rendered {
     render_limited(name, None)
 }
 
+/// First `seconds` of the real arrangement. Tests and the compare tool use this;
+/// the game renders the full loop on a background thread.
+#[allow(dead_code)]
 pub fn preview(name: &str, seconds: f64) -> Rendered {
     let full = song_samples(name);
     let n = ((seconds * SR).round() as usize).min(full).max(1);
