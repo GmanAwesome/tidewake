@@ -377,6 +377,12 @@ fn cell_at(cells: &[Cell], x: f32, y: f32) -> Option<Cell> {
     cells.iter().copied().find(|c| c.rect.hit(x, y))
 }
 
+/// How many recipe rows fit in the book at this window size.
+pub fn book_page_rows(fw: f32, fh: f32) -> i32 {
+    let pack = pack_layout(fw.max(1.0), fh.max(1.0), 2);
+    ((pack.book.h - 50.0) / 40.0).floor().max(1.0) as i32
+}
+
 fn book_rows(book: Button, len: usize, scroll: i32) -> Vec<(usize, Button)> {
     let rh = 40.0;
     let vis = ((book.h - 50.0) / rh).floor().max(1.0) as usize;
@@ -450,7 +456,7 @@ fn pack_layout(fw: f32, fh: f32, n: usize) -> Pack {
         x: px + left_w + 10.0,
         // Python's book sits on the panel's right, from 24px above the bottom to 24px below the top.
         y: fh - (py + 24.0 + book_h),
-        w: right_w.min(pw - left_w - 24.0).max(160.0),
+        w: (px + pw - 16.0 - (px + left_w + 10.0)).clamp(0.0, right_w),
         h: book_h,
     };
     let name_at = (ox + size + 14.0, slot_top(fh, ay, size) + size * 0.62);
@@ -598,6 +604,15 @@ mod tests {
         assert!(!hot[0].rect.hit(hot[1].rect.x + 4.0, hot[1].rect.y + 4.0));
         let bench = pack_layout(1280.0, 720.0, 3);
         assert_eq!(bench.cells.iter().filter(|c| c.kind == 2).count(), 9);
+        for fw in [700.0, 800.0, 890.0, 1280.0] {
+            let narrow = pack_layout(fw, 720.0, 2);
+            assert!(
+                narrow.book.x + narrow.book.w <= narrow.panel.x + narrow.panel.w + 0.5,
+                "book overflows at {fw}: {} > {}",
+                narrow.book.x + narrow.book.w,
+                narrow.panel.x + narrow.panel.w
+            );
+        }
     }
 
     #[test]

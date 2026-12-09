@@ -11,8 +11,9 @@ use tidewake_core::pyrandom::PyRng;
 use tidewake_core::save::Slot;
 use tidewake_core::tide;
 use tidewake_ui::{Screen, UiRecipe, UiSlot};
+use winit::keyboard::KeyCode;
 
-use crate::game::{Game, Loose, Panel};
+use crate::game::{Game, Keys, Loose, Panel};
 use crate::sfx::Cue;
 
 const REGION: i64 = 88;
@@ -219,6 +220,7 @@ impl Game {
             vx: fx * 5.0,
             vy: 2.0,
             vz: fz * 5.0,
+            age: -1.0,
         });
     }
 
@@ -241,6 +243,7 @@ impl Game {
         let (px, py, pz) = (self.player.x, self.player.y + 1.0, self.player.z);
         let mut keep = Vec::new();
         for mut drop in self.loose.drain(..) {
+            drop.age += dt;
             drop.vy -= 20.0 * dt as f64;
             drop.x += drop.vx * dt as f64;
             drop.y += drop.vy * dt as f64;
@@ -252,7 +255,8 @@ impl Game {
                 drop.vz *= 0.4;
             }
             let d = ((drop.x - px).powi(2) + (drop.y - py).powi(2) + (drop.z - pz).powi(2)).sqrt();
-            if d < 1.3 {
+            // Python picks a drop up only once age > 0.5. A toss starts at -1.
+            if drop.age > 0.5 && d < 1.3 {
                 let left = self.save.give_stack(Slot::carried(drop.id, drop.count, drop.uses));
                 if left > 0 {
                     drop.count = left;
@@ -267,7 +271,86 @@ impl Game {
 
     pub(crate) fn on_book_scroll(&mut self, delta: i32) {
         let n = self.recipe_rows().len() as i32;
-        self.book_scroll = (self.book_scroll + delta).clamp(0, (n - 1).max(0));
+        let vis = tidewake_ui::book_page_rows(self.ui_in.fw, self.ui_in.fh);
+        self.book_scroll = (self.book_scroll + delta).clamp(0, (n - vis).max(0));
+    }
+
+    /// A command line or a name field is eating keystrokes.
+    pub(crate) fn text_focused(&self) -> bool {
+        self.command.is_some() || self.screen == Screen::NewSky || self.modal == 1
+    }
+
+    /// Play hotkeys. Returns true when the key was used. Command text and name fields swallow these.
+    pub(crate) fn handle_key(&mut self, code: KeyCode, down: bool) -> bool {
+        if !down {
+            return false;
+        }
+        let typing = self.command.is_some();
+        match code {
+            KeyCode::KeyR if self.screen == Screen::Play && !typing => {
+                self.try_eat();
+                true
+            }
+            KeyCode::KeyJ | KeyCode::Tab if !typing && matches!(self.screen, Screen::Play | Screen::Pause) => {
+                self.menu_from = self.screen;
+                self.journal_tab = 0;
+                self.screen = Screen::Journal;
+                self.wants_cursor = true;
+                true
+            }
+            KeyCode::KeyP if !typing && matches!(self.screen, Screen::Play | Screen::Pause | Screen::Path) => {
+                self.open_path();
+                true
+            }
+            KeyCode::KeyQ if self.screen == Screen::Play && !typing => {
+                self.drop_held(self.keys.fast);
+                true
+            }
+            KeyCode::KeyT if self.screen == Screen::Play && !typing => {
+                self.call_tide();
+                true
+            }
+            KeyCode::KeyE if self.screen == Screen::Play && !typing => {
+                self.open_craft(2);
+                true
+            }
+            KeyCode::KeyE if !typing && self.container_open() => {
+                self.close_container();
+                true
+            }
+            KeyCode::KeyG if self.screen == Screen::Play && !typing => {
+                self.buy_gift();
+                true
+            }
+            KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 | KeyCode::Digit6
+            | KeyCode::Digit7 | KeyCode::Digit8 | KeyCode::Digit9
+                if !self.text_focused() =>
+            {
+                self.save.selected = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    KeyCode::Digit5 => 4,
+                    KeyCode::Digit6 => 5,
+                    KeyCode::Digit7 => 6,
+                    KeyCode::Digit8 => 7,
+                    _ => 8,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Alt-tab and other focus losses must not leave walk or mine held down.
+    pub(crate) fn on_focus_lost(&mut self) {
+        self.grabbed = false;
+        self.keys = Keys::idle();
+        if self.screen == Screen::Play {
+            self.screen = Screen::Pause;
+            self.wants_cursor = true;
+        }
     }
 
     pub(crate) fn pick_path(&mut self, i: usize) {
@@ -436,7 +519,9 @@ impl Game {
         self.save.ensure_inv();
         let mut inv = self.save.hotbar.clone();
         inv.extend_from_slice(&self.save.bag);
-        if !bag::can_make(&inv, &rec.rows) {
+        let mut have = inv.clone();
+        have.extend(self.grid.iter().copied());
+        if !bag::can_make(&have, &rec.rows) {
             let need = needs_line(&rec.rows);
             self.toast("Missing ingredients", need, 2.5);
             return;
@@ -789,6 +874,114 @@ mod tests {
         game.mob_spawn_t = 0.0;
         game.tick_gloom(0.1);
         assert!(game.mobs.iter().all(|m| m.kind != "gloomling" && m.kind != "brute"));
+    }
+
+    #[test]
+    fn a_toss_waits_about_a_second_before_it_can_be_picked_up() {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.save.ensure_inv();
+        game.save.hotbar[0] = Slot::stack(26, 4);
+        game.save.selected = 0;
+        assert!(game.handle_key(KeyCode::KeyQ, true));
+        assert_eq!(game.save.hotbar[0].count, 3);
+        assert_eq!(game.loose.len(), 1);
+        assert!((game.loose[0].age + 1.0).abs() < 1e-3);
+        game.keys.fast = true;
+        game.save.hotbar[0] = Slot::stack(26, 2);
+        assert!(game.handle_key(KeyCode::KeyQ, true));
+        assert!(game.save.hotbar[0].is_empty());
+        assert!(game.loose.iter().all(|d| (d.age + 1.0).abs() < 1e-3));
+        game.cursor_item = Some(Slot::stack(266, 1));
+        game.drop_cursor();
+        assert!(game.loose.last().unwrap().age < 0.0);
+        let carried = game.save.count_item(26) + game.save.count_item(266);
+        game.tick_loose(1.2);
+        assert_eq!(game.save.count_item(26) + game.save.count_item(266), carried, "still in the air");
+        assert!(!game.loose.is_empty());
+        for drop in &mut game.loose {
+            drop.age = 0.49;
+            drop.x = game.player.x;
+            drop.y = game.player.y + 1.0;
+            drop.z = game.player.z;
+            drop.vx = 0.0;
+            drop.vy = 0.0;
+            drop.vz = 0.0;
+        }
+        game.tick_loose(0.02);
+        assert!(game.loose.is_empty(), "age past 0.5 and standing on the drop picks it up");
+        assert!(game.save.count_item(26) + game.save.count_item(266) > carried);
+    }
+
+    #[test]
+    fn play_hotkeys_wait_while_a_text_field_has_focus() {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.save.ensure_inv();
+        game.save.hotbar[0] = Slot::stack(26, 3);
+        game.save.selected = 0;
+        game.command = Some(String::new());
+        assert!(!game.handle_key(KeyCode::KeyQ, true));
+        assert!(!game.handle_key(KeyCode::KeyT, true));
+        assert!(!game.handle_key(KeyCode::KeyE, true));
+        assert!(!game.handle_key(KeyCode::KeyP, true));
+        assert!(!game.handle_key(KeyCode::Tab, true));
+        assert!(!game.handle_key(KeyCode::KeyG, true));
+        assert!(!game.handle_key(KeyCode::KeyR, true));
+        assert!(!game.handle_key(KeyCode::Digit4, true));
+        assert_eq!(game.save.hotbar[0].count, 3);
+        assert_eq!(game.save.selected, 0);
+        assert!(game.loose.is_empty());
+        assert_eq!(game.screen, Screen::Play);
+        game.command = None;
+        game.screen = Screen::NewSky;
+        game.focus_name = true;
+        assert!(!game.handle_key(KeyCode::Digit2, true));
+        assert_eq!(game.save.selected, 0);
+        game.screen = Screen::Play;
+        game.modal = 1;
+        assert!(!game.handle_key(KeyCode::Digit9, true));
+        assert_eq!(game.save.selected, 0);
+        game.modal = 0;
+        assert!(game.handle_key(KeyCode::Digit3, true));
+        assert_eq!(game.save.selected, 2);
+    }
+
+    #[test]
+    fn the_grid_counts_toward_a_recipe_fill_and_the_book_stops_at_the_last_page() {
+        let mut game = Game::boot();
+        game.screen = Screen::Backpack;
+        game.craft_n = 3;
+        game.save.ensure_inv();
+        game.save.hotbar[0] = Slot::stack(315, 2);
+        game.grid = vec![Slot::empty(); 9];
+        game.grid[0] = Slot::stack(315, 1);
+        let loaf = craft::recipes()
+            .iter()
+            .position(|r| r.result == 316 && craft::recipe_size(&r.rows) <= 3)
+            .unwrap() as u16;
+        game.fill_from_recipe(loaf);
+        assert_ne!(game.toast_title, "Missing ingredients");
+        assert_eq!(tidewake_core::bag::craft_match(&game.grid, 3), Some((316, 1)));
+        assert_eq!(game.save.count_item(315), 0);
+        game.ui_in.fw = 1280.0;
+        game.ui_in.fh = 720.0;
+        game.on_book_scroll(10_000);
+        let n = game.recipe_rows().len() as i32;
+        let vis = tidewake_ui::book_page_rows(1280.0, 720.0);
+        assert_eq!(game.book_scroll, (n - vis).max(0));
+        assert!(game.book_scroll < n);
+    }
+
+    #[test]
+    fn losing_focus_releases_movement_and_pauses() {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.keys.w = true;
+        game.keys.mine = true;
+        game.on_focus_lost();
+        assert!(!game.keys.w && !game.keys.mine);
+        assert_eq!(game.screen, Screen::Pause);
     }
 }
 

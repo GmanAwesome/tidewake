@@ -174,6 +174,25 @@ pub(crate) struct Loose {
     pub vx: f64,
     pub vy: f64,
     pub vz: f64,
+    /// Seconds since the drop appeared. Player tosses start at -1, so pickup waits about a second.
+    pub age: f32,
+}
+
+impl Keys {
+    pub(crate) fn idle() -> Self {
+        Self {
+            w: false,
+            a: false,
+            s: false,
+            d: false,
+            up: false,
+            down: false,
+            crouch: false,
+            fast: false,
+            mine: false,
+            place: false,
+        }
+    }
 }
 
 fn world_screen(screen: Screen) -> bool {

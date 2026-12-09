@@ -84,7 +84,7 @@ impl ApplicationHandler for App {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 window.set_cursor_visible(true);
                 if let Some(game) = self.game.as_mut() {
-                    game.grabbed = false;
+                    game.on_focus_lost();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -213,32 +213,8 @@ impl ApplicationHandler for App {
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
                         KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.try_eat(); }
-                        KeyCode::KeyJ | KeyCode::Tab if down && (game.screen == Screen::Play || game.screen == Screen::Pause) => {
-                            game.menu_from = game.screen;
-                            game.journal_tab = 0;
-                            game.screen = Screen::Journal;
-                            game.wants_cursor = true;
-                        }
-                        KeyCode::KeyP if down && (game.screen == Screen::Play || game.screen == Screen::Pause || game.screen == Screen::Path) => {
-                            game.open_path();
-                        }
-                        KeyCode::KeyQ if down && game.screen == Screen::Play => game.drop_held(game.keys.fast),
-                        KeyCode::Slash if down && game.screen == Screen::Play => game.command = Some(String::new()),
-                        KeyCode::KeyT if down && game.screen == Screen::Play => game.call_tide(),
-                        KeyCode::KeyE if down && game.screen == Screen::Play => game.open_craft(2),
-                        KeyCode::KeyE if down && game.container_open() => game.close_container(),
-                        KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
-                        KeyCode::KeyG if down && game.screen == Screen::Play => game.buy_gift(),
-                        KeyCode::Digit1 if down => game.save.selected = 0,
-                        KeyCode::Digit2 if down => game.save.selected = 1,
-                        KeyCode::Digit3 if down => game.save.selected = 2,
-                        KeyCode::Digit4 if down => game.save.selected = 3,
-                        KeyCode::Digit5 if down => game.save.selected = 4,
-                        KeyCode::Digit6 if down => game.save.selected = 5,
-                        KeyCode::Digit7 if down => game.save.selected = 6,
-                        KeyCode::Digit8 if down => game.save.selected = 7,
-                        KeyCode::Digit9 if down => game.save.selected = 8,
+                        KeyCode::Slash if down && game.screen == Screen::Play && game.command.is_none() => game.command = Some(String::new()),
+                        KeyCode::KeyF if down && game.screen == Screen::Play && game.command.is_none() => game.deposit_held(),
                         KeyCode::Escape if down => {
                             if game.command.is_some() {
                                 game.command = None;
@@ -276,7 +252,9 @@ impl ApplicationHandler for App {
                                 game.load_err = None;
                             }
                         }
-                        _ => {}
+                        _ => {
+                            game.handle_key(code, down);
+                        }
                     }
                 }
             }

@@ -6,6 +6,8 @@
 mod inventory;
 mod screens;
 
+pub use inventory::book_page_rows;
+
 pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiRecipe, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
