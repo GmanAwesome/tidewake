@@ -1060,7 +1060,7 @@ pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, cou
     };
     let cx = x + size * 0.5;
     let cy = y + size * 0.42;
-    if id > 0 && (id as usize) < materials::N {
+    if id > 0 && ((id as usize) < materials::N || (256..=334).contains(&id)) {
         ui.spots.push(IconSpot { id: id as u32, x, y, w: size, h: size });
     } else if craft::food_of(id) > 0 {
         ui.circle(cx, cy, size * 0.32, col);

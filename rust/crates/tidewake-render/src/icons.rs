@@ -128,8 +128,10 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
 "#;
 use tidewake_core::materials::{self, KIND_DECO, KIND_GLASS, KIND_WATER};
 
-pub const ATLAS: u32 = 1024;
+pub const ATLAS: u32 = 2048;
 pub const CELL: u32 = 64;
+/// Non-block items 256..=334, each a 64×64 RGBA cell, in id order.
+const ITEM_ICONS: &[u8] = include_bytes!("item_icons.bin");
 
 pub fn rgba() -> Vec<u8> {
     let mut img = vec![0u8; (ATLAS * ATLAS * 4) as usize];
@@ -138,11 +140,19 @@ pub fn rgba() -> Vec<u8> {
         let cell = raster(id as u8);
         blit(&mut img, id as u32, &cell);
     }
+    let stride = (CELL * CELL * 4) as usize;
+    for id in 256u32..=334 {
+        let start = (id as usize - 256) * stride;
+        if start + stride <= ITEM_ICONS.len() {
+            blit(&mut img, id, &ITEM_ICONS[start..start + stride]);
+        }
+    }
     img
 }
 
 pub fn uv_rect(slot: u32) -> [f32; 4] {
-    let id = slot.min(255);
+    // Sixteen columns, matching `blit`. The atlas is taller than 16 rows so item ids fit.
+    let id = slot.min(16 * (ATLAS / CELL) - 1);
     let col = (id % 16) as f32;
     let row = (id / 16) as f32;
     let s = CELL as f32 / ATLAS as f32;
@@ -278,11 +288,27 @@ mod tests {
         assert!(turf.1 > turf.0 && turf.1 > turf.2, "turf icon {turf:?}");
         let glass = cell_alpha(&img, id::GLASS as u32);
         assert!(glass.iter().any(|a| *a > 0 && *a < 255), "glass should be translucent, alphas {glass:?}");
-        assert_eq!(uv_rect(3)[0], 3.0 * 64.0 / 1024.0);
+        assert_eq!(uv_rect(3)[0], 3.0 * 64.0 / 2048.0);
+        assert!(cell_has_ink(&img, 316), "Skywheat Loaf should have a pixel icon");
+        assert!(cell_has_ink(&img, 274), "a wooden pick should have a pixel icon");
         let module = naga::front::wgsl::parse_str(ICON_SHADER).expect("icon shader");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
             .validate(&module)
             .expect("icon shader valid");
+    }
+
+    fn cell_has_ink(img: &[u8], id: u32) -> bool {
+        let col0 = (id % 16) * CELL;
+        let row0 = (id / 16) * CELL;
+        for y in 0..CELL {
+            for x in 0..CELL {
+                let i = (((row0 + y) * ATLAS + col0 + x) * 4) as usize;
+                if img.get(i + 3).copied().unwrap_or(0) > 10 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn sample(img: &[u8], id: u32) -> (u8, u8, u8) {

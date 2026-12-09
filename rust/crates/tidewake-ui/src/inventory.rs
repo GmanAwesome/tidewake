@@ -271,9 +271,8 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         "Not yet — here is how"
     };
     ui.text(0, node.title, detail.x + 16.0, detail.y + 28.0, 20.0, INK, false);
-    ui.text(1, status, detail.x + detail.w - 16.0, detail.y + 28.0, 12.0, if have.contains(&node.id) { ACCENT } else { MUTED }, false);
-    // right-aligned status would overlap a long title; the status sits on the right via a second line when needed
-    let _ = status;
+    let sw = ui.fonts.width(1, status, 12.0);
+    ui.text(1, status, detail.x + detail.w - 16.0 - sw, detail.y + 28.0, 12.0, if have.contains(&node.id) { ACCENT } else { MUTED }, false);
     ui.text(1, node.how, detail.x + 16.0, detail.y + 58.0, 14.0, INK, false);
 }
 

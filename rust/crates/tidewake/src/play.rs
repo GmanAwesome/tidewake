@@ -703,6 +703,41 @@ fn needs_line(rows: &[Vec<Option<Ing>>]) -> String {
     if line.chars().count() > 44 { format!("{}…", line.chars().take(43).collect::<String>()) } else { line }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tidecall_hurries_until_the_next_tide_boundary() {
+        let mut game = Game::boot();
+        game.time = 0.0;
+        game.save.stats.spires = 3;
+        game.call_tide();
+        assert!((game.tide_rush - 30.0).abs() < 0.01);
+        game.advance_tide(10.0);
+        assert!(game.tide_rush > 0.0, "still hurrying");
+        assert!((game.time - 250.0).abs() < 0.1, "25x clock, time {}", game.time);
+        game.advance_tide(5.0);
+        assert_eq!(game.tide_rush, 0.0, "the hurry stops when the tide turns");
+        assert!(game.time > 360.0);
+        let frozen = game.time;
+        game.advance_tide(1.0);
+        assert!((game.time - frozen - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn gloomlings_do_not_spawn_in_the_light() {
+        let mut game = Game::boot();
+        game.time = 0.0;
+        game.tutorial = false;
+        game.prefs.creatures = true;
+        game.prefs.dusk_critters = true;
+        game.mob_spawn_t = 0.0;
+        game.tick_gloom(0.1);
+        assert!(game.mobs.iter().all(|m| m.kind != "gloomling" && m.kind != "brute"));
+    }
+}
+
 fn format_rows(rows: &[Vec<Option<Ing>>]) -> String {
     rows.iter()
         .map(|row| {
