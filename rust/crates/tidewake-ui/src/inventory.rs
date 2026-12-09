@@ -279,7 +279,7 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
 fn draw_book(ui: &mut Writer, model: &UiModel, input: &UiInput, book: Button) {
     ui.round_rect(book.x, book.y, book.w, book.h, 12.0, [0.97, 0.95, 0.98, 1.0]);
     ui.text(2, "Recipe book", book.x + 14.0, book.y + 22.0, 14.0, INK, false);
-    ui.text(1, "click one to fill the grid", book.x + book.w - 14.0, book.y + 22.0, 11.0, MUTED, false);
+    ui.text(1, "click to fill", book.x + book.w - 14.0, book.y + 22.0, 11.0, MUTED, false);
     let rows = book_rows(book, model.recipes.len(), model.recipe_scroll);
     for (i, rect) in rows {
         let Some(rec) = model.recipes.get(i) else { continue };
@@ -342,8 +342,8 @@ fn draw_stack(ui: &mut Writer, x: f32, y: f32, size: f32, slot: &UiSlot, dim: bo
     if slot.max_uses > 0 && slot.uses < slot.max_uses {
         let f = (slot.uses as f32 / slot.max_uses as f32).clamp(0.0, 1.0);
         let bw = size - 12.0;
-        ui.rect(x + 6.0, y + size - 8.0, bw, 3.5, [0.2, 0.15, 0.3, 0.5]);
-        ui.rect(x + 6.0, y + size - 8.0, bw * f, 3.5, [0.4 + 0.6 * (1.0 - f), 0.9 * f + 0.2, 0.4, 1.0]);
+        ui.rect_front(x + 6.0, y + size - 8.0, bw, 3.5, [0.2, 0.15, 0.3, 0.5]);
+        ui.rect_front(x + 6.0, y + size - 8.0, bw * f, 3.5, [0.4 + 0.6 * (1.0 - f), 0.9 * f + 0.2, 0.4, 1.0]);
     }
 }
 
@@ -445,11 +445,13 @@ fn pack_layout(fw: f32, fh: f32, n: usize) -> Pack {
         index: 0,
         rect: Button { x: ox, y: slot_top(fh, ay, size), w: size, h: size },
     });
+    let book_h = ph - 48.0;
     let book = Button {
         x: px + left_w + 10.0,
-        y: slot_top(fh, py + 24.0 + (ph - 48.0), ph - 48.0),
+        // Python's book sits on the panel's right, from 24px above the bottom to 24px below the top.
+        y: fh - (py + 24.0 + book_h),
         w: right_w.min(pw - left_w - 24.0).max(160.0),
-        h: ph - 48.0,
+        h: book_h,
     };
     let name_at = (ox + size + 14.0, slot_top(fh, ay, size) + size * 0.62);
     Pack { panel, cells, book, output_name: name_at }
@@ -554,7 +556,7 @@ fn path_layout(fw: f32, fh: f32, scroll: f32) -> (Button, Vec<(usize, Button)>, 
     for (i, node) in path::NODES.iter().enumerate() {
         let x = ox + node.col as f32 * (nw + gap_x);
         let y = oy + node.row as f32 * (nh + gap_y);
-        if y + nh > floor && y < panel.y + ph - 16.0 && x + nw < panel.x + pw - 8.0 {
+        if y >= panel.y + 64.0 && y + nh < floor && x + nw < panel.x + pw - 8.0 {
             nodes.push((i, Button { x, y, w: nw, h: nh }));
         }
     }

@@ -146,6 +146,7 @@ pub struct Gpu {
     icon_bind: wgpu::BindGroup,
     _icon_tex: wgpu::Texture,
     icon_verts: Vec<icons::IconVert>,
+    pub(crate) front_verts: Vec<UiVert>,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
@@ -334,6 +335,7 @@ impl Gpu {
             icon_bind,
             _icon_tex: icon_tex,
             icon_verts: Vec::new(),
+            front_verts: Vec::new(),
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
@@ -677,6 +679,29 @@ impl Gpu {
             pass.set_pipeline(&self.pack.trans);
             draw_meshes(&mut pass, trans);
         }
+        if !ui.is_empty() {
+            use wgpu::util::DeviceExt;
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ui"),
+                contents: bytemuck::cast_slice(ui),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.ui_pipeline);
+            pass.set_bind_group(0, &self.ui_bind, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..ui.len() as u32, 0..1);
+        }
         if !self.icon_verts.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -703,15 +728,16 @@ impl Gpu {
             drop(pass);
             self.icon_verts.clear();
         }
-        if !ui.is_empty() {
+        let front = std::mem::take(&mut self.front_verts);
+        if !front.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ui"),
-                contents: bytemuck::cast_slice(ui),
+                label: Some("ui-front"),
+                contents: bytemuck::cast_slice(&front),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui"),
+                label: Some("ui-front"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -724,7 +750,7 @@ impl Gpu {
             pass.set_pipeline(&self.ui_pipeline);
             pass.set_bind_group(0, &self.ui_bind, &[]);
             pass.set_vertex_buffer(0, buf.slice(..));
-            pass.draw(0..ui.len() as u32, 0..1);
+            pass.draw(0..front.len() as u32, 0..1);
         }
         let read = if let Some(tex) = shot.as_ref() {
             Some(copy_color(&self.device, &mut encoder, tex, self.config.width, self.config.height))

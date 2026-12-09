@@ -26,6 +26,60 @@ const ABILITIES: &[(&str, &str)] = &[
 ];
 
 impl Game {
+    /// Seed a screen for `TIDEWAKE_SCREEN` shots. Not used in normal play.
+    pub(crate) fn preview(&mut self, which: &str) {
+        self.save.ensure_inv();
+        self.save.hotbar[0] = Slot::stack(9, 12);
+        self.save.hotbar[1] = Slot::stack(26, 8);
+        self.save.hotbar[2] = Slot::stack(316, 4);
+        self.save.hotbar[3] = Slot::fresh(274, 1);
+        self.save.bag[0] = Slot::stack(266, 6);
+        self.save.bag[1] = Slot::stack(256, 10);
+        self.save.stats.achieved = vec!["first".into(), "craft".into()];
+        self.save.stats.spires = 2;
+        self.player.can_glide = true;
+        self.player.can_updraft = true;
+        match which {
+            "bench" => {
+                self.craft_n = 3;
+                self.grid = vec![Slot::empty(); 9];
+                self.grid[0] = Slot::stack(315, 1);
+                self.grid[1] = Slot::stack(315, 1);
+                self.grid[2] = Slot::stack(315, 1);
+                self.screen = Screen::Backpack;
+            }
+            "kiln" => {
+                self.save.kilns.push(tidewake_core::stations::Kiln::at(0, 0, 1));
+                let kiln = &mut self.save.kilns[0];
+                kiln.input = Slot::stack(1, 8);
+                kiln.fuel = Slot::stack(257, 3);
+                kiln.output = Slot::stack(tidewake_core::craft::smelt(1).unwrap_or(1), 2);
+                kiln.burn = 20.0;
+                kiln.burn_max = 64.0;
+                kiln.prog = 0.45;
+                self.panel = Some(Panel::Kiln(0));
+                self.screen = Screen::Kiln;
+            }
+            "chest" => {
+                self.save.chests.push(tidewake_core::stations::Chest::at(0, 0, 1));
+                self.save.chests[0].slots[0] = Slot::stack(266, 12);
+                self.save.chests[0].slots[1] = Slot::stack(263, 4);
+                self.panel = Some(Panel::Chest(0));
+                self.screen = Screen::Chest;
+            }
+            "path" => {
+                self.path_sel = 2;
+                self.screen = Screen::Path;
+            }
+            _ => {
+                self.craft_n = 2;
+                self.grid = vec![Slot::empty(); 4];
+                self.grid[0] = Slot::stack(9, 1);
+                self.screen = Screen::Backpack;
+            }
+        }
+    }
+
     pub(crate) fn toast(&mut self, title: impl Into<String>, sub: impl Into<String>, seconds: f32) {
         self.toast_title = title.into();
         self.toast_sub = sub.into();

@@ -390,7 +390,8 @@ impl ApplicationHandler for App {
                     dynamic.idx.extend(cpu.idx.into_iter().map(|i| i + base));
                 }
                 let (lw, lh) = game::logical_size(&window);
-                let (ui, icons) = self.game.as_mut().unwrap().ui(lw, lh);
+                let (ui, front, icons) = self.game.as_mut().unwrap().ui(lw, lh);
+                self.gpu.as_mut().unwrap().set_front(&front);
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
                 let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;

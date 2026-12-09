@@ -327,6 +327,11 @@ impl Game {
             }
             Some("settings") => game.screen = Screen::Settings,
             Some("newsky") => game.screen = Screen::NewSky,
+            Some("backpack") => game.preview("backpack"),
+            Some("bench") => game.preview("bench"),
+            Some("kiln") => game.preview("kiln"),
+            Some("chest") => game.preview("chest"),
+            Some("path") => game.preview("path"),
             _ => {}
         }
         if std::env::var("TIDEWAKE_VIEW").ok().as_deref() == Some("third") {
@@ -1246,7 +1251,7 @@ impl Game {
         marks.into_iter().filter(|m| m.kind == 0).min_by(|a, b| a.meters.total_cmp(&b.meters)).into_iter().collect()
     }
 
-    pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> (Vec<tidewake_ui::UiVert>, Vec<tidewake_ui::IconSpot>) {
+    pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> (Vec<tidewake_ui::UiVert>, Vec<tidewake_ui::UiVert>, Vec<tidewake_ui::IconSpot>) {
         self.ui_in.fw = fw;
         self.ui_in.fh = fh;
         self.ui_in.cursor = self.mouse;
@@ -1286,7 +1291,7 @@ impl Game {
         }
         let mut verts = frame.font_verts;
         verts.extend(frame.icon_verts);
-        (verts, frame.icons)
+        (verts, frame.front_verts, frame.icons)
     }
 
     pub(crate) fn ui_model(&self) -> UiModel {

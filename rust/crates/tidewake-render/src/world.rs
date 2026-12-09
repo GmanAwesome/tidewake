@@ -196,6 +196,10 @@ impl RenderWorld {
         n
     }
 
+    pub fn set_front(&mut self, verts: &[UiVert]) {
+        self.gpu.front_verts = verts.to_vec();
+    }
+
     pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
         self.prepare(cam, vp, inv_vp);
         self.draw(cam, vp, ui, clear, false).map(|_| ())

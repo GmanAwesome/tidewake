@@ -294,6 +294,8 @@ pub struct IconSpot {
 pub struct UiFrame {
     pub font_verts: Vec<crate::UiVert>,
     pub icon_verts: Vec<crate::UiVert>,
+    /// Stack counts, drawn after item icons.
+    pub front_verts: Vec<crate::UiVert>,
     /// Block ids the shell passes to `RenderWorld::draw_icon`.
     pub icons: Vec<IconSpot>,
     pub actions: Vec<UiAction>,
@@ -328,6 +330,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
     input.cursor[1] /= scale;
     let mut font_verts = Vec::new();
     let mut icon_verts = Vec::new();
+    let mut front_verts = Vec::new();
     let mut icons = Vec::new();
     let fw = input.fw;
     let fh = input.fh;
@@ -337,6 +340,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
             verts: &mut font_verts,
             icons: &mut icon_verts,
             spots: &mut icons,
+            front: &mut front_verts,
             w: fw,
             h: fh,
         };
@@ -416,6 +420,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
     UiFrame {
         font_verts,
         icon_verts,
+        front_verts,
         icons,
         actions,
         captures_keyboard: model.screen == Screen::NewSky || model.modal == 1 || model.command.is_some(),
@@ -1075,8 +1080,8 @@ pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, cou
     if count > 1 {
         let label = format!("{count}");
         let tw = ui.fonts.width(2, &label, 11.0);
-        ui.text(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
-        ui.text(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
+        ui.text_front(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
+        ui.text_front(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
     }
 }
 
