@@ -328,7 +328,7 @@ impl ApplicationHandler for App {
                         let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
                         for mob in game.mobs.iter().filter(|m| m.alive) {
                             let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
-                            let body = figure::creature(mob.kind, mob.t, walking);
+                            let body = figure::mob_mesh(mob.kind, mob.name, mob.t, walking);
                             let placed = figure::place(&body, mob.yaw, [mob.x, mob.y, mob.z], [cx, cy, cz]);
                             let base = mobs.verts.len() as u32;
                             mobs.verts.extend(placed.verts);
