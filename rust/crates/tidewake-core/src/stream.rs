@@ -158,4 +158,11 @@ mod tests {
         assert!((fog_end(8, 16) as f64 - 384.0 * 0.98).abs() < 1e-4);
         assert!(keep_radius(16) > load_radius(16));
     }
+
+    #[test]
+    fn default_disk_is_hundreds_of_columns() {
+        let (x, z) = center(0, 0);
+        let n = columns_in_view(0, 0, x, z, VIEW_DISTANCE, FAR_DISTANCE).len();
+        assert!(n > 500 && n < 900, "default columns {n}");
+    }
 }

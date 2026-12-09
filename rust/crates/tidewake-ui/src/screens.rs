@@ -1232,7 +1232,7 @@ fn pref_on(p: &PlayPrefs, i: usize) -> bool {
 fn pref_range(i: usize) -> (i32, i32) {
     match i {
         0 => (3, 20),
-        1 => (3, 35),
+        1 => (3, 24),
         2 => (20, 300),
         4 | 5 => (0, 100),
         6 => (0, 4),

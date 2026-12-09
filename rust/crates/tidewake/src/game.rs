@@ -31,6 +31,9 @@ use crate::sfx::{self, Cue};
 
 const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
+/// Section snapshots built on the main thread each frame. Nearest first.
+const REMESH_PER_FRAME: usize = 4;
+const FAR_CAP: i32 = 24;
 
 pub(crate) struct Keys {
     pub(crate) w: bool,
@@ -59,9 +62,12 @@ pub(crate) struct Cam {
 pub(crate) struct Slot {
     pub(crate) cpu: Chunk,
     /// Section meshes a worker finished. Uploaded only if `edit` still matches.
-    pub(crate) ready: Option<(u64, Vec<(i32, tidewake_mesh::MeshData)>)>,
+    /// `(edit, meshes, replace_column)`.
+    pub(crate) ready: Option<(u64, Vec<(i32, tidewake_mesh::MeshData)>, bool)>,
     pub(crate) lod: bool,
     pub(crate) dirty: bool,
+    /// Section rows still waiting for a remesh snapshot.
+    pub(crate) pending: Vec<i32>,
 }
 
 pub(crate) struct Game {
@@ -118,6 +124,8 @@ pub(crate) struct Game {
     pub(crate) mobs_ready: bool,
     /// Forget the GPU sections on the next step. Set on every world change.
     pub(crate) drop_sections: bool,
+    /// Eye x, y, z and yaw/pitch in degrees, read once from `TIDEWAKE_CAM`.
+    pinned_cam: Option<(f64, f64, f64, f32, f32)>,
     pub(crate) glimmer: Glimmer,
     pub(crate) motes: Vec<(f64, f64, f64)>,
     pub(crate) mining: Option<((i64, i64, i32), f32)>,
@@ -225,6 +233,7 @@ impl Game {
             mobs: Vec::new(),
             mobs_ready: false,
             drop_sections: false,
+            pinned_cam: parse_cam(),
             glimmer: Glimmer::default(),
             motes: Vec::new(),
             mining: None,
@@ -352,14 +361,7 @@ impl Game {
     }
 
     fn pin_camera(&mut self) {
-        let Ok(spec) = std::env::var("TIDEWAKE_CAM") else { return };
-        let mut parts = spec.split(',');
-        let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
-        let x = num(parts.next());
-        let eye_y = num(parts.next());
-        let z = num(parts.next());
-        let yaw = num(parts.next()) as f32;
-        let pitch = num(parts.next()) as f32;
+        let Some((x, eye_y, z, yaw, pitch)) = self.pinned_cam else { return };
         self.player.x = x;
         self.player.y = eye_y - self.player.eye;
         self.player.z = z;
@@ -429,7 +431,7 @@ impl Game {
         for _ in 0..sim_steps {
             let dt = 1.0 / 60.0;
         if !menu {
-        if std::env::var("TIDEWAKE_CAM").is_ok() {
+        if self.pinned_cam.is_some() {
             self.pin_camera();
         } else if self.screen == Screen::Play && self.load_err.is_none() {
             self.prev_feet = (self.player.x, self.player.y, self.player.z);
@@ -580,7 +582,7 @@ impl Game {
             world.clear_sections();
             self.drop_sections = false;
         }
-        if std::env::var("TIDEWAKE_CAM").is_ok() {
+        if self.pinned_cam.is_some() {
             self.pin_camera();
             self.sync_cam();
         }
@@ -624,38 +626,66 @@ impl Game {
         }
 
         let mut uploaded = 0;
-        let keys: Vec<(i32, i32)> = self.chunks.iter().filter(|(_, s)| s.dirty || s.ready.is_some()).map(|(k, _)| *k).collect();
-        for key in keys {
-            if uploaded >= UPLOAD_PER_FRAME {
-                break;
-            }
+        let mut snaps_left = REMESH_PER_FRAME;
+        let mut keys: Vec<(f64, (i32, i32))> = self
+            .chunks
+            .iter()
+            .filter(|(_, s)| s.dirty || s.ready.is_some())
+            .map(|(k, _)| (tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z), *k))
+            .collect();
+        keys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (dist, key) in keys {
             let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
             if let Some(slot) = self.chunks.get_mut(&key) {
                 if slot.lod != lod {
                     slot.lod = lod;
                     slot.dirty = true;
+                    slot.pending.clear();
                 }
             }
-            if let Some((edit, ready)) = self.chunks.get_mut(&key).and_then(|s| s.ready.take()) {
-                if edit != self.edit_version {
-                    if let Some(slot) = self.chunks.get_mut(&key) {
-                        slot.dirty = true;
+            if uploaded < UPLOAD_PER_FRAME {
+                if let Some((edit, ready, replace)) = self.chunks.get_mut(&key).and_then(|s| s.ready.take()) {
+                    if edit != self.edit_version {
+                        if let Some(slot) = self.chunks.get_mut(&key) {
+                            slot.dirty = true;
+                            slot.pending.clear();
+                        }
+                    } else {
+                        self.upload_sections(world, key, lod, &ready, replace);
+                        uploaded += 1;
                     }
-                    continue;
                 }
-                self.upload_sections(world, key, lod, &ready);
-                uploaded += 1;
+            }
+            if snaps_left == 0 || self.queued.contains(&key) {
                 continue;
             }
-            if !self.queued.contains(&key) {
-                let snaps = self.section_snaps(key, lod);
-                let dist = tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z);
-                self.pool.push_remesh(dist, key, self.world_version, self.edit_version, lod, snaps);
-                self.queued.insert(key);
+            let Some(slot) = self.chunks.get(&key) else { continue };
+            if !slot.dirty {
+                continue;
+            }
+            if slot.pending.is_empty() {
+                let cam_sy = (self.cam.y / (16.0 * tidewake_core::config::LAYER)).floor() as i32;
+                let mut sys = slot.cpu.solid_sections();
+                sys.sort_by_key(|sy| (sy - cam_sy).abs());
+                if let Some(slot) = self.chunks.get_mut(&key) {
+                    slot.pending = sys;
+                }
+            }
+            let take = snaps_left.min(self.chunks.get(&key).map(|s| s.pending.len()).unwrap_or(0));
+            if take == 0 {
                 if let Some(slot) = self.chunks.get_mut(&key) {
                     slot.dirty = false;
-                    slot.lod = lod;
                 }
+                continue;
+            }
+            let batch: Vec<i32> = self.chunks.get_mut(&key).map(|s| s.pending.drain(..take).collect()).unwrap_or_default();
+            snaps_left -= batch.len();
+            let snaps = self.section_snaps(key, lod, &batch);
+            self.pool.push_remesh(dist, key, self.world_version, self.edit_version, lod, snaps);
+            self.queued.insert(key);
+            if let Some(slot) = self.chunks.get_mut(&key) {
+                slot.lod = lod;
+                slot.dirty = !slot.pending.is_empty();
             }
         }
 
@@ -1460,7 +1490,7 @@ impl Game {
         let p = &mut self.prefs;
         match id {
             0 => p.view_distance = value.clamp(3, 20),
-            1 => p.far_distance = value.clamp(p.view_distance, 35),
+            1 => p.far_distance = value.clamp(p.view_distance, FAR_CAP),
             2 => p.sensitivity = value.clamp(20, 300),
             4 => p.music = value.clamp(0, 100),
             5 => p.sounds = value.clamp(0, 100),
@@ -1614,15 +1644,14 @@ impl Game {
                     self.save.apply_edits(&mut chunk);
                     self.insert_ready(job.key, chunk);
                     if let Some(slot) = self.chunks.get_mut(&job.key) {
-                        slot.ready = Some((job.edit, sections));
+                        slot.ready = Some((job.edit, sections, true));
                         slot.dirty = false;
+                        slot.pending.clear();
                     }
                 }
                 Ok(pool::Built::Remesh { sections }) => {
                     if let Some(slot) = self.chunks.get_mut(&job.key) {
-                        if !slot.dirty {
-                            slot.ready = Some((job.edit, sections));
-                        }
+                        slot.ready = Some((job.edit, sections, false));
                     }
                 }
                 Err(msg) => {
@@ -1642,7 +1671,7 @@ impl Game {
             self.cam.z,
             self.prefs.view_distance,
         );
-        self.chunks.insert(key, Slot { cpu, ready: None, lod, dirty: true });
+        self.chunks.insert(key, Slot { cpu, ready: None, lod, dirty: true, pending: Vec::new() });
         for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
             if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
                 n.dirty = true;
@@ -1696,16 +1725,26 @@ impl Game {
         }
     }
 
-    pub(crate) fn upload_sections(&mut self, world: &mut RenderWorld, key: (i32, i32), lod: bool, parts: &[(i32, tidewake_mesh::MeshData)]) {
+    pub(crate) fn upload_sections(&mut self, world: &mut RenderWorld, key: (i32, i32), lod: bool, parts: &[(i32, tidewake_mesh::MeshData)], replace: bool) {
         let lod_u = u8::from(lod);
-        world.remove_lod(key.0, key.1, lod_u);
+        if replace {
+            world.remove_lod(key.0, key.1, lod_u);
+        }
         world.remove_lod(key.0, key.1, 1 - lod_u);
         let q0 = key.0 as i64 * CHUNK as i64;
         let r0 = key.1 as i64 * CHUNK as i64;
         let (ox, oz) = center(q0, r0);
         let offset = [ox as f32, 0.0, oz as f32];
         for (sy, data) in parts {
-            world.upsert_section(SectionKey { cq: key.0, cr: key.1, sy: *sy, lod: lod_u }, offset, data);
+            let empty = data.packed_opaque.idx.is_empty()
+                && data.packed_cutout.idx.is_empty()
+                && data.packed_translucent.idx.is_empty();
+            let section = SectionKey { cq: key.0, cr: key.1, sy: *sy, lod: lod_u };
+            if empty {
+                world.remove_section(section);
+            } else {
+                world.upsert_section(section, offset, data);
+            }
         }
         if let Some(slot) = self.chunks.get_mut(&key) {
             slot.lod = lod;
@@ -1713,23 +1752,47 @@ impl Game {
         }
     }
 
-    pub(crate) fn section_snaps(&self, key: (i32, i32), lod: bool) -> Vec<tidewake_core::stream::PaddedSnapshot> {
-        let Some(owned) = self.chunks.get(&key).map(|slot| slot.cpu.clone()) else {
-            return Vec::new();
-        };
-        owned.solid_sections().into_iter().map(|sy| {
-            let nb = |lq: i32, y: i32, lr: i32| {
-                let (ncq, nlq) = shift(key.0, lq);
-                let (ncr, nlr) = shift(key.1, lr);
-                self.chunks.get(&(ncq, ncr)).map(|slot| slot.cpu.get(nlq, y, nlr)).unwrap_or(0)
-            };
-            tidewake_mesh::snapshot_of(&owned, &nb, sy, lod, self.world_version, self.edit_version)
-        }).collect()
+    pub(crate) fn section_snaps(&self, key: (i32, i32), lod: bool, sys: &[i32]) -> Vec<tidewake_core::stream::PaddedSnapshot> {
+        let mut out = Vec::with_capacity(sys.len());
+        for &sy in sys {
+            let mut blocks = Box::new([0u8; 18 * 18 * 18]);
+            let y0 = sy * 16;
+            for ly in -1..17 {
+                for lz in -1..17 {
+                    for lx in -1..17 {
+                        let id = self.block_at(key.0, key.1, lx, y0 + ly, lz);
+                        let x = (lx + 1) as usize;
+                        let y = (ly + 1) as usize;
+                        let z = (lz + 1) as usize;
+                        blocks[(y * 18 + z) * 18 + x] = id;
+                    }
+                }
+            }
+            let mut realm = [0u8; 256];
+            if let Some(slot) = self.chunks.get(&key) {
+                let n = realm.len().min(slot.cpu.realm.len());
+                realm[..n].copy_from_slice(&slot.cpu.realm[..n]);
+            }
+            out.push(tidewake_core::stream::PaddedSnapshot {
+                key: tidewake_core::stream::SectionKey { cq: key.0, cr: key.1, sy, lod: u8::from(lod) },
+                blocks,
+                realm,
+                version: self.world_version,
+                edit: self.edit_version,
+            });
+        }
+        out
+    }
+
+    fn block_at(&self, cq: i32, cr: i32, lq: i32, y: i32, lr: i32) -> u8 {
+        let (ncq, nlq) = shift(cq, lq);
+        let (ncr, nlr) = shift(cr, lr);
+        self.chunks.get(&(ncq, ncr)).map(|slot| slot.cpu.get(nlq, y, nlr)).unwrap_or(0)
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
         let fog = tidewake_core::stream::fog_end(self.prefs.view_distance, self.prefs.far_distance);
-        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 2.5 + 200.0);
+        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 1.2);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
@@ -1743,6 +1806,13 @@ pub(crate) fn logical_size(window: &Window) -> (f32, f32) {
     let scale = window.scale_factor();
     let size = window.inner_size().to_logical::<f32>(scale);
     (size.width.max(1.0), size.height.max(1.0))
+}
+
+fn parse_cam() -> Option<(f64, f64, f64, f32, f32)> {
+    let spec = std::env::var("TIDEWAKE_CAM").ok()?;
+    let mut parts = spec.split(',');
+    let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok());
+    Some((num(parts.next())?, num(parts.next())?, num(parts.next())?, num(parts.next())? as f32, num(parts.next())? as f32))
 }
 
 fn shift(origin: i32, local: i32) -> (i32, i32) {
@@ -1789,7 +1859,7 @@ fn load_prefs() -> PlayPrefs {
         }
     }
     prefs.view_distance = prefs.view_distance.clamp(3, 20);
-    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, 35);
+    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, FAR_CAP);
     prefs.fov = prefs.fov.clamp(50, 110);
     prefs
 }

@@ -179,7 +179,6 @@ fn worker(shared: Arc<Shared>) {
                 let sections = snaps
                     .iter()
                     .map(|snap| (snap.key.sy, tidewake_mesh::mesh_snapshot(snap, lod)))
-                    .filter(|(_, data)| !data.opaque.idx.is_empty())
                     .collect();
                 Built::Remesh { sections }
             }
@@ -191,6 +190,14 @@ fn worker(shared: Arc<Shared>) {
         };
         shared.done.lock().unwrap().push(Finished { key, version, edit, started, skipped, result });
     }
+}
+
+/// Keep a section that has solid ground, a canopy, or water. An empty opaque list
+/// used to drop water-only and leaf-only sections.
+fn mesh_kept(data: &tidewake_mesh::MeshData) -> bool {
+    !data.packed_opaque.idx.is_empty()
+        || !data.packed_cutout.idx.is_empty()
+        || !data.packed_translucent.idx.is_empty()
 }
 
 fn mesh_sections(
@@ -206,7 +213,7 @@ fn mesh_sections(
         .filter_map(|sy| {
             let snap = tidewake_mesh::snapshot_of(chunk, neighbors, sy, lod, version, edit);
             let data = tidewake_mesh::mesh_snapshot(&snap, lod);
-            if data.opaque.idx.is_empty() { None } else { Some((sy, data)) }
+            if mesh_kept(&data) { Some((sy, data)) } else { None }
         })
         .collect()
 }

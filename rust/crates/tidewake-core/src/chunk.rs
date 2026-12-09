@@ -181,17 +181,21 @@ impl Chunk {
     }
 }
 
+/// One ancient spire. `wants` is the offering list Python stores on the site.
 #[derive(Clone, Copy, Debug)]
-struct Spire {
-    q: i64,
-    r: i64,
-    top: i32,
-    height: i32,
+pub struct SpireSite {
+    pub q: i64,
+    pub r: i64,
+    pub top: i32,
+    pub height: i32,
+    pub realm: u8,
+    pub wants: [u8; 3],
+    pub want_count: u8,
 }
 
 const SPIRE_REGION: i64 = 88;
 
-fn spire_at(gen: &Generator, rq: i64, rr: i64) -> Option<Spire> {
+pub fn spire_at(gen: &Generator, rq: i64, rr: i64) -> Option<SpireSite> {
     let hsh = hash_ints(gen.h, &[rq, rr, 77]);
     if (hsh & 0xFFFF) as f64 / 65536.0 >= gen.spire_rate {
         return None;
@@ -203,10 +207,27 @@ fn spire_at(gen: &Generator, rq: i64, rr: i64) -> Option<Spire> {
     if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
         return None;
     }
-    Some(Spire { q, r, top: col.top, height: 7 + ((hsh >> 48) % 6) as i32 })
+    let mut rng = PyRng::seed_u64(hsh);
+    let n = if rng.random() < 0.7 { 2 } else { 3 };
+    let mut pool = [id::CRYSTAL, id::BLOOM, id::VINE, id::CLAY, id::MOSSROCK, id::CLOUDSTUFF, id::LANTERN, id::WATER];
+    let mut wants = [0u8; 3];
+    for i in 0..n {
+        let j = rng.randbelow((pool.len() - i) as u64) as usize;
+        wants[i] = pool[j];
+        pool[j] = pool[pool.len() - 1 - i];
+    }
+    Some(SpireSite {
+        q,
+        r,
+        top: col.top,
+        height: 7 + ((hsh >> 48) % 6) as i32,
+        realm: col.realm,
+        wants,
+        want_count: n as u8,
+    })
 }
 
-fn spires_near(gen: &Generator, q: i64, r: i64, regions: i64) -> Vec<Spire> {
+fn spires_near(gen: &Generator, q: i64, r: i64, regions: i64) -> Vec<SpireSite> {
     let rq0 = q.div_euclid(SPIRE_REGION);
     let rr0 = r.div_euclid(SPIRE_REGION);
     let mut out = Vec::new();
@@ -221,7 +242,7 @@ fn spires_near(gen: &Generator, q: i64, r: i64, regions: i64) -> Vec<Spire> {
 }
 
 /// Spires whose footprint can touch this chunk, matching `generate`'s filter.
-fn chunk_spires(gen: &Generator, cq: i32, cr: i32) -> Vec<Spire> {
+fn chunk_spires(gen: &Generator, cq: i32, cr: i32) -> Vec<SpireSite> {
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
     spires_near(gen, q0 + CHUNK as i64 / 2, r0 + CHUNK as i64 / 2, 1)
@@ -256,7 +277,7 @@ pub fn find_spawn(gen: &Generator) -> Spawn {
     let mid = (MID_LO + MID_HI) / 2;
     let prefer = |realm: u8| matches!(realm, 0 | 2 | 3 | 4 | 6);
 
-    let around = |sp: &Spire, mid_only: bool| -> Option<Spawn> {
+    let around = |sp: &SpireSite, mid_only: bool| -> Option<Spawn> {
         for rad in 16..48 {
             let pts = ring(sp.q, sp.r, rad);
             let mut open = Vec::new();
@@ -285,8 +306,8 @@ pub fn find_spawn(gen: &Generator) -> Spawn {
         None
     };
 
-    let mut mid_spires: Vec<Spire> = Vec::new();
-    let mut any_spires: Vec<Spire> = Vec::new();
+    let mut mid_spires: Vec<SpireSite> = Vec::new();
+    let mut any_spires: Vec<SpireSite> = Vec::new();
     for radius in [1i64, 2, 4, 6] {
         let cands = spires_near(gen, 0, 0, radius);
         any_spires.extend(cands.iter().copied());
@@ -301,10 +322,17 @@ pub fn find_spawn(gen: &Generator) -> Spawn {
             return found;
         }
     }
+    let mut any_land: Option<(i64, i64)> = None;
     for rad in (0..400).step_by(3) {
         for (q, r) in ring(0, 0, rad) {
             let c = gen.sample(q, r);
-            if c.land && !c.skerry && !c.pool && c.e > 0.08 && (c.top - mid).abs() <= 24 {
+            if !(c.land && !c.skerry && !c.pool && c.e > 0.08) {
+                continue;
+            }
+            if any_land.is_none() {
+                any_land = Some((q, r));
+            }
+            if (c.top - mid).abs() <= 24 {
                 return spawn_at(gen, q, r, None);
             }
         }
@@ -315,22 +343,27 @@ pub fn find_spawn(gen: &Generator) -> Spawn {
             return found;
         }
     }
-    for rad in (0..400).step_by(3) {
-        for (q, r) in ring(0, 0, rad) {
-            let c = gen.sample(q, r);
-            if c.land && !c.skerry && !c.pool && c.e > 0.08 {
-                return spawn_at(gen, q, r, None);
-            }
-        }
+    if let Some((q, r)) = any_land {
+        return spawn_at(gen, q, r, None);
     }
-    spawn_at(gen, 0, 0, None)
+    Spawn {
+        q: 0,
+        r: 0,
+        top: 60,
+        x: 0.0,
+        y: 61.0 * crate::config::LAYER + 0.001,
+        z: 0.0,
+        yaw: 0.0,
+        pitch: 4.0f32.to_radians(),
+        realm: 0,
+    }
 }
 
-fn nearest_spire(spires: &[Spire]) -> Spire {
+fn nearest_spire(spires: &[SpireSite]) -> SpireSite {
     *spires.iter().min_by_key(|s| s.q * s.q + s.r * s.r + s.q * s.r).unwrap()
 }
 
-fn spawn_at(gen: &Generator, q: i64, r: i64, sp: Option<&Spire>) -> Spawn {
+fn spawn_at(gen: &Generator, q: i64, r: i64, sp: Option<&SpireSite>) -> Spawn {
     use crate::hex::center;
     let col = gen.sample(q, r);
     let top = if col.land { col.top } else { 60 };
@@ -1482,13 +1515,9 @@ mod tests {
         let lq = (-43 - (-3 * CHUNK as i64)) as i32;
         let lr = (-35 - (-3 * CHUNK as i64)) as i32;
         let lo = CLOUD_SEA.max(col.bottom - 40);
-        let mut water = 0;
         for y in lo..=col.top {
-            if chunk.get(lq, y, lr) == id::WATER {
-                water += 1;
-            }
+            assert_eq!(chunk.get(lq, y, lr), id::WATER, "gap in the fall at y={y} ({lq},{lr})");
         }
-        assert!(water > 20, "waterfall cells {water}, expected a column from {lo} to {}", col.top);
     }
 }
 

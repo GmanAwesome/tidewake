@@ -3,8 +3,6 @@
 
 use wgpu::util::DeviceExt;
 
-use crate::FrameUni;
-
 pub struct PackPipes {
     pub layout: wgpu::BindGroupLayout,
     pub opaque: wgpu::RenderPipeline,
@@ -19,7 +17,7 @@ pub struct PackPipes {
 pub fn make(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> PackPipes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("packed-terrain"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(source().into()),
     });
     let (lut, lut_view) = rgba_tex(device, queue, "mat-lut", 256, 2, &tidewake_mesh::material_lut());
     let (tint, tint_view) = rgba_tex(device, queue, "realm-tint", 64, 1, &tidewake_mesh::realm_tints());
@@ -33,6 +31,16 @@ pub fn make(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFor
             samp(4, wgpu::ShaderStages::FRAGMENT),
             tex(5, wgpu::ShaderStages::FRAGMENT, false),
             tex(6, wgpu::ShaderStages::FRAGMENT, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<crate::SectionUni>() as u64),
+                },
+                count: None,
+            },
         ],
     });
     let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -157,20 +165,8 @@ fn rgba_tex(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, w: u32, h: 
     (tex, view)
 }
 
-/// Bind a packed mesh. `n_idx == 0` is a placeholder and is not drawn.
-pub fn upload(
-    device: &wgpu::Device,
-    verts: &[u8],
-    idx: &[u8],
-    n_idx: u32,
-    layout: &wgpu::BindGroupLayout,
-    atlas: &wgpu::TextureView,
-    atlas_samp: &wgpu::Sampler,
-    noise: &wgpu::TextureView,
-    noise_samp: &wgpu::Sampler,
-    lut: &wgpu::TextureView,
-    tint: &wgpu::TextureView,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
+/// Vertex and index buffers only. The frame uniform is shared; the section uniform is a dynamic offset.
+pub fn geometry(device: &wgpu::Device, verts: &[u8], idx: &[u8]) -> (wgpu::Buffer, wgpu::Buffer) {
     let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("pack-v"),
         contents: verts,
@@ -181,34 +177,50 @@ pub fn upload(
         contents: idx,
         usage: wgpu::BufferUsages::INDEX,
     });
-    let uni = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pack-u"),
-        size: std::mem::size_of::<FrameUni>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    (vbuf, ibuf)
+}
+
+pub fn bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame: &wgpu::Buffer,
+    section: &wgpu::Buffer,
+    atlas: &wgpu::TextureView,
+    atlas_samp: &wgpu::Sampler,
+    noise: &wgpu::TextureView,
+    noise_samp: &wgpu::Sampler,
+    lut: &wgpu::TextureView,
+    tint: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let sect_size = std::num::NonZeroU64::new(std::mem::size_of::<crate::SectionUni>() as u64);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pack-bind"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uni.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(atlas_samp) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(noise) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(noise_samp) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(tint) },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: section,
+                    offset: 0,
+                    size: sect_size,
+                }),
+            },
         ],
-    });
-    let _ = n_idx;
-    (vbuf, ibuf, uni, bind)
+    })
 }
 
 #[cfg(test)]
 mod shader_ok {
     #[test]
     fn packed_wgsl_validates() {
-        let module = naga::front::wgsl::parse_str(super::SHADER).expect("parse");
+        let module = naga::front::wgsl::parse_str(&super::source()).expect("parse");
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::default(),
@@ -219,11 +231,14 @@ mod shader_ok {
     }
 }
 
+pub fn source() -> String {
+    SHADER.replace("CANOPY_ID", &format!("{}u", tidewake_core::materials::id::CANOPY))
+}
+
 const SHADER: &str = r#"
 struct Light { pos_rad: vec4<f32>, color: vec4<f32> }
-struct U {
+struct Frame {
     vp: mat4x4<f32>,
-    offset: vec4<f32>,
     fog: vec4<f32>,
     sun: vec4<f32>,
     cloud: vec4<f32>,
@@ -234,7 +249,12 @@ struct U {
     stage: vec4<f32>,
     lights: array<Light, 32>,
 }
-@group(0) @binding(0) var<uniform> u: U;
+struct Sect {
+    offset: vec4<f32>,
+    draw: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Frame;
+@group(0) @binding(7) var<uniform> sect: Sect;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_samp: sampler;
 @group(0) @binding(3) var noise_tex: texture_2d<f32>;
@@ -303,7 +323,7 @@ fn hash3(p: vec3<f32>) -> f32 {
 @vertex
 fn vs(i: Vin) -> Vout {
     let local = vec3<f32>(f32(i.pos_xy.x), f32(i.pos_xy.y), f32(i.pos_z_na.x)) / 256.0;
-    var p = local + u.offset.xyz;
+    var p = local + sect.offset.xyz;
     let world = p + u.cam.xyz;
     let mat = i.mat.x & 0xffu;
     let sway = f32(i.light.w) / 255.0;
@@ -337,7 +357,7 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    let f = smoothstep(u.offset.w, u.fog.w, length(pos));
+    let f = smoothstep(sect.offset.w, u.fog.w, length(pos));
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     return mix(mix(c, u.cloud.rgb, h * 0.85), u.fog.rgb, f);
 }
@@ -376,7 +396,7 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         let turf = textureLoad(tints, vec2<i32>(i32(realm), 0), 0).rgb;
         if (i.n.y > 0.5) { albedo = turf; }
         else if (abs(i.n.y) < 0.5) { albedo = mix(side.rgb, turf * 0.92, i.uv.y); }
-    } else if (mat == 10u) {
+    } else if (mat == CANOPY_ID) {
         // Only the base canopy block takes the realm tint. Coloured canopies keep their own palette.
         let canopy = textureLoad(tints, vec2<i32>(20 + i32(realm), 0), 0).rgb;
         albedo = select(canopy * 0.9, canopy, i.n.y > 0.5);
@@ -407,7 +427,7 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         albedo = albedo * mix(1.0, tg.r * 2.0, fade);
         emit = emit * mix(1.0, tg.g * 2.0, fade);
     }
-    let stage = u.stage.x;
+    let stage = sect.draw.x;
     if (stage > 0.5 && stage < 1.5) {
         if (flag == 4u) {
             let blade = 1.0 - smoothstep(0.15, 0.55, abs(uv.x - 0.5) * 2.0);
