@@ -1,6 +1,6 @@
 //! Which columns to load, and the jobs a worker pool runs.
 
-use crate::config::{CHUNK, LOD_DISTANCE, VIEW_DISTANCE};
+use crate::config::{CHUNK, CHUNK_SPAN};
 use crate::hex::{self, center};
 
 /// Hex neighbours, including the two diagonals `(1, -1)` and `(-1, 1)`.
@@ -46,26 +46,39 @@ pub fn column_distance(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> f64 {
     (dx * dx + dz * dz).sqrt()
 }
 
-fn band(extra: f64) -> f64 {
-    (VIEW_DISTANCE as f64 + extra) * CHUNK as f64 * 1.5
+/// Full-detail radius. Python `vd * CHUNK_SPAN` (8 chunks → 192).
+pub fn detail_radius(view_chunks: i32) -> f64 {
+    view_chunks.max(1) as f64 * CHUNK_SPAN
 }
 
-/// Load inside this radius. Keep already-loaded columns out to `keep_radius`
-/// so a player standing on a boundary does not load and unload every frame.
-pub fn load_radius() -> f64 {
-    band(0.6)
+/// Far-terrain radius. Python `far * CHUNK_SPAN` (16 chunks → 384).
+pub fn lod_radius(far_chunks: i32) -> f64 {
+    far_chunks.max(1) as f64 * CHUNK_SPAN
 }
 
-pub fn keep_radius() -> f64 {
-    band(2.2)
+/// Fog ends just inside the farther of the detail and far radii (`* 0.98`).
+pub fn fog_end(view_chunks: i32, far_chunks: i32) -> f32 {
+    (detail_radius(view_chunks).max(lod_radius(far_chunks)) * 0.98) as f32
 }
 
-pub fn columns_in_view(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> Vec<(i32, i32)> {
-    let reach = VIEW_DISTANCE;
+/// Load every column whose centre sits inside the far radius.
+pub fn load_radius(far_chunks: i32) -> f64 {
+    lod_radius(far_chunks)
+}
+
+/// Keep a margin past the far radius so a boundary step does not reload.
+/// Python's detail keep is `R + CHUNK_SPAN * (1 + UNLOAD_MARGIN)` with margin 1.5.
+pub fn keep_radius(far_chunks: i32) -> f64 {
+    lod_radius(far_chunks) + CHUNK_SPAN * (1.0 + 1.5)
+}
+
+pub fn columns_in_view(cq: i32, cr: i32, cam_x: f64, cam_z: f64, view_chunks: i32, far_chunks: i32) -> Vec<(i32, i32)> {
+    let reach = far_chunks.max(view_chunks).max(1) + 2;
+    let limit = load_radius(far_chunks);
     let mut want = Vec::new();
-    for a in (cq - reach - 1)..=(cq + reach + 1) {
-        for b in (cr - reach - 1)..=(cr + reach + 1) {
-            if column_distance(a, b, cam_x, cam_z) <= load_radius() {
+    for a in (cq - reach)..=(cq + reach) {
+        for b in (cr - reach)..=(cr + reach) {
+            if column_distance(a, b, cam_x, cam_z) <= limit {
                 want.push((a, b));
             }
         }
@@ -78,8 +91,9 @@ pub fn columns_in_view(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> Vec<(i32, i3
     want
 }
 
-pub fn is_lod(cq: i32, cr: i32, cam_x: f64, cam_z: f64) -> bool {
-    column_distance(cq, cr, cam_x, cam_z) >= LOD_DISTANCE as f64 * CHUNK as f64 * 1.5
+/// Past the detail radius the column is a far mesh. Inside it, full blocks.
+pub fn is_lod(cq: i32, cr: i32, cam_x: f64, cam_z: f64, view_chunks: i32) -> bool {
+    column_distance(cq, cr, cam_x, cam_z) > detail_radius(view_chunks)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +131,7 @@ pub struct MeshJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{FAR_DISTANCE, VIEW_DISTANCE};
 
     #[test]
     fn a_corner_edit_dirties_the_diagonal_neighbour() {
@@ -129,12 +144,25 @@ mod tests {
     #[test]
     fn nearer_columns_sort_first() {
         let (x, z) = center(CHUNK as i64 / 2, CHUNK as i64 / 2);
-        let want = columns_in_view(0, 0, x, z);
+        let want = columns_in_view(0, 0, x, z, VIEW_DISTANCE, FAR_DISTANCE);
         assert!(!want.is_empty());
         assert_eq!(want[0], (0, 0));
-        assert!(want.len() > 1);
-        let far = column_distance(VIEW_DISTANCE, 0, x, z);
-        let near = column_distance(0, 0, x, z);
-        assert!(near < far);
+        assert!(want.iter().any(|(a, b)| column_distance(*a, *b, x, z) > detail_radius(VIEW_DISTANCE)));
+        assert!(want.iter().all(|(a, b)| column_distance(*a, *b, x, z) <= lod_radius(FAR_DISTANCE) + 1e-6));
+    }
+
+    #[test]
+    fn default_radii_match_python_view_and_fog() {
+        assert!((detail_radius(8) - 192.0).abs() < 1e-9);
+        assert!((lod_radius(16) - 384.0).abs() < 1e-9);
+        assert!((fog_end(8, 16) as f64 - 384.0 * 0.98).abs() < 1e-4);
+        assert!(keep_radius(16) > load_radius(16));
+    }
+
+    #[test]
+    fn default_disk_is_hundreds_of_columns() {
+        let (x, z) = center(0, 0);
+        let n = columns_in_view(0, 0, x, z, VIEW_DISTANCE, FAR_DISTANCE).len();
+        assert!(n > 500 && n < 900, "default columns {n}");
     }
 }

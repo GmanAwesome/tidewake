@@ -9,6 +9,14 @@ use crate::noise::{rand01, Noise};
 use crate::pyrandom::PyRng;
 use crate::settings::{scale, Settings};
 
+/// Vein rules from `Generator.generate`: (block, min depth, noise threshold, scale).
+pub const ORE_RULES: [(u8, i32, f64, f64); 4] = [
+    (crate::materials::id::EMBERITE_ORE, 3, 0.50, 3.2),
+    (crate::materials::id::VERDIGRIS_ORE, 7, 0.55, 2.8),
+    (crate::materials::id::SILVERINE_ORE, 14, 0.60, 2.6),
+    (crate::materials::id::AETHERITE_ORE, 24, 0.70, 2.2),
+];
+
 const K: f64 = 1.5;
 const DEPTH_K: f64 = 1.80;
 const ALT_SPAN: f64 = 404.0;
@@ -182,6 +190,9 @@ impl Generator {
     pub fn fbm_detail(&self, x: f64, z: f64, octaves: u32) -> f64 {
         self.n_detail.fbm2(x, z, octaves)
     }
+    pub fn fbm_spice(&self, x: f64, z: f64, octaves: u32) -> f64 {
+        self.n_spice.fbm2(x, z, octaves)
+    }
     pub fn fbm_hill(&self, x: f64, z: f64, octaves: u32) -> f64 {
         self.n_hill.fbm2(x, z, octaves)
     }
@@ -226,12 +237,7 @@ impl Generator {
         let xx = q + r * 0.5;
         let zz = r * 0.866;
         let yy = y * 0.7 / 1.73;
-        let table = [
-            (crate::materials::id::EMBERITE_ORE, 3, 0.50, 3.2),
-            (crate::materials::id::VERDIGRIS_ORE, 7, 0.55, 2.8),
-            (crate::materials::id::SILVERINE_ORE, 14, 0.60, 2.6),
-            (crate::materials::id::AETHERITE_ORE, 24, 0.70, 2.2),
-        ];
+        let table = ORE_RULES;
         let mut hit = None;
         for (k, (ore, mind, thr, sc)) in table.into_iter().enumerate() {
             let kf = k as f64;
@@ -644,14 +650,23 @@ mod tests {
             (12, 63, true, 102, 89, 10, 0.24433623, 23.171611, false, false),
             (25, 57, true, 102, 93, 10, 0.22650044, 16.878823, false, true),
             (25, 59, true, 102, 77, 10, 0.49423570, 20.705372, false, false),
+            // World (62, -72) is axial (60, -48): Azure Fields, top 115.
+            // Axial (62, -72) itself is open sky. (-43, -35) is a waterfall column.
+            (60, -48, true, 115, 104, 18, 0.05334565, 43.95345657, false, false),
+            (62, -72, false, 24, 2, 18, -0.59116077, 0.0, false, false),
+            (-10, 20, false, 24, 2, 12, -1.25370888, 0.0, false, false),
+            (-43, -35, true, 427, 420, 14, 0.02503329, 26.96163275, false, false),
         ];
         for (q, r, land, top, bot, realm, e, rad, sk, pool) in rows {
             let c = g.sample(q, r);
             assert_eq!(c.land, land, "{q},{r}");
             assert_eq!((c.top, c.bottom, c.realm, c.skerry, c.pool), (top, bot, realm, sk, pool));
             assert!((c.e - e).abs() < 1e-6, "{} {}", c.e, e);
-            assert!((c.island_r - rad).abs() < 1e-4, "{} {}", c.island_r, rad);
+            assert!((c.island_r - rad).abs() < 1e-4, "{q},{r} {} {}", c.island_r, rad);
         }
+        let fall = g.sample(-43, -35);
+        assert!(fall.fall, "column -43,-35 is a waterfall in Python");
+        assert!(!fall.pool);
         let mut land_n = 0;
         for q in 0..64 {
             for r in 0..64 {
@@ -661,6 +676,14 @@ mod tests {
             }
         }
         assert_eq!(land_n, 176);
+    }
+
+    #[test]
+    fn ore_rules_match_python() {
+        assert_eq!(
+            ORE_RULES.map(|(_, d, thr, sc)| (d, (thr * 100.0) as i32, (sc * 10.0) as i32)),
+            [(3, 50, 32), (7, 55, 28), (14, 60, 26), (24, 70, 22)]
+        );
     }
 }
 
