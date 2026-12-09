@@ -1042,16 +1042,16 @@ impl Game {
                 };
                 if dest.count == 0 {
                     *dest = slot.clone();
-                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0 };
+                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0, uses: 0 };
                 } else if dest.id == slot.id {
                     dest.count = dest.count.saturating_add(slot.count);
-                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0 };
+                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0, uses: 0 };
                 }
             }
             Some(Panel::Chest(i)) => {
                 let left = self.save.chests[i].deposit(slot.id, slot.count);
                 if left == 0 {
-                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0 };
+                    self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0, uses: 0 };
                 } else {
                     self.save.hotbar[sel].count = left;
                 }
@@ -1126,7 +1126,7 @@ impl Game {
             Some(Panel::Kiln(i)) => {
                 let out = self.save.kilns[i].output.clone();
                 if out.count > 0 {
-                    self.save.kilns[i].output = tidewake_core::save::Slot { id: 0, count: 0 };
+                    self.save.kilns[i].output = tidewake_core::save::Slot { id: 0, count: 0, uses: 0 };
                     Some(out)
                 } else {
                     None

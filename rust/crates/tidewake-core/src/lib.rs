@@ -2,6 +2,7 @@
 //!
 //! The Python package remains the spec. This crate has no window and no GPU.
 
+pub mod bag;
 pub mod biomes;
 pub mod cache;
 pub mod chunk;

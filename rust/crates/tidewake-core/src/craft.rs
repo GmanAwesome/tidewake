@@ -25,6 +25,8 @@ struct Book {
     groups: HashMap<String, Vec<u16>>,
     names: HashMap<u16, String>,
     food: HashMap<u16, i32>,
+    stack: HashMap<u16, u16>,
+    tool: HashMap<u16, bool>,
     smelt: HashMap<u16, u16>,
     fuel: HashMap<u16, f32>,
 }
@@ -44,6 +46,14 @@ struct RawItem {
     id: u16,
     name: String,
     food: i32,
+    #[serde(default = "stack_64")]
+    stack: u16,
+    #[serde(default)]
+    kind: String,
+}
+
+fn stack_64() -> u16 {
+    64
 }
 
 #[derive(Deserialize)]
@@ -91,15 +101,94 @@ fn book() -> &'static Book {
             .collect();
         let names = raw.items.iter().map(|i| (i.id, i.name.clone())).collect();
         let food = raw.items.iter().filter(|i| i.food > 0).map(|i| (i.id, i.food)).collect();
+        let stack = raw.items.iter().map(|i| (i.id, i.stack.max(1))).collect();
+        let tool = raw.items.iter().map(|i| (i.id, i.kind == "tool")).collect();
         let smelt = raw.smelt.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let fuel = raw.fuel.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let _ = raw.named;
-        Book { recipes, groups: raw.groups, names, food, smelt, fuel }
+        Book { recipes, groups: raw.groups, names, food, stack, tool, smelt, fuel }
     })
+}
+
+/// Every recipe, in the Python table order.
+pub fn recipes() -> &'static [Recipe] {
+    &book().recipes
 }
 
 pub fn name_of(id: u16) -> String {
     book().names.get(&id).cloned().unwrap_or_else(|| format!("item {id}"))
+}
+
+pub fn stack_of(id: u16) -> u16 {
+    book().stack.get(&id).copied().unwrap_or(64).max(1)
+}
+
+/// Tools never merge, matching `click_slot`.
+pub fn is_tool(id: u16) -> bool {
+    book().tool.get(&id).copied().unwrap_or(false)
+}
+
+/// Durability a fresh tool, rod or hoe is born with. `0` means the item does not wear.
+pub fn fresh_uses(id: u16) -> u16 {
+    match id {
+        274..=277 => 60,
+        278..=281 => 130,
+        282..=285 => 260,
+        286..=289 => 520,
+        290..=293 => 1600,
+        294 => 80,
+        311 => 100,
+        _ => 0,
+    }
+}
+
+pub fn ing_name(ing: Ing) -> String {
+    match ing {
+        Ing::Id(id) => name_of(id),
+        Ing::Group("stoneish") => "any stone".into(),
+        Ing::Group("patterned_tiles") => "any Patterned Tile".into(),
+        Ing::Group("terrazzos") => "any Terrazzo".into(),
+        Ing::Group("woven_panels") => "any Woven Panel".into(),
+        Ing::Group("stained_glasss") => "any Stained Glass".into(),
+        Ing::Group("crystal_lamps") => "any Crystal Lamp".into(),
+        Ing::Group("banners") => "any Banner".into(),
+        Ing::Group(g) => format!("any {}", g.replace('_', " ")),
+    }
+}
+
+pub fn group_has(group: &str, id: u16) -> bool {
+    in_group(group, id)
+}
+
+pub fn recipe_size(rows: &[Vec<Option<Ing>>]) -> usize {
+    let w = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    rows.len().max(w)
+}
+
+/// Ingredient counts for the recipe book. Groups stay groups.
+pub fn recipe_needs(rows: &[Vec<Option<Ing>>]) -> Vec<(Ing, u16)> {
+    let mut order: Vec<Ing> = Vec::new();
+    let mut counts: Vec<u16> = Vec::new();
+    for row in rows {
+        for cell in row {
+            let Some(ing) = cell else { continue };
+            if let Some(i) = order.iter().position(|e| ing_eq(*e, *ing)) {
+                counts[i] += 1;
+            } else {
+                order.push(*ing);
+                counts.push(1);
+            }
+        }
+    }
+    order.into_iter().zip(counts).collect()
+}
+
+fn ing_eq(a: Ing, b: Ing) -> bool {
+    match (a, b) {
+        (Ing::Id(x), Ing::Id(y)) => x == y,
+        (Ing::Group(x), Ing::Group(y)) => x == y,
+        _ => false,
+    }
 }
 
 pub fn food_of(id: u16) -> i32 {

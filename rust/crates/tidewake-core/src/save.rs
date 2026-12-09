@@ -13,10 +13,13 @@ use crate::craft::{self, BERRIES, LOAF};
 
 pub use crate::craft::{BERRIES as BERRY, LOAF as SKYLOAF};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Slot {
     pub id: u16,
     pub count: u16,
+    /// Uses left on a tool. `0` on a fresh stack means "not a tool" or "unused".
+    #[serde(default)]
+    pub uses: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +36,9 @@ pub struct SkySave {
     pub health: f32,
     pub food: f32,
     pub hotbar: Vec<Slot>,
+    /// The 27 slots above the hotbar. Together with `hotbar` this is the 36-slot backpack.
+    #[serde(default)]
+    pub bag: Vec<Slot>,
     pub selected: usize,
     #[serde(default)]
     pub regen_t: f32,
@@ -74,11 +80,12 @@ impl SkySave {
             health: 20.0,
             food: 20.0,
             hotbar: {
-                let mut slots = vec![Slot { id: 0, count: 0 }; 9];
-                slots[0] = Slot { id: LOAF, count: 4 };
-                slots[1] = Slot { id: BERRIES, count: 6 };
+                let mut slots = vec![Slot::empty(); 9];
+                slots[0] = Slot { id: LOAF, count: 4, uses: 0 };
+                slots[1] = Slot { id: BERRIES, count: 6, uses: 0 };
                 slots
             },
+            bag: vec![Slot::empty(); 27],
             selected: 0,
             regen_t: 0.0,
             edits: Vec::new(),
@@ -153,7 +160,7 @@ impl SkySave {
     /// Pocket 2×2 from the first four hotbar slots, using the Python recipe table.
     pub fn craft_pocket(&mut self) -> bool {
         while self.hotbar.len() < 4 {
-            self.hotbar.push(Slot { id: 0, count: 0 });
+            self.hotbar.push(Slot { id: 0, count: 0, uses: 0 });
         }
         let cell = |s: &Slot| if s.count > 0 { Some(s.id) } else { None };
         let grid = vec![
@@ -169,19 +176,49 @@ impl SkySave {
                 }
             }
         }
-        self.give(id, count);
+        let _ = self.give(id, count);
         true
     }
 
-    pub fn give(&mut self, id: u16, count: u16) {
-        if let Some(slot) = self.hotbar.iter_mut().find(|s| s.id == id && s.count > 0) {
-            slot.count = slot.count.saturating_add(count);
-            return;
+    pub fn ensure_inv(&mut self) {
+        if self.hotbar.len() < 9 {
+            self.hotbar.resize(9, Slot::empty());
         }
-        if let Some(slot) = self.hotbar.iter_mut().find(|s| s.id == 0 || s.count == 0) {
-            slot.id = id;
-            slot.count = count;
+        if self.bag.len() < 27 {
+            self.bag.resize(27, Slot::empty());
         }
+    }
+
+    /// Add items to the hotbar, then the bag. Returns how many did not fit.
+    pub fn give(&mut self, id: u16, count: u16) -> u16 {
+        self.ensure_inv();
+        let uses = craft::fresh_uses(id);
+        let left = crate::bag::add_into(&mut self.hotbar, id, count, uses);
+        crate::bag::add_into(&mut self.bag, id, left, uses)
+    }
+
+    pub fn count_item(&self, id: u16) -> u16 {
+        crate::bag::count_of(&self.hotbar, id) + crate::bag::count_of(&self.bag, id)
+    }
+
+    pub fn remove_item(&mut self, id: u16, mut count: u16) -> bool {
+        self.ensure_inv();
+        for slots in [&mut self.hotbar, &mut self.bag] {
+            for slot in slots.iter_mut() {
+                if count == 0 {
+                    break;
+                }
+                if slot.id == id && slot.count > 0 {
+                    let k = slot.count.min(count);
+                    slot.count -= k;
+                    count -= k;
+                    if slot.count == 0 {
+                        *slot = Slot::empty();
+                    }
+                }
+            }
+        }
+        count == 0
     }
 
     pub fn selected_label(&self) -> String {
@@ -243,10 +280,10 @@ mod tests {
         assert!(s.eat());
         assert!((s.food - 10.0).abs() < 1e-3, "{}", s.food);
         assert!((s.health - 9.5).abs() < 1e-3, "{}", s.health);
-        s.hotbar[0] = Slot { id: crate::craft::HEARTWOOD, count: 1 };
-        s.hotbar[1] = Slot { id: 0, count: 0 };
-        s.hotbar[2] = Slot { id: 0, count: 0 };
-        s.hotbar[3] = Slot { id: 0, count: 0 };
+        s.hotbar[0] = Slot { id: crate::craft::HEARTWOOD, count: 1, uses: 0 };
+        s.hotbar[1] = Slot { id: 0, count: 0, uses: 0 };
+        s.hotbar[2] = Slot { id: 0, count: 0, uses: 0 };
+        s.hotbar[3] = Slot { id: 0, count: 0, uses: 0 };
         assert!(s.craft_pocket());
         assert!(s.hotbar.iter().any(|x| x.id == crate::craft::PLANKS && x.count == 4));
     }

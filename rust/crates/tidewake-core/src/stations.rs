@@ -23,9 +23,9 @@ impl Kiln {
             q,
             r,
             y,
-            input: Slot { id: 0, count: 0 },
-            fuel: Slot { id: 0, count: 0 },
-            output: Slot { id: 0, count: 0 },
+            input: Slot { id: 0, count: 0, uses: 0 },
+            fuel: Slot { id: 0, count: 0, uses: 0 },
+            output: Slot { id: 0, count: 0, uses: 0 },
             burn: 0.0,
             prog: 0.0,
         }
@@ -83,7 +83,7 @@ pub struct Chest {
 
 impl Chest {
     pub fn at(q: i64, r: i64, y: i32) -> Self {
-        Self { q, r, y, slots: vec![Slot { id: 0, count: 0 }; 27] }
+        Self { q, r, y, slots: vec![Slot { id: 0, count: 0, uses: 0 }; 27] }
     }
 
     pub fn deposit(&mut self, id: u16, count: u16) -> u16 {
@@ -118,8 +118,8 @@ mod tests {
     #[test]
     fn emberite_smelts_stone_into_polished_stone() {
         let mut kiln = Kiln::at(0, 0, 1);
-        kiln.input = Slot { id: 1, count: 1 };
-        kiln.fuel = Slot { id: 257, count: 1 };
+        kiln.input = Slot { id: 1, count: 1, uses: 0 };
+        kiln.fuel = Slot { id: 257, count: 1, uses: 0 };
         assert!(!kiln.tick(0.05));
         assert_eq!(kiln.fuel.count, 0);
         assert!(kiln.burn > 60.0);
