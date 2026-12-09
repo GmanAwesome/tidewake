@@ -6,11 +6,11 @@ use tidewake_core::craft::{self, Ing};
 use tidewake_core::hex::{self, cell_at, center};
 use tidewake_core::materials::id;
 use tidewake_core::noise::hash_ints;
-use tidewake_core::player::raycast;
+use tidewake_core::player::{raycast, Cells};
 use tidewake_core::pyrandom::PyRng;
 use tidewake_core::save::Slot;
-use tidewake_core::{farm, fish, tide};
-use tidewake_ui::{Screen, UiAction, UiRecipe, UiSlot};
+use tidewake_core::tide;
+use tidewake_ui::{Screen, UiRecipe, UiSlot};
 
 use crate::game::{Game, Loose, Panel};
 use crate::sfx::Cue;
@@ -324,21 +324,18 @@ impl Game {
 
     fn shift_kiln(&mut self, index: usize) {
         let Some(Panel::Kiln(ki)) = self.panel else { return };
-        let Some(kiln) = self.save.kilns.get_mut(ki) else { return };
-        let slot = match index {
-            0 => kiln.input,
-            1 => kiln.fuel,
-            _ => kiln.output,
+        let slot = {
+            let Some(kiln) = self.save.kilns.get(ki) else { return };
+            match index {
+                0 => kiln.input,
+                1 => kiln.fuel,
+                _ => kiln.output,
+            }
         };
         if slot.is_empty() {
             return;
         }
-        let left = {
-            // give_stack needs &mut save while kiln is borrowed. Copy first.
-            slot
-        };
-        drop(kiln);
-        let remain = self.save.give_stack(left);
+        let remain = self.save.give_stack(slot);
         if let Some(kiln) = self.save.kilns.get_mut(ki) {
             let dest = match index {
                 0 => &mut kiln.input,
@@ -473,7 +470,7 @@ impl Game {
             let Some((sx, sy, sz, _)) = self.ground_spot(x, z) else { continue };
             let (q, r) = cell_at(sx, sz);
             let ly = (sy / tidewake_core::config::LAYER).floor() as i32;
-            let bright = [(0i64, 0i64)].into_iter().chain(hex::DIRS).any(|(dq, dr)| {
+            let bright = std::iter::once((0i64, 0i64)).chain(hex::DIRS.into_iter().map(|(dq, dr)| (dq as i64, dr as i64))).any(|(dq, dr)| {
                 (0..2).any(|dy| {
                     let m = self.get(q + dq, r + dr, ly + dy);
                     m == id::GLOWSTICK || m == id::LANTERN || m == id::LUMEN_LAMP

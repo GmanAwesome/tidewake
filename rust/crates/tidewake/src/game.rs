@@ -587,17 +587,19 @@ impl Game {
         }
         if self.screen == Screen::Play {
             let (px, py, pz) = (self.player.x, self.player.y + 1.0, self.player.z);
-            self.motes.retain(|(x, y, z)| {
+            let motes = std::mem::take(&mut self.motes);
+            let mut keep = Vec::new();
+            for (x, y, z) in motes {
                 let d = ((x - px).powi(2) + (y - py).powi(2) + (z - pz).powi(2)).sqrt();
                 if d < 1.4 {
                     let _ = self.save.give(263, 1);
                     self.save.stats.motes += 1;
                     self.cue(Cue::Chime);
-                    false
                 } else {
-                    true
+                    keep.push((x, y, z));
                 }
-            });
+            }
+            self.motes = keep;
         }
         }
         }
@@ -983,10 +985,10 @@ impl Game {
     }
 
     pub(crate) fn grow_crops(&mut self, dt: f32) {
+        let wet: Vec<bool> = self.crops.iter().map(|crop| farm::hydrated(self, crop.0, crop.1, crop.2.saturating_sub(1))).collect();
         let mut grown = Vec::new();
-        for crop in &mut self.crops {
+        for (crop, wet) in self.crops.iter_mut().zip(wet) {
             crop.3 += dt;
-            let wet = farm::hydrated(self, crop.0, crop.1, crop.2.saturating_sub(1));
             if crop.3 >= farm::grow_interval(wet) {
                 crop.3 = 0.0;
                 grown.push((crop.0, crop.1, crop.2));
