@@ -115,6 +115,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(game) = self.game.as_mut() {
+                    if button == MouseButton::Left {
+                        game.mouse_left = state == ElementState::Pressed;
+                    }
                     if game.screen == Screen::Play {
                         if !game.grabbed && state == ElementState::Pressed {
                             let _ = window.set_cursor_grab(CursorGrabMode::Locked);

@@ -41,6 +41,21 @@ pub enum UiAction {
     SeedPop,
     SliderStep(i32),
     SliderNudge(i32),
+    FocusName,
+    FocusSeed,
+    RollSeed,
+    ResetShape,
+    SetDreamer(bool),
+    SliderSet(usize, i32),
+    GrabSlider(usize),
+    SelectSky(usize),
+    LoadSelected,
+    SkyScroll(i32),
+    OpenRename,
+    OpenLetGo,
+    ConfirmLetGo,
+    CancelModal,
+    CommitRename,
 }
 
 /// One hotbar or backpack cell. An empty label means the slot is empty.
@@ -94,6 +109,16 @@ pub struct UiModel {
     pub spires: u32,
     pub gifts: String,
     pub bearings: Vec<Bearing>,
+    pub sky_title: String,
+    pub focus_name: bool,
+    pub dreamer_pick: bool,
+    pub drag_slider: Option<usize>,
+    pub sky_sel: Option<usize>,
+    pub sky_scroll: i32,
+    /// 0 none, 1 rename, 2 let-go confirm.
+    pub modal: u8,
+    pub rename_text: String,
+    pub sky_info: Vec<String>,
     pub toast_title: String,
     pub toast_sub: String,
     pub toast_left: f32,
@@ -184,15 +209,34 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
     if input.left_pressed {
         actions.extend(hit(model, input.cursor[0], input.cursor[1], fw, fh));
     }
-    if model.screen == Screen::NewSky {
+    let typing = model.screen == Screen::NewSky || model.modal == 1;
+    if typing {
         if !input.text.is_empty() {
             actions.push(UiAction::SeedPush(input.text.clone()));
         }
         if input.backspace {
             actions.push(UiAction::SeedPop);
         }
+    }
+    if model.screen == Screen::NewSky && input.enter {
+        actions.push(UiAction::Dream);
+    }
+    if model.modal == 1 && input.enter {
+        actions.push(UiAction::CommitRename);
+    }
+    if model.screen == Screen::Skies && model.modal == 0 {
         if input.enter {
-            actions.push(UiAction::Dream);
+            actions.push(UiAction::LoadSelected);
+        }
+        if input.scroll.abs() > 0.05 {
+            actions.push(UiAction::SkyScroll(if input.scroll > 0.0 { -1 } else { 1 }));
+        }
+    }
+    if input.left_down {
+        if let Some(index) = model.drag_slider {
+            if let Some(value) = world_slider_value(input.fw, input.fh, input.cursor[0], index) {
+                actions.push(UiAction::SliderSet(index, value));
+            }
         }
     }
     // World-shape sliders belong to Dream a New Sky only. Settings arrows
@@ -219,7 +263,7 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
         font_verts,
         icon_verts,
         actions,
-        captures_keyboard: model.screen == Screen::NewSky || model.command.is_some(),
+        captures_keyboard: model.screen == Screen::NewSky || model.modal == 1 || model.command.is_some(),
         captures_mouse: menu || model.screen == Screen::Loading,
     }
 }
@@ -277,11 +321,26 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             if model.listed.is_empty() {
                 ui.text(1, "No skies yet. Dream one up!", fw * 0.5, chrome.panel.y + chrome.panel.h * 0.46, 16.0, muted, true);
             } else {
-                for (name, b) in model.listed.iter().take(6).zip(chrome.rows) {
-                    ui.rect(b.x, b.y, b.w, b.h, [1.0, 1.0, 1.0, 1.0]);
+                let start = model.sky_scroll.max(0) as usize;
+                for (i, b) in chrome.rows.iter().enumerate() {
+                    let Some(name) = model.listed.get(start + i) else { break };
+                    let sel = model.sky_sel == Some(start + i);
+                    let hover = b.hit(input.cursor[0], input.cursor[1]);
+                    if sel {
+                        ui.round_rect(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 12.0, peach);
+                    }
+                    ui.round_rect(b.x, b.y, b.w, b.h, 10.0, if sel { [1.0, 0.93, 0.88, 1.0] } else if hover { white } else { [0.97, 0.95, 0.97, 1.0] });
                     ui.hexagon(b.x + 28.0, b.y + b.h * 0.5, 14.0, [0.80, 0.84, 0.96, 1.0]);
-                    ui.text(2, name, b.x + 56.0, b.y + b.h * 0.62, 16.0, ink, false);
+                    ui.text(2, name, b.x + 56.0, b.y + b.h * 0.42, 16.0, ink, false);
+                    let info = model.sky_info.get(start + i).map(|s| s.as_str()).unwrap_or("");
+                    ui.text(1, info, b.x + 56.0, b.y + b.h * 0.74, 12.0, muted, false);
                 }
+                if model.listed.len() > 6 {
+                    ui.text(1, "scroll for more", fw * 0.5, chrome.actions[0].y - 16.0, 12.0, muted, true);
+                }
+            }
+            if model.modal == 1 || model.modal == 2 {
+                draw_sky_modal(ui, model, input, fw, fh, ink, muted, white);
             }
             let labels = ["Enter", "New Sky", "Rename", "Let go", "Back"];
             for (i, (label, b)) in labels.iter().zip(chrome.actions).enumerate() {
@@ -293,24 +352,38 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             let (panel, dream, back) = newsky_chrome(fw, fh);
             paper_panel(ui, panel);
             ui.text(0, "Dream a New Sky", panel.x + 28.0, panel.y + 42.0, 32.0, ink, false);
-            ui.text(1, "Name", panel.x + 28.0, panel.y + 88.0, 12.0, muted, false);
-            ui.rect(panel.x + 28.0, panel.y + 96.0, panel.w * 0.28, 36.0, white);
-            ui.text(1, "My Sky", panel.x + 40.0, panel.y + 120.0, 16.0, ink, false);
-            ui.text(1, "Seed (or empty for a surprise)", panel.x + panel.w * 0.34, panel.y + 88.0, 12.0, muted, false);
-            ui.rect(panel.x + panel.w * 0.34, panel.y + 96.0, panel.w * 0.28, 36.0, [1.0, 1.0, 1.0, 1.0]);
-            let shown = if model.seed_text.is_empty() { "surprise me" } else { model.seed_text.as_str() };
-            ui.text(1, shown, panel.x + panel.w * 0.34 + 12.0, panel.y + 120.0, 16.0, ink, false);
-            ui.text(2, "World shape", panel.x + 28.0, panel.y + 156.0, 14.0, ink, false);
-            for i in 0..12 {
-                let col = i % 2;
-                let row = i / 2;
-                let x = panel.x + 28.0 + col as f32 * (panel.w * 0.48);
-                let y = panel.y + 176.0 + row as f32 * 42.0;
-                let on = model.slider % 12 == i;
-                ui.rect(x, y, panel.w * 0.44, 34.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [0.97, 0.95, 0.98, 1.0] });
-                ui.text(1, &format!("{}    {}", LABELS[i], model.settings.get(KEYS[i])), x + 10.0, y + 24.0, 13.0, ink, false);
+            let reset = Button { x: panel.x + panel.w - 148.0, y: panel.y + 18.0, w: 120.0, h: 32.0 };
+            pill(ui, reset, "Reset", false, input);
+            let name_b = Button { x: panel.x + 28.0, y: panel.y + 96.0, w: panel.w * 0.28, h: 36.0 };
+            let seed_b = Button { x: panel.x + panel.w * 0.34, y: name_b.y, w: panel.w * 0.22, h: 36.0 };
+            let roll = Button { x: seed_b.x + seed_b.w + 8.0, y: name_b.y, w: 72.0, h: 36.0 };
+            ui.text(1, "Name", name_b.x, name_b.y - 6.0, 12.0, muted, false);
+            text_field(ui, name_b, &model.sky_title, "My Sky", model.focus_name, model.time);
+            ui.text(1, "Seed (or empty for a surprise)", seed_b.x, seed_b.y - 6.0, 12.0, muted, false);
+            text_field(ui, seed_b, &model.seed_text, "surprise me", !model.focus_name, model.time);
+            pill(ui, roll, "Roll", false, input);
+            let mode_x = roll.x + roll.w + 16.0;
+            ui.text(1, "Way of play", mode_x, name_b.y - 6.0, 12.0, muted, false);
+            for (i, (label, on)) in [("Wanderer", !model.dreamer_pick), ("Dreamer", model.dreamer_pick)].iter().enumerate() {
+                let b = Button { x: mode_x + i as f32 * 110.0, y: name_b.y, w: 104.0, h: 36.0 };
+                ui.round_rect(b.x, b.y, b.w, b.h, 10.0, if *on { [1.0, 0.93, 0.88, 1.0] } else { [0.97, 0.95, 0.98, 1.0] });
+                ui.text(2, label, b.x + b.w * 0.5, b.y + 24.0, 13.0, ink, true);
             }
-            ui.text(1, "Arrows pick a slider and change it. Enter dreams the sky.", panel.x + 28.0, panel.y + panel.h - 78.0, 13.0, muted, false);
+            ui.text(2, "World shape", panel.x + 28.0, panel.y + 156.0, 14.0, ink, false);
+            for (i, b) in world_sliders(panel).iter().copied().enumerate() {
+                let on = model.slider % 12 == i || model.drag_slider == Some(i);
+                let value = model.settings.get(KEYS[i]);
+                ui.round_rect(b.x, b.y, b.w, b.h, 8.0, if on { [1.0, 0.96, 0.92, 1.0] } else { [0.97, 0.95, 0.98, 1.0] });
+                ui.text(1, LABELS[i], b.x + 10.0, b.y + 22.0, 12.0, ink, false);
+                let (tx0, tx1) = (b.x + b.w * 0.42, b.x + b.w - 46.0);
+                let ty = b.y + b.h * 0.5;
+                let t = value as f32 / 100.0;
+                ui.round_rect(tx0, ty - 3.0, (tx1 - tx0).max(8.0), 6.0, 3.0, [0.85, 0.83, 0.91, 1.0]);
+                ui.round_rect(tx0, ty - 3.0, (tx1 - tx0).max(8.0) * t, 6.0, 3.0, [0.55, 0.50, 0.86, 1.0]);
+                ui.hexagon(tx0 + (tx1 - tx0) * t, ty, 7.0, white);
+                ui.text(2, &format!("{value}"), b.x + b.w - 8.0, b.y + 22.0, 12.0, muted, false);
+            }
+            ui.text(1, "Drag a slider, or use the arrows. Enter dreams the sky.", panel.x + 28.0, panel.y + panel.h - 78.0, 13.0, muted, false);
             pill(ui, dream, "Dream it", true, input);
             pill(ui, back, "Back", false, input);
         }
@@ -543,31 +616,60 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
             }
         }
         Screen::Skies => {
+            if model.modal != 0 {
+                out.extend(hit_sky_modal(mx, my, fw, fh, model.modal));
+                return out;
+            }
             let chrome = skies_chrome(fw, fh);
+            let start = model.sky_scroll.max(0) as usize;
             let mut hit_sky = None;
-            for (name, b) in model.listed.iter().take(6).zip(chrome.rows) {
-                if b.hit(mx, my) {
-                    hit_sky = Some(name.clone());
+            for (i, b) in chrome.rows.iter().enumerate() {
+                if b.hit(mx, my) && start + i < model.listed.len() {
+                    hit_sky = Some(start + i);
                 }
             }
-            if let Some(name) = hit_sky {
-                out.push(UiAction::LoadSky(name));
+            if let Some(index) = hit_sky {
+                out.push(UiAction::SelectSky(index));
             } else if chrome.actions[0].hit(mx, my) {
-                if let Some(name) = model.listed.first() {
-                    out.push(UiAction::LoadSky(name.clone()));
-                }
+                out.push(UiAction::LoadSelected);
             } else if chrome.actions[1].hit(mx, my) {
                 out.push(UiAction::OpenNewSky);
+            } else if chrome.actions[2].hit(mx, my) {
+                out.push(UiAction::OpenRename);
+            } else if chrome.actions[3].hit(mx, my) {
+                out.push(UiAction::OpenLetGo);
             } else if chrome.actions[4].hit(mx, my) {
                 out.push(UiAction::ShowTitle);
             }
         }
         Screen::NewSky => {
-            let (_, dream, back) = newsky_chrome(fw, fh);
-            if dream.hit(mx, my) {
+            let (panel, dream, back) = newsky_chrome(fw, fh);
+            let name_b = Button { x: panel.x + 28.0, y: panel.y + 96.0, w: panel.w * 0.28, h: 36.0 };
+            let seed_b = Button { x: panel.x + panel.w * 0.34, y: name_b.y, w: panel.w * 0.22, h: 36.0 };
+            let roll = Button { x: seed_b.x + seed_b.w + 8.0, y: name_b.y, w: 72.0, h: 36.0 };
+            let reset = Button { x: panel.x + panel.w - 148.0, y: panel.y + 18.0, w: 120.0, h: 32.0 };
+            let mode_x = roll.x + roll.w + 16.0;
+            if name_b.hit(mx, my) {
+                out.push(UiAction::FocusName);
+            } else if seed_b.hit(mx, my) {
+                out.push(UiAction::FocusSeed);
+            } else if roll.hit(mx, my) {
+                out.push(UiAction::RollSeed);
+            } else if reset.hit(mx, my) {
+                out.push(UiAction::ResetShape);
+            } else if (Button { x: mode_x, y: name_b.y, w: 104.0, h: 36.0 }).hit(mx, my) {
+                out.push(UiAction::SetDreamer(false));
+            } else if (Button { x: mode_x + 110.0, y: name_b.y, w: 104.0, h: 36.0 }).hit(mx, my) {
+                out.push(UiAction::SetDreamer(true));
+            } else if dream.hit(mx, my) {
                 out.push(UiAction::Dream);
             } else if back.hit(mx, my) {
                 out.push(UiAction::ShowSkies);
+            } else if let Some(i) = world_sliders(panel).iter().position(|b| b.hit(mx, my)) {
+                if let Some(value) = world_slider_value(fw, fh, mx, i) {
+                    out.push(UiAction::GrabSlider(i));
+                    out.push(UiAction::SliderSet(i, value));
+                }
             }
         }
         Screen::Settings => {
@@ -618,6 +720,81 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
 
 pub fn from_bottom(fh: f32, bottom: f32, h: f32) -> f32 {
     fh - bottom - h
+}
+
+fn world_sliders(panel: Button) -> [Button; 12] {
+    std::array::from_fn(|i| {
+        let col = i % 2;
+        let row = i / 2;
+        Button {
+            x: panel.x + 28.0 + col as f32 * (panel.w * 0.48),
+            y: panel.y + 176.0 + row as f32 * 42.0,
+            w: panel.w * 0.44,
+            h: 34.0,
+        }
+    })
+}
+
+fn world_slider_value(fw: f32, fh: f32, mx: f32, index: usize) -> Option<i32> {
+    let (panel, _, _) = newsky_chrome(fw, fh);
+    let b = world_sliders(panel).get(index % 12).copied()?;
+    let tx0 = b.x + b.w * 0.42;
+    let tx1 = b.x + b.w - 46.0;
+    let t = ((mx - tx0) / (tx1 - tx0).max(1.0)).clamp(0.0, 1.0);
+    Some((t * 100.0).round() as i32)
+}
+
+fn text_field(ui: &mut Writer, b: Button, value: &str, placeholder: &str, focused: bool, time: f32) {
+    ui.round_rect(b.x, b.y, b.w, b.h, 8.0, [1.0, 1.0, 1.0, 1.0]);
+    if focused {
+        ui.round_rect(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 10.0, [0.98, 0.62, 0.52, 1.0]);
+        ui.round_rect(b.x, b.y, b.w, b.h, 8.0, [1.0, 1.0, 1.0, 1.0]);
+    }
+    let shown = if value.is_empty() { placeholder } else { value };
+    let col = if value.is_empty() { [0.62, 0.60, 0.70, 1.0] } else { [0.24, 0.22, 0.34, 1.0] };
+    ui.text(1, shown, b.x + 10.0, b.y + 24.0, 15.0, col, false);
+    if focused && !value.is_empty() && (time * 2.0) as i32 % 2 == 0 {
+        let tw = ui.fonts.width(1, value, 15.0);
+        ui.rect(b.x + 12.0 + tw, b.y + 8.0, 2.0, b.h - 16.0, [0.98, 0.62, 0.52, 1.0]);
+    }
+}
+
+fn draw_sky_modal(ui: &mut Writer, model: &UiModel, input: &UiInput, fw: f32, fh: f32, ink: [f32; 4], muted: [f32; 4], _white: [f32; 4]) {
+    ui.rect(0.0, 0.0, fw, fh, [0.16, 0.12, 0.24, 0.35]);
+    let pw = 500.0;
+    let ph = 210.0;
+    let panel = Button { x: (fw - pw) * 0.5, y: (fh - ph) * 0.5, w: pw, h: ph };
+    paper_panel(ui, panel);
+    let bw = (pw - 72.0) / 2.0;
+    let left = Button { x: panel.x + 30.0, y: panel.y + ph - 66.0, w: bw, h: 40.0 };
+    let right = Button { x: left.x + bw + 12.0, y: left.y, w: bw, h: 40.0 };
+    if model.modal == 1 {
+        ui.text(0, "Rename Sky", panel.x + pw * 0.5, panel.y + 44.0, 22.0, ink, true);
+        text_field(ui, Button { x: panel.x + 30.0, y: panel.y + 70.0, w: pw - 60.0, h: 40.0 }, &model.rename_text, "", true, model.time);
+        pill(ui, left, "Save", true, input);
+        pill(ui, right, "Cancel", false, input);
+    } else {
+        ui.text(0, "Let this sky go?", panel.x + pw * 0.5, panel.y + 48.0, 20.0, ink, true);
+        ui.text(1, "This sky and everything you shaped in it will drift away for good.", panel.x + pw * 0.5, panel.y + 84.0, 12.0, muted, true);
+        pill(ui, left, "Let it go", true, input);
+        pill(ui, right, "Keep it", false, input);
+    }
+}
+
+fn hit_sky_modal(mx: f32, my: f32, fw: f32, fh: f32, modal: u8) -> Vec<UiAction> {
+    let pw = 500.0;
+    let ph = 210.0;
+    let panel = Button { x: (fw - pw) * 0.5, y: (fh - ph) * 0.5, w: pw, h: ph };
+    let bw = (pw - 72.0) / 2.0;
+    let left = Button { x: panel.x + 30.0, y: panel.y + ph - 66.0, w: bw, h: 40.0 };
+    let right = Button { x: left.x + bw + 12.0, y: left.y, w: bw, h: 40.0 };
+    let mut out = Vec::new();
+    if left.hit(mx, my) {
+        out.push(if modal == 1 { UiAction::CommitRename } else { UiAction::ConfirmLetGo });
+    } else if right.hit(mx, my) {
+        out.push(UiAction::CancelModal);
+    }
+    out
 }
 
 pub fn ui_scale(fw: f32, fh: f32) -> f32 {

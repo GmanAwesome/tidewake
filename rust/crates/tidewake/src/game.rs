@@ -91,6 +91,17 @@ pub(crate) struct Game {
     pub(crate) toast_title: String,
     pub(crate) toast_sub: String,
     pub(crate) toast_left: f32,
+    pub(crate) sky_title: String,
+    pub(crate) focus_name: bool,
+    pub(crate) dreamer_pick: bool,
+    pub(crate) drag_slider: Option<usize>,
+    pub(crate) sky_sel: Option<usize>,
+    pub(crate) sky_scroll: i32,
+    pub(crate) modal: u8,
+    pub(crate) rename_text: String,
+    pub(crate) sky_info: Vec<String>,
+    pub(crate) mouse_left: bool,
+    pub(crate) last_sky: Option<(usize, std::time::Instant)>,
     pub(crate) time: f32,
     pub(crate) save: SkySave,
     pub(crate) spawn: (f64, f64, f64),
@@ -186,6 +197,17 @@ impl Game {
             toast_title: String::new(),
             toast_sub: String::new(),
             toast_left: 0.0,
+            sky_title: "My Sky".into(),
+            focus_name: true,
+            dreamer_pick: false,
+            drag_slider: None,
+            sky_sel: None,
+            sky_scroll: 0,
+            modal: 0,
+            rename_text: String::new(),
+            sky_info: Vec::new(),
+            mouse_left: false,
+            last_sky: None,
             time: 0.0,
             save: SkySave::fresh("unsaved", 7, false, 0.0, 40.0, 0.0),
             spawn: (0.0, 40.0, 0.0),
@@ -1170,6 +1192,10 @@ impl Game {
         self.ui_in.fw = fw;
         self.ui_in.fh = fh;
         self.ui_in.cursor = self.mouse;
+        if !self.mouse_left {
+            self.drag_slider = None;
+        }
+        self.ui_in.left_down = self.mouse_left;
         self.ui_in.left_pressed = self.clicked;
         self.ui_in.shift = self.keys.crouch;
         let model = self.ui_model();
@@ -1239,6 +1265,15 @@ impl Game {
             spires: self.save.stats.spires,
             gifts: self.gift_line(),
             bearings: self.wayfinder(),
+            sky_title: self.sky_title.clone(),
+            focus_name: self.focus_name,
+            dreamer_pick: self.dreamer_pick,
+            drag_slider: self.drag_slider,
+            sky_sel: self.sky_sel,
+            sky_scroll: self.sky_scroll,
+            modal: self.modal,
+            rename_text: self.rename_text.clone(),
+            sky_info: self.sky_info.clone(),
             toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
             toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
             toast_left: self.toast_left,
@@ -1248,8 +1283,9 @@ impl Game {
     pub(crate) fn apply_ui(&mut self, action: UiAction) {
         match action {
             UiAction::OpenSkies => {
-                self.listed = save::list(&save::skies_dir());
+                self.refresh_skies();
                 self.screen = Screen::Skies;
+                self.modal = 0;
             }
             UiAction::BeginTutorial => self.begin(true, 1),
             UiAction::OpenSettings => {
@@ -1266,6 +1302,10 @@ impl Game {
             UiAction::OpenNewSky => {
                 self.screen = Screen::NewSky;
                 self.seed_text.clear();
+                self.focus_name = true;
+                if self.sky_title.trim().is_empty() {
+                    self.sky_title = "My Sky".into();
+                }
             }
             UiAction::ShowTitle => self.screen = Screen::Title,
             UiAction::Dream => self.dream(),
@@ -1284,32 +1324,156 @@ impl Game {
             }
             UiAction::SetTab(tab) => self.journal_tab = tab,
             UiAction::CloseBackpack => self.screen = Screen::Play,
-            UiAction::SeedPush(text) => {
-                if text.chars().all(|c| c.is_ascii_digit() || c == '-') && self.seed_text.len() < 18 {
-                    self.seed_text.push_str(&text);
-                }
-            }
-            UiAction::SeedPop => { self.seed_text.pop(); }
+            UiAction::SeedPush(text) => self.push_text(&text),
+            UiAction::SeedPop => { self.pop_text(); }
             UiAction::SliderStep(delta) => {
                 let n = 12i32;
                 self.slider = (self.slider as i32 + delta).rem_euclid(n) as usize;
             }
             UiAction::SliderNudge(delta) => self.settings.nudge(self.slider, delta),
+            UiAction::FocusName => self.focus_name = true,
+            UiAction::FocusSeed => self.focus_name = false,
+            UiAction::RollSeed => {
+                self.seed_text = dream_name();
+                self.focus_name = false;
+            }
+            UiAction::ResetShape => {
+                self.settings = Settings::default();
+                self.slider = 0;
+            }
+            UiAction::SetDreamer(on) => self.dreamer_pick = on,
+            UiAction::GrabSlider(i) => self.drag_slider = Some(i),
+            UiAction::SliderSet(i, value) => {
+                let cur = self.settings.get(tidewake_core::settings::KEYS[i % 12]);
+                self.settings.nudge(i, value - cur);
+                self.slider = i % 12;
+            }
+            UiAction::SelectSky(i) => self.select_sky(i),
+            UiAction::LoadSelected => self.load_selected(),
+            UiAction::SkyScroll(delta) => {
+                let max = self.listed.len().saturating_sub(6) as i32;
+                self.sky_scroll = (self.sky_scroll + delta).clamp(0, max);
+            }
+            UiAction::OpenRename => {
+                if let Some(name) = self.sky_sel.and_then(|i| self.listed.get(i)).cloned() {
+                    self.rename_text = name;
+                    self.modal = 1;
+                }
+            }
+            UiAction::OpenLetGo => {
+                if self.sky_sel.is_some() {
+                    self.modal = 2;
+                }
+            }
+            UiAction::ConfirmLetGo => self.let_go_sky(),
+            UiAction::CancelModal => self.modal = 0,
+            UiAction::CommitRename => self.commit_rename(),
         }
     }
 
-    pub(crate) fn dream(&mut self) {
-        let seed = if self.seed_text.trim().is_empty() {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(7)
+    fn push_text(&mut self, text: &str) {
+        let buf = if self.modal == 1 {
+            &mut self.rename_text
+        } else if self.focus_name {
+            &mut self.sky_title
         } else {
-            self.seed_text.trim().parse::<i64>().unwrap_or_else(|_| {
-                self.seed_text.bytes().fold(0i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64))
-            })
+            &mut self.seed_text
         };
+        if buf.len() < 40 && text.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            buf.push_str(text);
+        }
+    }
+
+    fn pop_text(&mut self) {
+        let buf = if self.modal == 1 {
+            &mut self.rename_text
+        } else if self.focus_name {
+            &mut self.sky_title
+        } else {
+            &mut self.seed_text
+        };
+        buf.pop();
+    }
+
+    fn refresh_skies(&mut self) {
+        let dir = save::skies_dir();
+        self.listed = save::list(&dir);
+        self.sky_info = self.listed.iter().map(|name| match save::read(&dir, name) {
+            Ok(s) => {
+                let mode = if s.dreamer { "Dreamer" } else { "Wanderer" };
+                format!("{mode}  ·  {} spires awake  ·  {} min", s.stats.spires, (s.stats.play / 60.0) as i32)
+            }
+            Err(_) => String::new(),
+        }).collect();
+        if self.sky_sel.is_some_and(|i| i >= self.listed.len()) {
+            self.sky_sel = None;
+        }
+    }
+
+    fn select_sky(&mut self, index: usize) {
+        let now = std::time::Instant::now();
+        if let Some((prev, at)) = self.last_sky {
+            if prev == index && now.duration_since(at).as_secs_f32() < 0.4 {
+                if let Some(name) = self.listed.get(index).cloned() {
+                    self.load_named(&name);
+                }
+                return;
+            }
+        }
+        self.sky_sel = Some(index);
+        self.last_sky = Some((index, now));
+    }
+
+    fn load_selected(&mut self) {
+        let index = self.sky_sel.unwrap_or(0);
+        if let Some(name) = self.listed.get(index).cloned() {
+            self.load_named(&name);
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(index) = self.sky_sel else { return };
+        let Some(old) = self.listed.get(index).cloned() else { return };
+        let new_name = self.rename_text.trim();
+        if new_name.is_empty() {
+            return;
+        }
+        let dir = save::skies_dir();
+        if let Ok(mut sky) = save::read(&dir, &old) {
+            sky.name = new_name.to_string();
+            let _ = save::write(&dir, &sky);
+            if old != sky.name {
+                let _ = std::fs::remove_file(dir.join(format!("{old}.json")));
+            }
+        }
+        self.modal = 0;
+        self.refresh_skies();
+    }
+
+    fn let_go_sky(&mut self) {
+        if let Some(name) = self.sky_sel.and_then(|i| self.listed.get(i)).cloned() {
+            let _ = std::fs::remove_file(save::skies_dir().join(format!("{name}.json")));
+        }
+        self.sky_sel = None;
+        self.modal = 0;
+        self.refresh_skies();
+    }
+
+    pub(crate) fn dream(&mut self) {
+        let seed = seed_from_text(&self.seed_text).unwrap_or_else(random_seed);
+        let name = {
+            let t = self.sky_title.trim();
+            if t.is_empty() { "My Sky".to_string() } else { t.to_string() }
+        };
+        let dreamer = self.dreamer_pick;
         self.begin(false, seed);
+        self.save.name = name;
+        self.save.dreamer = dreamer;
+        if dreamer {
+            self.player.drifting = true;
+            self.player.can_glide = true;
+            self.player.can_updraft = true;
+        }
     }
 
     pub(crate) fn poll_jobs(&mut self) {
@@ -1452,6 +1616,33 @@ fn shift(origin: i32, local: i32) -> (i32, i32) {
 fn chunk_of_cam(x: f64, z: f64) -> (i32, i32) {
     let (q, r) = tidewake_core::hex::cell_at(x, z);
     chunk_of(q, r)
+}
+
+/// Java `String.hashCode`, matching `noise.seed_from_text`. Integers pass through.
+fn seed_from_text(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(v) = text.parse::<i64>() {
+        return Some(v);
+    }
+    let mut h: u32 = 0;
+    for ch in text.chars() {
+        h = h.wrapping_mul(31).wrapping_add(ch as u32);
+    }
+    Some(h as i32 as i64)
+}
+
+fn random_seed() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(7)
+}
+
+fn dream_name() -> String {
+    const A: &[&str] = &["amber", "velvet", "hollow", "silver", "lumen", "misty", "honey", "tidal", "rose", "mossy"];
+    const B: &[&str] = &["moth", "harbor", "lantern", "meadow", "spire", "drift", "orchard", "willow", "atoll", "cairn"];
+    let n = random_seed() as u64;
+    format!("{}-{}-{}", A[(n as usize) % A.len()], B[((n >> 8) as usize) % B.len()], (n % 999) + 1)
 }
 
 fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
