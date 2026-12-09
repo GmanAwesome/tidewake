@@ -4,6 +4,7 @@
 //! sets the atmosphere, and `render` draws one frame.
 
 mod atmo;
+mod packed;
 mod world;
 pub use world::{Atmosphere, RenderWorld, SectionKey};
 
@@ -78,6 +79,13 @@ struct CloudUni {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuLight {
+    pub pos_rad: [f32; 4],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FrameUni {
     pub vp: [[f32; 4]; 4],
     /// xyz = chunk origin minus camera. w = fog start.
@@ -93,6 +101,11 @@ pub struct FrameUni {
     pub amb_top: [f32; 4],
     /// rgb = ambient from below. w = glow.
     pub amb_bot: [f32; 4],
+    /// xyz = camera in the world. w unused.
+    pub cam: [f32; 4],
+    /// x = pass (0 solid, 1 cutout, 2 blended). y = light count. z = detail.
+    pub pass: [f32; 4],
+    pub lights: [GpuLight; 32],
 }
 
 pub struct GpuMesh {
@@ -124,7 +137,10 @@ pub struct Gpu {
     cloud_vbuf: wgpu::Buffer,
     cloud_ibuf: wgpu::Buffer,
     cloud_n: u32,
+    noise_view: wgpu::TextureView,
+    noise_sampler: wgpu::Sampler,
     _noise: wgpu::Texture,
+    pack: packed::PackPipes,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
@@ -272,6 +288,16 @@ impl Gpu {
         let (sky_pipeline, sky_bind, sky_buf) = sky_pipeline(&device, format);
         let (cloud_pipeline, cloud_bind, cloud_buf, cloud_vbuf, cloud_ibuf, cloud_n, noise) =
             cloud_pipeline(&device, &queue, format);
+        let noise_view = noise.create_view(&Default::default());
+        let noise_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("noise"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+        let pack = packed::make(&device, &queue, format);
 
         Ok(Self {
             surface,
@@ -294,7 +320,10 @@ impl Gpu {
             cloud_vbuf,
             cloud_ibuf,
             cloud_n,
+            noise_view,
+            noise_sampler,
             _noise: noise,
+            pack,
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
@@ -419,6 +448,28 @@ impl Gpu {
         GpuMesh { vbuf, ibuf, uni, bind, n_idx: idx.len() as u32 }
     }
 
+    pub fn upload_packed(&self, verts: &[tidewake_mesh::PackVert], idx: &[u32]) -> GpuMesh {
+        let (vbytes, ibytes, n) = if verts.is_empty() || idx.is_empty() {
+            (vec![0u8; 16], vec![0u8; 4], 0u32)
+        } else {
+            (bytemuck::cast_slice(verts).to_vec(), bytemuck::cast_slice(idx).to_vec(), idx.len() as u32)
+        };
+        let (vbuf, ibuf, uni, bind) = packed::upload(
+            &self.device,
+            &vbytes,
+            &ibytes,
+            n,
+            &self.pack.layout,
+            &self.atlas_view,
+            &self.atlas_sampler,
+            &self.noise_view,
+            &self.noise_sampler,
+            &self.pack.lut_view,
+            &self.pack.tint_view,
+        );
+        GpuMesh { vbuf, ibuf, uni, bind, n_idx: n }
+    }
+
     pub fn write_uni(&self, mesh: &GpuMesh, uni: &FrameUni) {
         self.queue.write_buffer(&mesh.uni, 0, bytemuck::bytes_of(uni));
     }
@@ -429,7 +480,7 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
     ) -> Result<(), String> {
-        self.render_inner(clear, draws, ui, false, false).map(|_| ())
+        self.render_inner(clear, draws, &[], &[], &[], ui, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -439,24 +490,30 @@ impl Gpu {
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         ui: &[UiVert],
     ) -> Result<Vec<u8>, String> {
-        self.render_inner(clear, draws, ui, true, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, &[], &[], &[], ui, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
         &mut self,
         clear: wgpu::Color,
-        draws: impl IntoIterator<Item = &'a GpuMesh>,
+        entities: impl IntoIterator<Item = &'a GpuMesh>,
+        opaque: &'a [&'a GpuMesh],
+        cutout: &'a [&'a GpuMesh],
+        trans: &'a [&'a GpuMesh],
         ui: &[UiVert],
         clouds: bool,
         readback: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.render_inner(clear, draws, ui, readback, clouds)
+        self.render_inner(clear, entities, opaque, cutout, trans, ui, readback, clouds)
     }
 
     fn render_inner<'a>(
         &mut self,
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
+        opaque: &[&'a GpuMesh],
+        cutout: &[&'a GpuMesh],
+        trans: &[&'a GpuMesh],
         ui: &[UiVert],
         readback: bool,
         clouds: bool,
@@ -531,6 +588,10 @@ impl Gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            pass.set_pipeline(&self.pack.opaque);
+            draw_meshes(&mut pass, opaque);
+            pass.set_pipeline(&self.pack.cutout);
+            draw_meshes(&mut pass, cutout);
             pass.set_pipeline(&self.pipeline);
             for mesh in draws {
                 if mesh.n_idx == 0 {
@@ -567,6 +628,25 @@ impl Gpu {
             pass.set_index_buffer(self.cloud_ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.cloud_n, 0, 0..1);
         }
+        if trans.iter().any(|m| m.n_idx > 0) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("translucent"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pack.trans);
+            draw_meshes(&mut pass, trans);
+        }
         if !ui.is_empty() {
             use wgpu::util::DeviceExt;
             let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -602,6 +682,18 @@ impl Gpu {
             return Ok(Some(pixels));
         }
         Ok(None)
+    }
+}
+
+fn draw_meshes<'a>(pass: &mut wgpu::RenderPass<'a>, meshes: &[&'a GpuMesh]) {
+    for mesh in meshes {
+        if mesh.n_idx == 0 {
+            continue;
+        }
+        pass.set_bind_group(0, &mesh.bind, &[]);
+        pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+        pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.n_idx, 0, 0..1);
     }
 }
 
@@ -683,37 +775,81 @@ fn load_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgp
     const W: u32 = 1024;
     const H: u32 = 3072;
     let bytes = include_bytes!("../assets/atlas.bin");
+    let mips = mip_count(W, H);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("texpack"),
         size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-        mip_level_count: 1,
+        mip_level_count: mips,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rg8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytes,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(W * 2), rows_per_image: Some(H) },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-    );
+    let mut level = bytes.to_vec();
+    let mut w = W;
+    let mut h = H;
+    for mip in 0..mips {
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &level,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 2), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        if mip + 1 == mips {
+            break;
+        }
+        level = downsample_rg(&level, w, h);
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
     let view = tex.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("texpack"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         ..Default::default()
     });
     (tex, view, sampler)
+}
+
+fn mip_count(w: u32, h: u32) -> u32 {
+    32 - w.max(h).leading_zeros()
+}
+
+fn downsample_rg(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw * nh * 2) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut n = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(w - 1);
+                    let sy = (y * 2 + dy).min(h - 1);
+                    let i = ((sy * w + sx) * 2) as usize;
+                    r += src[i] as u32;
+                    g += src[i + 1] as u32;
+                    n += 1;
+                }
+            }
+            let o = ((y * nw + x) * 2) as usize;
+            dst[o] = (r / n) as u8;
+            dst[o + 1] = (g / n) as u8;
+        }
+    }
+    dst
 }
 
 fn sky_pipeline(
@@ -1325,3 +1461,24 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     return vec4<f32>(lit, 1.0);
 }
 "#;
+
+#[cfg(test)]
+mod wgsl {
+    fn check(src: &str) {
+        let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|err| panic!("{err:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        );
+        if let Err(err) = validator.validate(&module) {
+            panic!("{err:?}");
+        }
+    }
+
+    #[test]
+    fn sky_cloud_and_figure_shaders_validate() {
+        check(super::SKY_SHADER);
+        check(super::CLOUD_SHADER);
+        check(super::SHADER);
+    }
+}

@@ -1,6 +1,8 @@
 //! Hex-prism meshes. Near chunks are one prism per cell. Far chunks are one
 //! prism per vertical run, so stacked islands stay separate in the fog.
 
+mod pack;
+
 use tidewake_core::chunk::Chunk;
 use tidewake_core::config::{CHUNK, LAYER};
 use tidewake_core::hex::{self, center};
@@ -29,13 +31,31 @@ pub struct CpuMesh {
     pub idx: Vec<u32>,
 }
 
-/// What a section mesh carries. Opaque is the solid world. Cutout and
-/// translucent stay empty until plants and water get their own passes.
+/// What a section mesh carries.
+///
+/// `opaque.idx` is non-empty when the section should be uploaded (the worker
+/// drops a section whose opaque index list is empty). The GPU draws
+/// `packed_opaque`, `packed_cutout`, and `packed_translucent`.
 pub struct MeshData {
     pub opaque: CpuMesh,
     pub cutout: CpuMesh,
     pub translucent: CpuMesh,
     pub lights: Vec<PointLight>,
+    pub packed_opaque: PackedMesh,
+    pub packed_cutout: PackedMesh,
+    pub packed_translucent: PackedMesh,
+}
+
+/// Section geometry in 16-byte `PackVert`s.
+pub struct PackedMesh {
+    pub verts: Vec<PackVert>,
+    pub idx: Vec<u32>,
+}
+
+impl PackedMesh {
+    pub fn empty() -> Self {
+        Self { verts: Vec::new(), idx: Vec::new() }
+    }
 }
 
 /// One point light. 32 bytes and 16-byte aligned so it can sit in a WGSL array.
@@ -101,6 +121,9 @@ impl MeshData {
             cutout: CpuMesh { verts: Vec::new(), idx: Vec::new() },
             translucent: CpuMesh { verts: Vec::new(), idx: Vec::new() },
             lights: Vec::new(),
+            packed_opaque: PackedMesh::empty(),
+            packed_cutout: PackedMesh::empty(),
+            packed_translucent: PackedMesh::empty(),
         }
     }
 }
@@ -174,10 +197,9 @@ pub fn build(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> CpuMesh {
 /// Mesh only the non-air 16-layer sections. Empty air is not scanned.
 pub fn mesh_solid_sections(chunk: &Chunk, neighbors: NeighborFn<'_>, lod: bool) -> Vec<(i32, MeshData)> {
     chunk.solid_sections().into_iter().filter_map(|sy| {
-        let y0 = sy * 16;
-        let y1 = (y0 + 16).min(tidewake_core::config::LAYERS);
-        let cpu = build_span(chunk, neighbors, lod, y0, y1);
-        if cpu.idx.is_empty() { None } else { Some((sy, MeshData::from_opaque(cpu))) }
+        let snap = snapshot_of(chunk, neighbors, sy, lod, 0, 0);
+        let data = mesh_snapshot(&snap, lod);
+        if data.opaque.idx.is_empty() { None } else { Some((sy, data)) }
     }).collect()
 }
 
@@ -331,7 +353,7 @@ mod winding {
 }
 
 #[cfg(test)]
-mod pack {
+mod pack_layout {
     use super::*;
 
     #[test]
@@ -403,107 +425,31 @@ pub fn snapshot_of(
     }
 }
 
-/// Mesh one padded section. Empty air is not scanned: the caller only builds
-/// snapshots for sections that contain blocks. Positions stay chunk-local so
-/// the live shader's column offset still lines up. `PACK_SCALE` positions are
-/// the packed-vertex contract, not this buffer.
-pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
-    let at = |lx: i32, ly: i32, lz: i32| snap.blocks[pad_index(lx, ly, lz)];
-    let mut verts = Vec::new();
-    let mut idx = Vec::new();
-    let q0 = snap.key.cq as i64 * CHUNK as i64;
-    let r0 = snap.key.cr as i64 * CHUNK as i64;
-    let (ox, oz) = center(q0, r0);
-    let corners = hex::corners();
-    let layer = LAYER as f32;
-    let y_base = snap.key.sy * 16;
-    for lq in 0..CHUNK {
-        for lr in 0..CHUNK {
-            let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
-            let dx = (cx - ox) as f32;
-            let dz = (cz - oz) as f32;
-            if lod {
-                let mut ly = 0;
-                while ly < 16 {
-                    let id = at(lq, ly, lr);
-                    if !draw_id(id) {
-                        ly += 1;
-                        continue;
-                    }
-                    let y0 = y_base + ly;
-                    while ly + 1 < 16 && at(lq, ly + 1, lr) == id {
-                        ly += 1;
-                    }
-                    let y1 = y_base + ly;
-                    ly += 1;
-                    let above = at(lq, (y1 - y_base) + 1, lr);
-                    let below = at(lq, y0 - y_base - 1, lr);
-                    prism_capped(&mut verts, &mut idx, &corners, dx, dz, y0, y1, layer, id, above, below);
-                }
-            } else {
-                for ly in 0..16 {
-                    let id = at(lq, ly, lr);
-                    if !draw_id(id) {
-                        continue;
-                    }
-                    let y = y_base + ly;
-                    let mat = materials::get(id);
-                    let yb = y as f32 * layer;
-                    if mat.kind == materials::KIND_DECO {
-                        let col = mat.top;
-                        part(&mut verts, &mut idx, dx, dz, yb, layer, col, id);
-                        continue;
-                    }
-                    let top_h = if mat.kind == materials::KIND_SLAB { 0.5 } else { 1.0 };
-                    let yt = yb + top_h * layer;
-                    let up = at(lq, ly + 1, lr);
-                    let dn = at(lq, ly - 1, lr);
-                    if top_h < 1.0 || !hides_face(up, id) {
-                        cap(&mut verts, &mut idx, &corners, dx, dz, yt, true, mat.top, id, 0.0);
-                    }
-                    if !hides_face(dn, id) {
-                        cap(&mut verts, &mut idx, &corners, dx, dz, yb, false, mat.side, id, 1.0);
-                    }
-                    for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
-                        let nid = at(lq + dq, ly, lr + dr);
-                        if top_h >= 1.0 && hides_face(nid, id) {
-                            continue;
-                        }
-                        side(&mut verts, &mut idx, &corners, dx, dz, yb, yt, d, mat.side, id);
-                    }
-                }
-            }
-        }
-    }
-    MeshData::from_opaque(CpuMesh { verts, idx })
+/// Mesh one padded section into packed passes. `opaque.idx` is a keep-flag for
+/// the worker, which drops a section when that list is empty.
+pub fn material_lut() -> Vec<u8> {
+    pack::material_lut()
 }
 
-fn prism_capped(
-    verts: &mut Vec<Vert>,
-    idx: &mut Vec<u32>,
-    corners: &[(f64, f64); 6],
-    dx: f32,
-    dz: f32,
-    y0: i32,
-    y1: i32,
-    layer: f32,
-    id: u8,
-    above: u8,
-    below: u8,
-) {
-    let yb = y0 as f32 * layer;
-    let yt = (y1 + 1) as f32 * layer;
-    let top = materials::get(id).top;
-    let side_c = materials::get(id).side;
-    if !hides_face(above, id) {
-        cap(verts, idx, corners, dx, dz, yt, true, top, id, 0.0);
+pub fn realm_tints() -> Vec<u8> {
+    pack::realm_tints()
+}
+
+pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
+    let mut data = pack::build(snap, lod);
+    let any = !data.packed_opaque.idx.is_empty()
+        || !data.packed_cutout.idx.is_empty()
+        || !data.packed_translucent.idx.is_empty();
+    if any && data.opaque.idx.is_empty() {
+        data.opaque.idx.push(0);
     }
-    if !hides_face(below, id) {
-        cap(verts, idx, corners, dx, dz, yb, false, side_c, id, 1.0);
+    if !data.packed_cutout.idx.is_empty() && data.cutout.idx.is_empty() {
+        data.cutout.idx.push(0);
     }
-    for d in 0..6 {
-        side(verts, idx, corners, dx, dz, yb, yt, d, side_c, id);
+    if !data.packed_translucent.idx.is_empty() && data.translucent.idx.is_empty() {
+        data.translucent.idx.push(0);
     }
+    data
 }
 
 fn hex_uv(dx: f32, dz: f32) -> [f32; 2] {
