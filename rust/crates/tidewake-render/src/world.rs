@@ -72,6 +72,8 @@ pub struct RenderWorld {
     /// Last inverse view-projection. The live shader does not read it yet.
     inv_vp: [[f32; 4]; 4],
     clouds: bool,
+    /// World-space fog end. Python uses `max(detail, far) * CHUNK_SPAN * 0.98`.
+    fog_end: f32,
 }
 
 impl RenderWorld {
@@ -83,11 +85,17 @@ impl RenderWorld {
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
             clouds: true,
+            fog_end: 384.0 * 0.98,
         })
     }
 
     pub fn set_clouds(&mut self, on: bool) {
         self.clouds = on;
+    }
+
+    /// Fog start stays at 45% of this distance, matching `renderer.draw`.
+    pub fn set_fog_end(&mut self, end: f32) {
+        self.fog_end = end.max(32.0);
     }
 
     pub fn gpu(&self) -> &Gpu {
@@ -225,10 +233,11 @@ impl RenderWorld {
         gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
         gpu.write_clouds(vp, cam, &sky, &lit);
         let cloud_y = crate::atmo::cloud_y(cam[1]);
+        let fog_end = self.fog_end;
         let (lights, nlights) = gather_lights(&self.sections, cam, lit.dusk);
         for section in self.sections.values() {
             for (mesh, pass) in [(&section.opaque, 0.0), (&section.cutout, 1.0), (&section.trans, 2.0)] {
-                let uni = section_uni(vp, cam, section.origin, sky, &lit, section.lod, cloud_y, pass, &lights, nlights);
+                let uni = section_uni(vp, cam, section.origin, sky, &lit, fog_end, cloud_y, pass, &lights, nlights);
                 gpu.write_uni(mesh, &uni);
             }
         }
@@ -236,7 +245,7 @@ impl RenderWorld {
             // Entities are already camera-relative, so both the origin and the
             // subtracted camera are zero. `cam` is still stored for the packed
             // shader; the figure shader ignores it.
-            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, 0, cloud_y, 0.0, &lights, nlights);
+            let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
             // Keep the real camera on the uniform so a later packed figure pass
             // can rebuild world positions. Figures themselves are camera-relative.
             let mut uni = uni;
@@ -253,13 +262,13 @@ fn section_uni(
     origin: [f32; 3],
     sky: Atmosphere,
     lit: &crate::atmo::Light,
-    lod: u8,
+    fog_end: f32,
     cloud_y: f32,
     pass: f32,
     lights: &[GpuLight; 32],
     nlights: u32,
 ) -> FrameUni {
-    let end = if lod == 0 { 180.0 } else { 300.0 };
+    let end = fog_end;
     let fog = crate::atmo::fog_color(sky.horizon, sky.zenith);
     let cloud = [sky.cloud_top[0] * 0.92, sky.cloud_top[1] * 0.92, sky.cloud_top[2] * 0.92];
     FrameUni {

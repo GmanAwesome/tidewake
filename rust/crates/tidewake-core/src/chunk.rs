@@ -181,24 +181,176 @@ impl Chunk {
     }
 }
 
-/// First solid column near the origin, a few layers above the surface.
-pub fn find_spawn(gen: &Generator) -> (f64, f64, f64) {
-    use crate::hex::{center, hex_distance};
-    for rad in 0..120 {
-        for q in -rad..=rad {
-            for r in -rad..=rad {
-                if hex_distance(q, r, 0, 0) != rad {
-                    continue;
-                }
-                let c = gen.sample(q, r);
-                if c.land && !c.skerry && c.e > 0.04 {
-                    let (x, z) = center(q, r);
-                    return (x, c.top as f64 * crate::config::LAYER + 8.0, z);
-                }
+#[derive(Clone, Copy, Debug)]
+struct Spire {
+    q: i64,
+    r: i64,
+    top: i32,
+    height: i32,
+}
+
+const SPIRE_REGION: i64 = 88;
+
+fn spire_at(gen: &Generator, rq: i64, rr: i64) -> Option<Spire> {
+    let hsh = hash_ints(gen.h, &[rq, rr, 77]);
+    if (hsh & 0xFFFF) as f64 / 65536.0 >= gen.spire_rate {
+        return None;
+    }
+    let m = SPIRE_REGION - 20;
+    let q = rq * SPIRE_REGION + 10 + ((hsh >> 16) % m as u64) as i64;
+    let r = rr * SPIRE_REGION + 10 + ((hsh >> 32) % m as u64) as i64;
+    let col = gen.sample(q, r);
+    if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
+        return None;
+    }
+    Some(Spire { q, r, top: col.top, height: 7 + ((hsh >> 48) % 6) as i32 })
+}
+
+fn spires_near(gen: &Generator, q: i64, r: i64, regions: i64) -> Vec<Spire> {
+    let rq0 = q.div_euclid(SPIRE_REGION);
+    let rr0 = r.div_euclid(SPIRE_REGION);
+    let mut out = Vec::new();
+    for a in (rq0 - regions)..=(rq0 + regions) {
+        for b in (rr0 - regions)..=(rr0 + regions) {
+            if let Some(s) = spire_at(gen, a, b) {
+                out.push(s);
             }
         }
     }
-    (0.0, 80.0, 0.0)
+    out
+}
+
+/// Spires whose footprint can touch this chunk, matching `generate`'s filter.
+fn chunk_spires(gen: &Generator, cq: i32, cr: i32) -> Vec<Spire> {
+    let q0 = cq as i64 * CHUNK as i64;
+    let r0 = cr as i64 * CHUNK as i64;
+    spires_near(gen, q0 + CHUNK as i64 / 2, r0 + CHUNK as i64 / 2, 1)
+        .into_iter()
+        .filter(|s| {
+            q0 - 8 <= s.q && s.q < q0 + CHUNK as i64 + 8 && r0 - 8 <= s.r && s.r < r0 + CHUNK as i64 + 8
+        })
+        .collect()
+}
+
+/// Where a new sky puts the wanderer. Matches `session.find_spawn`.
+///
+/// Feet sit on `(top + 1) * 0.85 + 0.001`. Yaw, in radians, looks at the
+/// mid-height spire the site was picked from. Pitch is +4 degrees.
+#[derive(Clone, Copy, Debug)]
+pub struct Spawn {
+    pub q: i64,
+    pub r: i64,
+    pub top: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub realm: u8,
+}
+
+pub fn find_spawn(gen: &Generator) -> Spawn {
+    use crate::hex::{center, ring};
+    const MID_LO: i32 = 80;
+    const MID_HI: i32 = 170;
+    let mid = (MID_LO + MID_HI) / 2;
+    let prefer = |realm: u8| matches!(realm, 0 | 2 | 3 | 4 | 6);
+
+    let around = |sp: &Spire, mid_only: bool| -> Option<Spawn> {
+        for rad in 16..48 {
+            let pts = ring(sp.q, sp.r, rad);
+            let mut open = Vec::new();
+            let mut any = Vec::new();
+            for (i, (q, r)) in pts.iter().copied().enumerate() {
+                let c = gen.sample(q, r);
+                let mut ok = c.land && !c.skerry && !c.pool && !c.fall && c.e > 0.05 && (c.top - sp.top).abs() < 8;
+                if mid_only {
+                    ok = ok && (MID_LO..=MID_HI).contains(&c.top);
+                }
+                if !ok {
+                    continue;
+                }
+                any.push(i);
+                if prefer(c.realm) {
+                    open.push(i);
+                }
+            }
+            if any.is_empty() {
+                continue;
+            }
+            let i = if open.is_empty() { any[any.len() / 2] } else { open[open.len() / 2] };
+            let (q, r) = pts[i];
+            return Some(spawn_at(gen, q, r, Some(sp)));
+        }
+        None
+    };
+
+    let mut mid_spires: Vec<Spire> = Vec::new();
+    let mut any_spires: Vec<Spire> = Vec::new();
+    for radius in [1i64, 2, 4, 6] {
+        let cands = spires_near(gen, 0, 0, radius);
+        any_spires.extend(cands.iter().copied());
+        mid_spires.extend(cands.into_iter().filter(|s| (MID_LO..=MID_HI).contains(&s.top)));
+        if !mid_spires.is_empty() {
+            break;
+        }
+    }
+    if !mid_spires.is_empty() {
+        let sp = nearest_spire(&mid_spires);
+        if let Some(found) = around(&sp, true) {
+            return found;
+        }
+    }
+    for rad in (0..400).step_by(3) {
+        for (q, r) in ring(0, 0, rad) {
+            let c = gen.sample(q, r);
+            if c.land && !c.skerry && !c.pool && c.e > 0.08 && (c.top - mid).abs() <= 24 {
+                return spawn_at(gen, q, r, None);
+            }
+        }
+    }
+    if !any_spires.is_empty() {
+        let sp = nearest_spire(&any_spires);
+        if let Some(found) = around(&sp, false) {
+            return found;
+        }
+    }
+    for rad in (0..400).step_by(3) {
+        for (q, r) in ring(0, 0, rad) {
+            let c = gen.sample(q, r);
+            if c.land && !c.skerry && !c.pool && c.e > 0.08 {
+                return spawn_at(gen, q, r, None);
+            }
+        }
+    }
+    spawn_at(gen, 0, 0, None)
+}
+
+fn nearest_spire(spires: &[Spire]) -> Spire {
+    *spires.iter().min_by_key(|s| s.q * s.q + s.r * s.r + s.q * s.r).unwrap()
+}
+
+fn spawn_at(gen: &Generator, q: i64, r: i64, sp: Option<&Spire>) -> Spawn {
+    use crate::hex::center;
+    let col = gen.sample(q, r);
+    let top = if col.land { col.top } else { 60 };
+    let (x, z) = center(q, r);
+    let mut yaw = 0.0f32;
+    if let Some(sp) = sp {
+        let (sx, sz) = center(sp.q, sp.r);
+        yaw = (sx - x).atan2(-(sz - z)) as f32;
+    }
+    Spawn {
+        q,
+        r,
+        top,
+        x,
+        y: (top as f64 + 1.0) * crate::config::LAYER + 0.001,
+        z,
+        yaw,
+        pitch: 4.0f32.to_radians(),
+        realm: col.realm,
+    }
 }
 
 pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
@@ -322,7 +474,11 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
         }
     }
 
+    decorate_v2(gen, &mut chunk, &cols, &bottom, q0, r0, side);
+
     // Trees may be rooted in the padded margin and spill into this chunk.
+    // Nothing grows within 14 axial steps of a spire (`abs dq+dr+d(q+r) < 14`).
+    let spires = chunk_spires(gen, cq, cr);
     for i in 0..side {
         for k in 0..side {
             let c = at(&cols, i, k);
@@ -331,6 +487,13 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
             }
             let q = q0 - PAD as i64 + i as i64;
             let r = r0 - PAD as i64 + k as i64;
+            if spires.iter().any(|s| {
+                let dq = q - s.q;
+                let dr = r - s.r;
+                dq.abs() + dr.abs() + (dq + dr).abs() < 14
+            }) {
+                continue;
+            }
             let rate = TREE_RATE[c.realm as usize] * gen.tree_mul;
             if rand01(q, r, gen.h.wrapping_add(7)) >= rate {
                 continue;
@@ -616,6 +779,216 @@ fn tree_v6(chunk: &mut Chunk, lq: i32, lr: i32, top: i32, realm: i64, rng: &mut 
     true
 }
 
+fn decorate_v2(gen: &Generator, chunk: &mut Chunk, cols: &[Column], bottom: &[i32], q0: i64, r0: i64, side: i32) {
+    use crate::biomes::*;
+    // (biome, rate, block, patch threshold). Checked against the surface before any swap.
+    let cover = [
+        (LAVENDER, 0.18, id::HEATHER, 0.05),
+        (VERDIGRIS, 0.12, id::MOSSROCK, -0.05),
+        (FEN, 0.10, id::MOSSROCK, -0.1),
+        (CHALK, 0.12, id::COBBLE, 0.1),
+        (CEDAR, 0.08, id::MOSSROCK, -0.15),
+        (SALTWIND, 0.08, id::SALT_BLOCK, 0.0),
+        (MEADOW, 0.05, id::HEATHER, 0.2),
+    ];
+    let bush_rate = [
+        0.010, 0.018, 0.003, 0.0, 0.005, 0.016, 0.0, 0.003, 0.006, 0.020, 0.012, 0.0, 0.003, 0.004, 0.004, 0.010,
+    ];
+    let mut pool = [false; (CHUNK * CHUNK) as usize];
+    for i in 0..CHUNK {
+        for k in 0..CHUNK {
+            let c = &cols[((i + PAD) * side + (k + PAD)) as usize];
+            pool[(i * CHUNK + k) as usize] = c.pool;
+        }
+    }
+    for i in 0..CHUNK {
+        for k in 0..CHUNK {
+            let c = &cols[((i + PAD) * side + (k + PAD)) as usize];
+            let ix = ((i + PAD) * side + (k + PAD)) as usize;
+            let top = c.top;
+            let bot = bottom[ix];
+            let realm = c.realm as i64;
+            let q = q0 + i as i64;
+            let r = r0 + k as i64;
+            let free = c.land && !c.pool && !c.fall && top + 1 < LAYERS;
+            if !c.land {
+                continue;
+            }
+            let orig = if (0..LAYERS).contains(&top) { chunk.get(i, top, k) } else { 0 };
+            if free && orig == id::TURF {
+                let patch = gen.fbm_spice(q as f64 / 18.0, r as f64 / 18.0, 2);
+                for (bio, rate, mat, lo) in cover {
+                    if realm == bio && patch > lo && rand01(q, r, gen.h.wrapping_add(41 + bio as u64)) < rate {
+                        chunk.set(i, top, k, mat);
+                    }
+                }
+            }
+            let surf = if (0..LAYERS).contains(&top) { chunk.get(i, top, k) } else { 0 };
+            let plantable = free
+                && matches!(
+                    surf,
+                    id::TURF | id::SNOW | id::SAND | id::HEATHER | id::MOSSROCK | id::CHALK | id::CINDER | id::PALE_STONE
+                );
+            let mut planted = false;
+            for_flora(realm, |rows| {
+                for (j, (mat, rate)) in rows.iter().copied().enumerate() {
+                    let rnd = rand01(q, r, gen.h.wrapping_add(50 + realm as u64 * 8 + j as u64));
+                    let clump = gen.fbm_detail((q as f64 + 13.0 * j as f64) / 5.0, (r as f64 - 7.0 * j as f64) / 5.0, 2) > 0.32
+                        && rnd < rate * 2.2;
+                    if plantable && !planted && (rnd < rate || clump) {
+                        let y = top + 1;
+                        if (0..LAYERS).contains(&y) && chunk.get(i, y, k) == 0 {
+                            chunk.set(i, y, k, mat);
+                            planted = true;
+                        }
+                    }
+                }
+            });
+            let bush = bush_rate[realm.clamp(0, 15) as usize];
+            if plantable && !planted && rand01(q, r, gen.h.wrapping_add(6)) < bush {
+                let y = top + 1;
+                if (0..LAYERS).contains(&y) && chunk.get(i, y, k) == 0 {
+                    chunk.set(i, y, k, id::BERRY_BUSH);
+                }
+            }
+            if c.land && rand01(q, r, gen.h.wrapping_add(6)) < 0.02 && bot > CLOUD_SEA + 3 && !c.fall {
+                let y = bot - 1;
+                if y > 0 && chunk.get(i, bot, k) != 0 && chunk.get(i, y, k) == 0 {
+                    chunk.set(i, y, k, id::LUMEN_SHARD);
+                }
+            }
+            if plantable
+                && !planted
+                && matches!(realm, CEDAR | FEN | VERDIGRIS | MEADOW | BASALT)
+                && rand01(q, r, gen.h.wrapping_add(77)) < 0.018
+            {
+                let y = top + 1;
+                if (0..LAYERS).contains(&y) && chunk.get(i, y, k) == 0 {
+                    chunk.set(i, y, k, id::MUSHROOM);
+                }
+            }
+            let wet = free && matches!(realm, FEN | SALTWIND | VERDIGRIS | MEADOW | LAVENDER);
+            let mut beside = false;
+            if !c.pool {
+                for (di, dk) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let a = i + di;
+                    let b = k + dk;
+                    if (0..CHUNK).contains(&a) && (0..CHUNK).contains(&b) && pool[(a * CHUNK + b) as usize] {
+                        beside = true;
+                        break;
+                    }
+                }
+            }
+            if wet && beside && rand01(q, r, gen.h.wrapping_add(79)) < 0.35 {
+                let y = top + 1;
+                if (0..LAYERS).contains(&y) && chunk.get(i, y, k) == 0 {
+                    chunk.set(i, y, k, id::REEDS);
+                }
+            }
+        }
+    }
+}
+
+fn for_flora(realm: i64, mut visit: impl FnMut(&[(u8, f64)])) {
+    use crate::biomes::*;
+    match realm {
+        MEADOW => visit(&[
+            (id::GRASS, 0.28),
+            (id::WILDFLOWER, 0.08),
+            (id::PETALS, 0.07),
+            (id::SPROUT, 0.05),
+            (id::SHRUB, 0.03),
+            (id::BLOOM, 0.015),
+            (id::PEBBLE, 0.02),
+        ]),
+        AMBER => visit(&[
+            (id::GRASS, 0.16),
+            (id::PETALS, 0.08),
+            (id::SHRUB, 0.05),
+            (id::SPROUT, 0.04),
+            (id::WILDFLOWER, 0.03),
+            (id::PEBBLE, 0.02),
+        ]),
+        ROSE => visit(&[
+            (id::BLOOM, 0.06),
+            (id::PETALS, 0.10),
+            (id::WILDFLOWER, 0.07),
+            (id::GRASS, 0.08),
+            (id::PEBBLE, 0.04),
+            (id::SHRUB, 0.02),
+        ]),
+        FROST => visit(&[(id::CRYSTAL, 0.06), (id::PEBBLE, 0.08), (id::SPROUT, 0.02)]),
+        BASALT => visit(&[
+            (id::PEBBLE, 0.10),
+            (id::GRASS, 0.08),
+            (id::SPROUT, 0.04),
+            (id::MUSHROOM, 0.02),
+            (id::SHRUB, 0.02),
+        ]),
+        FEN => visit(&[
+            (id::REEDS, 0.14),
+            (id::GRASS, 0.12),
+            (id::MUSHROOM, 0.05),
+            (id::VINE, 0.04),
+            (id::SPROUT, 0.05),
+            (id::SHRUB, 0.03),
+        ]),
+        DUNE => visit(&[(id::PEBBLE, 0.08), (id::SPROUT, 0.03), (id::GRASS, 0.02)]),
+        LUMEN => visit(&[
+            (id::GLOWCAP, 0.10),
+            (id::BLOOM, 0.05),
+            (id::CRYSTAL, 0.04),
+            (id::WILDFLOWER, 0.04),
+            (id::GRASS, 0.06),
+        ]),
+        SALTWIND => visit(&[(id::REEDS, 0.10), (id::PEBBLE, 0.08), (id::GRASS, 0.05), (id::SPROUT, 0.03)]),
+        CEDAR => visit(&[
+            (id::MUSHROOM, 0.06),
+            (id::SHRUB, 0.07),
+            (id::GRASS, 0.12),
+            (id::VINE, 0.03),
+            (id::SPROUT, 0.04),
+            (id::PETALS, 0.03),
+        ]),
+        LAVENDER => visit(&[
+            (id::WILDFLOWER, 0.12),
+            (id::PETALS, 0.10),
+            (id::GRASS, 0.16),
+            (id::SHRUB, 0.05),
+            (id::BLOOM, 0.03),
+        ]),
+        CINDER => visit(&[(id::PEBBLE, 0.10), (id::CRYSTAL, 0.03), (id::SPROUT, 0.02)]),
+        CHALK => visit(&[(id::PEBBLE, 0.12), (id::SPROUT, 0.03), (id::GRASS, 0.04), (id::WILDFLOWER, 0.02)]),
+        STARFALL => visit(&[
+            (id::CRYSTAL, 0.08),
+            (id::BLOOM, 0.05),
+            (id::GLOWCAP, 0.04),
+            (id::WILDFLOWER, 0.04),
+            (id::GRASS, 0.06),
+        ]),
+        CLOUDSTEP => visit(&[(id::GRASS, 0.10), (id::PETALS, 0.06), (id::CRYSTAL, 0.03), (id::WILDFLOWER, 0.03)]),
+        VERDIGRIS => visit(&[
+            (id::VINE, 0.06),
+            (id::MUSHROOM, 0.05),
+            (id::REEDS, 0.05),
+            (id::GRASS, 0.10),
+            (id::SHRUB, 0.04),
+            (id::SPROUT, 0.04),
+        ]),
+        BLOSSOM => visit(&[(id::PETALS, 0.16), (id::BLOOM, 0.06), (id::WILDFLOWER, 0.08), (id::GRASS, 0.12)]),
+        AUTUMN => visit(&[
+            (id::MUSHROOM, 0.06),
+            (id::BERRY_BUSH, 0.04),
+            (id::SHRUB, 0.05),
+            (id::GRASS, 0.10),
+            (id::PEBBLE, 0.02),
+        ]),
+        AZURE => visit(&[(id::CRYSTAL, 0.05), (id::GRASS, 0.08), (id::WILDFLOWER, 0.04), (id::PEBBLE, 0.03)]),
+        GOLDEN => visit(&[(id::GRASS, 0.22), (id::SKYWHEAT, 0.03), (id::PEBBLE, 0.03), (id::SHRUB, 0.02)]),
+        _ => {}
+    }
+}
+
 fn place_ores(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
     for lq in 0..CHUNK {
         for lr in 0..CHUNK {
@@ -645,30 +1018,14 @@ fn place_ores(gen: &Generator, chunk: &mut Chunk, q0: i64, r0: i64) {
     }
 }
 
-const SPIRE_REGION: i64 = 88;
-
 fn stamp_spires(gen: &Generator, chunk: &mut Chunk) {
     let q0 = chunk.cq as i64 * CHUNK as i64;
     let r0 = chunk.cr as i64 * CHUNK as i64;
-    let rq0 = (q0 - 8).div_euclid(SPIRE_REGION);
-    let rq1 = (q0 + CHUNK as i64 + 8).div_euclid(SPIRE_REGION);
-    let rr0 = (r0 - 8).div_euclid(SPIRE_REGION);
-    let rr1 = (r0 + CHUNK as i64 + 8).div_euclid(SPIRE_REGION);
-    for rq in rq0..=rq1 {
-        for rr in rr0..=rr1 {
-            let hsh = hash_ints(gen.h, &[rq, rr, 77]);
-            if (hsh & 0xFFFF) as f64 / 65536.0 >= gen.spire_rate {
-                continue;
-            }
-            let m = SPIRE_REGION - 20;
-            let q = rq * SPIRE_REGION + 10 + ((hsh >> 16) % m as u64) as i64;
-            let r = rr * SPIRE_REGION + 10 + ((hsh >> 32) % m as u64) as i64;
-            let col = gen.sample(q, r);
-            if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
-                continue;
-            }
-            let height = 7 + ((hsh >> 48) % 6) as i32;
-            let top = col.top;
+    for s in chunk_spires(gen, chunk.cq, chunk.cr) {
+            let height = s.height;
+            let top = s.top;
+            let q = s.q;
+            let r = s.r;
             for dq in -4..=4 {
                 for dr in -4..=4 {
                     let dist = crate::hex::hex_distance(0, 0, dq, dr);
@@ -1065,6 +1422,16 @@ mod tests {
         assert_eq!(a.pack_blocks(), b.pack_blocks());
         assert!(a.pack_blocks().iter().any(|&c| c != 0), "chunk 0,0 should contain land or a tier");
         assert_eq!(pillar_runs(&a), 0, "chunk gen took {ms:.1} ms");
+        let mut plants = 0;
+        for idn in &a.pack_blocks() {
+            if matches!(
+                *idn,
+                id::GRASS | id::WILDFLOWER | id::PETALS | id::SPROUT | id::SHRUB | id::BLOOM | id::PEBBLE | id::REEDS | id::MUSHROOM | id::BERRY_BUSH
+            ) {
+                plants += 1;
+            }
+        }
+        eprintln!("chunk 0,0 plants {plants} in {ms:.1} ms");
         let mut solids = 0;
         for c in &a.pack_blocks() {
             if *c != 0 { solids += 1; }
@@ -1092,6 +1459,19 @@ mod tests {
         for need in [SizeClass::Tiny, SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge] {
             assert!(kinds.contains(&need), "missing {need:?} in {kinds:?}");
         }
+    }
+
+    #[test]
+    fn seed_7_spawn_matches_python_find_spawn() {
+        let g = Generator::new(7, Settings::default());
+        let s = find_spawn(&g);
+        assert_eq!((s.q, s.r, s.top, s.realm), (341, -247, 98, 17), "spawn {:?}", (s.q, s.r, s.top, s.realm));
+        assert!((s.x - 376.72105064623076).abs() < 1e-6, "{}", s.x);
+        assert!((s.z - -370.5).abs() < 1e-9, "{}", s.z);
+        assert!((s.y - 84.151).abs() < 1e-6, "feet {}", s.y);
+        assert!((s.yaw.to_degrees() - -64.12781030451268).abs() < 0.05, "yaw {}", s.yaw.to_degrees());
+        assert!((s.pitch.to_degrees() - 4.0).abs() < 1e-4);
+        assert!((crate::config::LAYER - 0.85).abs() < 1e-12);
     }
 }
 

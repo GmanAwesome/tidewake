@@ -411,10 +411,6 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         if (flag == 4u) {
             let blade = 1.0 - smoothstep(0.15, 0.55, abs(uv.x - 0.5) * 2.0);
             if (blade * smoothstep(0.0, 0.12, uv.y) < 0.35) { discard; }
-        } else if (flag == 3u) {
-            let thresh = mix(0.42, 0.08, smoothstep(40.0, 110.0, dist));
-            let r = length((uv - vec2<f32>(0.5)) * vec2<f32>(1.3, 1.0));
-            if (smoothstep(0.72, 0.25, r) < thresh) { discard; }
         }
     }
     let n = normalize(i.n);

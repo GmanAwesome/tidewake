@@ -9,6 +9,14 @@ use crate::noise::{rand01, Noise};
 use crate::pyrandom::PyRng;
 use crate::settings::{scale, Settings};
 
+/// Vein rules from `Generator.generate`: (block, min depth, noise threshold, scale).
+pub const ORE_RULES: [(u8, i32, f64, f64); 4] = [
+    (crate::materials::id::EMBERITE_ORE, 3, 0.50, 3.2),
+    (crate::materials::id::VERDIGRIS_ORE, 7, 0.55, 2.8),
+    (crate::materials::id::SILVERINE_ORE, 14, 0.60, 2.6),
+    (crate::materials::id::AETHERITE_ORE, 24, 0.70, 2.2),
+];
+
 const K: f64 = 1.5;
 const DEPTH_K: f64 = 1.80;
 const ALT_SPAN: f64 = 404.0;
@@ -182,6 +190,9 @@ impl Generator {
     pub fn fbm_detail(&self, x: f64, z: f64, octaves: u32) -> f64 {
         self.n_detail.fbm2(x, z, octaves)
     }
+    pub fn fbm_spice(&self, x: f64, z: f64, octaves: u32) -> f64 {
+        self.n_spice.fbm2(x, z, octaves)
+    }
     pub fn fbm_hill(&self, x: f64, z: f64, octaves: u32) -> f64 {
         self.n_hill.fbm2(x, z, octaves)
     }
@@ -226,12 +237,7 @@ impl Generator {
         let xx = q + r * 0.5;
         let zz = r * 0.866;
         let yy = y * 0.7 / 1.73;
-        let table = [
-            (crate::materials::id::EMBERITE_ORE, 3, 0.50, 3.2),
-            (crate::materials::id::VERDIGRIS_ORE, 7, 0.55, 2.8),
-            (crate::materials::id::SILVERINE_ORE, 14, 0.60, 2.6),
-            (crate::materials::id::AETHERITE_ORE, 24, 0.70, 2.2),
-        ];
+        let table = ORE_RULES;
         let mut hit = None;
         for (k, (ore, mind, thr, sc)) in table.into_iter().enumerate() {
             let kf = k as f64;
@@ -661,6 +667,14 @@ mod tests {
             }
         }
         assert_eq!(land_n, 176);
+    }
+
+    #[test]
+    fn ore_rules_match_python() {
+        assert_eq!(
+            ORE_RULES.map(|(_, d, thr, sc)| (d, (thr * 100.0) as i32, (sc * 10.0) as i32)),
+            [(3, 50, 32), (7, 55, 28), (14, 60, 26), (24, 70, 22)]
+        );
     }
 }
 

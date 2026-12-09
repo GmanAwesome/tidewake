@@ -7,8 +7,12 @@ pub const CHUNK: i32 = 16;
 pub const LAYERS: i32 = 500;
 pub const CLOUD_SEA: i32 = 12;
 
-pub const VIEW_DISTANCE: i32 = 6;
-pub const LOD_DISTANCE: i32 = 4;
+/// Full-detail radius, in chunks. Python `World` defaults to 8.
+pub const VIEW_DISTANCE: i32 = 8;
+/// Far terrain radius, in chunks. Python `far_distance` defaults to 16.
+pub const FAR_DISTANCE: i32 = 16;
+/// World units per view-distance chunk. `CHUNK * 1.5`, Python `CHUNK_SPAN`.
+pub const CHUNK_SPAN: f64 = 24.0;
 
 pub const WINDOW_W: u32 = 1280;
 pub const WINDOW_H: u32 = 720;

@@ -294,20 +294,26 @@ impl Game {
             log::info!("lesson island at {x:.1}, {y:.1}, {z:.1}");
         } else {
             self.gen = Generator::new(seed, self.settings);
-            let (x, _y, z) = chunk::find_spawn(&self.gen);
-            let (q, r) = cell_at(x, z);
-            let col = self.gen.sample(q, r);
-            let feet = (col.top as f64 + 1.0) * LAYER + 0.02;
-            self.player = Player::at_feet(x, feet, z);
-            log::info!("new sky seed {seed} at {x:.1}, feet {feet:.1}, {z:.1}");
+            let site = chunk::find_spawn(&self.gen);
+            self.player = Player::at_feet(site.x, site.y, site.z);
+            self.player.yaw = site.yaw;
+            self.player.pitch = site.pitch;
+            log::info!(
+                "new sky seed {seed} at {:.1}, feet {:.1}, {:.1} yaw {:.1}° realm {}",
+                site.x,
+                site.y,
+                site.z,
+                site.yaw.to_degrees(),
+                site.realm
+            );
         }
-        self.player.yaw = 0.4;
-        self.player.pitch = -0.15;
         self.spawn = (self.player.x, self.player.y, self.player.z);
         self.prev_feet = (self.player.x, self.player.y, self.player.z);
         self.render_feet = self.prev_feet;
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
+        self.save.yaw = self.player.yaw;
+        self.save.pitch = self.player.pitch;
         self.sync_cam();
     }
 
@@ -343,6 +349,28 @@ impl Game {
         if let Err(err) = save::write(&save::skies_dir(), &self.save) {
             log::warn!("could not save: {err}");
         }
+    }
+
+    fn pin_camera(&mut self) {
+        let Ok(spec) = std::env::var("TIDEWAKE_CAM") else { return };
+        let mut parts = spec.split(',');
+        let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let x = num(parts.next());
+        let eye_y = num(parts.next());
+        let z = num(parts.next());
+        let yaw = num(parts.next()) as f32;
+        let pitch = num(parts.next()) as f32;
+        self.player.x = x;
+        self.player.y = eye_y - self.player.eye;
+        self.player.z = z;
+        self.player.vx = 0.0;
+        self.player.vy = 0.0;
+        self.player.vz = 0.0;
+        self.player.yaw = yaw.to_radians();
+        self.player.pitch = pitch.to_radians();
+        self.player.on_ground = false;
+        self.prev_feet = (self.player.x, self.player.y, self.player.z);
+        self.render_feet = self.prev_feet;
     }
 
     pub(crate) fn sync_cam(&mut self) {
@@ -401,7 +429,9 @@ impl Game {
         for _ in 0..sim_steps {
             let dt = 1.0 / 60.0;
         if !menu {
-        if self.screen == Screen::Play && self.load_err.is_none() {
+        if std::env::var("TIDEWAKE_CAM").is_ok() {
+            self.pin_camera();
+        } else if self.screen == Screen::Play && self.load_err.is_none() {
             self.prev_feet = (self.player.x, self.player.y, self.player.z);
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
             let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
@@ -550,9 +580,15 @@ impl Game {
             world.clear_sections();
             self.drop_sections = false;
         }
+        if std::env::var("TIDEWAKE_CAM").is_ok() {
+            self.pin_camera();
+            self.sync_cam();
+        }
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         self.poll_jobs();
-        let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z);
+        let view = self.prefs.view_distance;
+        let far = self.prefs.far_distance.max(view);
+        let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z, view, far);
         let mut made = 0;
         for key in &want {
             if self.load_err.is_some() {
@@ -569,7 +605,7 @@ impl Game {
                 continue;
             }
             let dist = tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z);
-            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
             let tutorial = self.tutorial && !self.menu_world;
             let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
             self.pool.push(dist, *key, self.world_version, self.edit_version, tutorial, seed, self.settings, lod);
@@ -577,7 +613,8 @@ impl Game {
             made += 1;
         }
         let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
-            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z) > tidewake_core::stream::keep_radius()
+            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z)
+                > tidewake_core::stream::keep_radius(far)
         }).collect();
         for key in gone {
             if let Some(slot) = self.chunks.remove(&key) {
@@ -592,7 +629,13 @@ impl Game {
             if uploaded >= UPLOAD_PER_FRAME {
                 break;
             }
-            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
+            if let Some(slot) = self.chunks.get_mut(&key) {
+                if slot.lod != lod {
+                    slot.lod = lod;
+                    slot.dirty = true;
+                }
+            }
             if let Some((edit, ready)) = self.chunks.get_mut(&key).and_then(|s| s.ready.take()) {
                 if edit != self.edit_version {
                     if let Some(slot) = self.chunks.get_mut(&key) {
@@ -651,11 +694,9 @@ impl Game {
         self.forget_world();
         self.menu_world = true;
         self.gen = Generator::new(11, self.settings);
-        let (x, _y, z) = chunk::find_spawn(&self.gen);
-        let (q, r) = cell_at(x, z);
-        let col = self.gen.sample(q, r);
-        let feet = (col.top as f64 + 1.0) * LAYER + 8.0;
-        self.player = Player::at_feet(x, feet, z);
+        let site = chunk::find_spawn(&self.gen);
+        let feet = site.y + 8.0;
+        self.player = Player::at_feet(site.x, feet, site.z);
         self.player.pitch = -0.35;
         self.sync_cam();
         self.cam.y += 6.0;
@@ -1594,7 +1635,13 @@ impl Game {
     pub(crate) fn insert_ready(&mut self, key: (i32, i32), cpu: Chunk) {
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let _ = (cq, cr);
-        let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z);
+        let lod = tidewake_core::stream::is_lod(
+            key.0,
+            key.1,
+            self.cam.x,
+            self.cam.z,
+            self.prefs.view_distance,
+        );
         self.chunks.insert(key, Slot { cpu, ready: None, lod, dirty: true });
         for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
             if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
@@ -1681,7 +1728,8 @@ impl Game {
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
-        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, 800.0);
+        let fog = tidewake_core::stream::fog_end(self.prefs.view_distance, self.prefs.far_distance);
+        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 2.5 + 200.0);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
