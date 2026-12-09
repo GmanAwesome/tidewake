@@ -25,8 +25,9 @@ use winit::window::Window;
 use tidewake_render::{RenderWorld, SectionKey};
 use tidewake_ui::{present, Fonts, Screen, UiAction, UiInput, UiModel, UiSlot};
 
-use crate::music;
+use crate::music::{self, Theme};
 use crate::pool;
+use crate::sfx::{self, Cue};
 
 const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
@@ -95,6 +96,11 @@ pub(crate) struct Game {
     pub(crate) spawn: (f64, f64, f64),
     pub(crate) listed: Vec<String>,
     pub(crate) music: Option<music::Music>,
+    pub(crate) sfx: Option<sfx::Sfx>,
+    pub(crate) music_volume: f32,
+    pub(crate) sfx_volume: f32,
+    pub(crate) step_t: f32,
+    pub(crate) bite_cue: bool,
     pub(crate) mobs: Vec<Mob>,
     pub(crate) mobs_ready: bool,
     /// Forget the GPU sections on the next step. Set on every world change.
@@ -185,6 +191,11 @@ impl Game {
             spawn: (0.0, 40.0, 0.0),
             listed: Vec::new(),
             music: None,
+            sfx: None,
+            music_volume: 0.7,
+            sfx_volume: 0.8,
+            step_t: 0.0,
+            bite_cue: false,
             mobs: Vec::new(),
             mobs_ready: false,
             drop_sections: false,
@@ -218,9 +229,12 @@ impl Game {
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
             Some("sky") => game.begin(false, 7),
-            _ => {
-                game.music = music::Music::menu();
-            }
+            _ => {}
+        }
+        game.music = music::Music::open();
+        game.sfx = sfx::Sfx::open();
+        if let Some(sfx) = game.sfx.as_mut() {
+            sfx.set_volume(game.sfx_volume);
         }
         match std::env::var("TIDEWAKE_SCREEN").ok().as_deref() {
             Some("skies") => {
@@ -264,7 +278,6 @@ impl Game {
         self.render_feet = self.prev_feet;
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
-        self.music = music::Music::start();
         self.sync_cam();
     }
 
@@ -325,6 +338,19 @@ impl Game {
 
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
         self.toast_left = (self.toast_left - dt).max(0.0);
+        let playing = matches!(self.screen, Screen::Play | Screen::Pause | Screen::Journal | Screen::Backpack | Screen::Loading);
+        let dusk = tide::dusk_amount(tide::phase_of(self.time)) > 0.55;
+        let theme = if !playing {
+            Theme::Title
+        } else if dusk {
+            Theme::Dusk
+        } else {
+            Theme::Light
+        };
+        let music_volume = self.music_volume;
+        if let Some(music) = self.music.as_mut() {
+            music.tick(theme, music_volume, dt);
+        }
         let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
         if menu {
             self.ensure_menu_world();
@@ -391,6 +417,16 @@ impl Game {
                 }
             }
             self.save.stats.play += dt;
+            let moving = self.player.on_ground && (self.player.vx.abs() + self.player.vz.abs() > 0.4);
+            if moving {
+                self.step_t -= dt;
+                if self.step_t <= 0.0 {
+                    self.step_t = if self.keys.fast { 0.28 } else { 0.42 };
+                    self.cue(Cue::Step);
+                }
+            } else {
+                self.step_t = 0.05;
+            }
             self.grow_crops(dt);
             self.tick_cast(dt);
             let _ = path::poll(&mut self.save.stats);
@@ -660,6 +696,7 @@ impl Game {
             }
         }
         self.save.stats.mined += 1;
+        self.cue(Cue::Break);
         self.mining = None;
     }
 
@@ -668,6 +705,11 @@ impl Game {
         let (hit, prev) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
         if self.cast.is_some() {
             self.reel();
+            return;
+        }
+        let held = self.held_id();
+        if held >= 256 && tidewake_core::craft::food_of(held) > 0 {
+            self.try_eat();
             return;
         }
         if self.try_tool() {
@@ -718,6 +760,7 @@ impl Game {
             slot.id = 0;
         }
         self.save.stats.placed += 1;
+        self.cue(Cue::Place);
         if mat == tidewake_core::materials::id::DOOR {
             self.save.stats.doors += 1;
         }
@@ -793,10 +836,39 @@ impl Game {
         true
     }
 
+    pub(crate) fn cue(&mut self, cue: Cue) {
+        if let Some(sfx) = self.sfx.as_ref() {
+            sfx.play(cue);
+        }
+    }
+
+    pub(crate) fn try_eat(&mut self) -> bool {
+        if self.save.eat() {
+            self.cue(Cue::Eat);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn tick_cast(&mut self, dt: f32) {
-        let Some(cast) = self.cast.as_mut() else { return };
-        if cast.tick(dt) == Some(false) {
+        let status = {
+            let Some(cast) = self.cast.as_mut() else {
+                self.bite_cue = false;
+                return;
+            };
+            let ended = cast.tick(dt) == Some(false);
+            let biting = cast.t >= cast.wait && cast.t < cast.wait + cast.window;
+            (ended, biting)
+        };
+        if status.0 {
             self.cast = None;
+            self.bite_cue = false;
+            return;
+        }
+        if status.1 && !self.bite_cue {
+            self.bite_cue = true;
+            self.cue(Cue::Bite);
         }
     }
 
@@ -809,6 +881,7 @@ impl Game {
             self.save.stats.fished += 1;
         }
         self.cast = None;
+        self.bite_cue = false;
     }
 
     pub(crate) fn grow_crops(&mut self, dt: f32) {
@@ -859,6 +932,7 @@ impl Game {
             self.save.give(263, 6);
             self.save.give(260, 1);
             self.save.stats.spires += 1;
+            self.cue(Cue::Chime);
             match self.save.stats.spires {
                 1 => self.player.can_glide = true,
                 2 => self.player.can_updraft = true,
@@ -1041,6 +1115,7 @@ impl Game {
         self.ui_in.shift = self.keys.crouch;
         let model = self.ui_model();
         let frame = present(&model, &self.ui_in, &mut self.fonts);
+        let clicked = self.clicked;
         self.clicked = false;
         self.ui_in.left_pressed = false;
         self.ui_in.text.clear();
@@ -1050,8 +1125,12 @@ impl Game {
         self.ui_in.tab = false;
         self.ui_in.arrows = [false; 4];
         self.ui_in.scroll = 0.0;
+        let clicked_ui = clicked && !frame.actions.is_empty();
         for action in frame.actions {
             self.apply_ui(action);
+        }
+        if clicked_ui {
+            self.cue(Cue::Click);
         }
         let mut verts = frame.font_verts;
         verts.extend(frame.icon_verts);

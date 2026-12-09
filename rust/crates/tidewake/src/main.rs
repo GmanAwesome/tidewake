@@ -9,6 +9,7 @@ mod figure;
 mod game;
 mod music;
 mod pool;
+mod sfx;
 
 use game::Game;
 
@@ -198,7 +199,7 @@ impl ApplicationHandler for App {
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
                         KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
                         KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.save.eat(); }
+                        KeyCode::KeyR if down && game.screen == Screen::Play => { game.try_eat(); }
                         KeyCode::KeyJ if down && (game.screen == Screen::Play || game.screen == Screen::Pause) => {
                             game.menu_from = game.screen;
                             game.journal_tab = 0;
