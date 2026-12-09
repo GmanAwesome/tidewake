@@ -23,7 +23,7 @@ use tidewake_core::settings::Settings;
 use winit::window::Window;
 
 use tidewake_render::{RenderWorld, SectionKey};
-use tidewake_ui::{present, Fonts, Screen, UiAction, UiInput, UiModel, UiSlot};
+use tidewake_ui::{present, Bearing, Fonts, Screen, UiAction, UiInput, UiModel, UiSlot};
 
 use crate::music::{self, Theme};
 use crate::pool;
@@ -1107,6 +1107,65 @@ impl Game {
         }
     }
 
+    fn gift_line(&self) -> String {
+        let mut gifts = Vec::new();
+        if self.player.can_glide {
+            gifts.push("Glide");
+        }
+        if self.player.can_updraft {
+            gifts.push("Updraft");
+        }
+        if self.save.stats.spires >= 3 {
+            gifts.push("Tidecall");
+        }
+        gifts.join("  ·  ")
+    }
+
+    fn bearing_of(&self, x: f64, z: f64, kind: u8) -> Bearing {
+        let dx = x - self.player.x;
+        let dz = z - self.player.z;
+        let mut rel = dx.atan2(-dz) - self.player.yaw as f64;
+        let pi = std::f64::consts::PI;
+        rel = (rel + pi).rem_euclid(pi * 2.0) - pi;
+        Bearing { rel: rel.to_degrees() as f32, meters: (dx * dx + dz * dz).sqrt() as f32, kind }
+    }
+
+    fn wayfinder(&self) -> Vec<Bearing> {
+        if self.tutorial || !matches!(self.screen, Screen::Play | Screen::Pause) {
+            return Vec::new();
+        }
+        use tidewake_core::materials::id;
+        use tidewake_core::noise::hash_ints;
+        const REGION: i64 = 88;
+        let (pq, pr) = cell_at(self.player.x, self.player.z);
+        let reach = 320_i64;
+        let mut marks = vec![self.bearing_of(self.spawn.0, self.spawn.2, 2)];
+        let rq0 = (pq - reach).div_euclid(REGION);
+        let rq1 = (pq + reach).div_euclid(REGION);
+        let rr0 = (pr - reach).div_euclid(REGION);
+        let rr1 = (pr + reach).div_euclid(REGION);
+        for rq in rq0..=rq1 {
+            for rr in rr0..=rr1 {
+                let hsh = hash_ints(self.gen.h, &[rq, rr, 77]);
+                if (hsh & 0xFFFF) as f64 / 65536.0 >= self.gen.spire_rate {
+                    continue;
+                }
+                let m = REGION - 20;
+                let q = rq * REGION + 10 + ((hsh >> 16) % m as u64) as i64;
+                let r = rr * REGION + 10 + ((hsh >> 32) % m as u64) as i64;
+                let col = self.gen.sample(q, r);
+                if !(col.land && !col.skerry && col.e > 0.07 && !col.pool) {
+                    continue;
+                }
+                let (x, z) = center(q, r);
+                let awake = self.get(q, r, col.top + 1) == id::AWAKE_SPIRE
+                    || self.save.edits.iter().any(|e| e.q == q && e.r == r && e.mat == id::AWAKE_SPIRE);
+                marks.push(self.bearing_of(x, z, u8::from(awake)));
+            }
+        }
+        marks
+    }
+
     pub(crate) fn ui(&mut self, fw: f32, fh: f32) -> Vec<tidewake_ui::UiVert> {
         self.ui_in.fw = fw;
         self.ui_in.fh = fh;
@@ -1139,6 +1198,7 @@ impl Game {
 
     pub(crate) fn ui_model(&self) -> UiModel {
         let hotbar = self.save.hotbar.iter().map(|slot| UiSlot {
+            id: if slot.count > 0 { slot.id } else { 0 },
             label: if slot.count > 0 { tidewake_core::craft::name_of(slot.id) } else { String::new() },
             count: slot.count as i32,
         }).collect();
@@ -1177,6 +1237,8 @@ impl Game {
             journal_tab: self.journal_tab,
             version: VERSION,
             spires: self.save.stats.spires,
+            gifts: self.gift_line(),
+            bearings: self.wayfinder(),
             toast_title: if self.toast_left > 0.0 { self.toast_title.clone() } else { String::new() },
             toast_sub: if self.toast_left > 0.0 { self.toast_sub.clone() } else { String::new() },
             toast_left: self.toast_left,

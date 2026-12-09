@@ -5,7 +5,7 @@
 
 mod screens;
 
-pub use screens::{present, to_logical, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
+pub use screens::{present, to_logical, Bearing, Screen, UiAction, UiFrame, UiInput, UiModel, UiSlot};
 
 /// Read-only numbers the HUD is allowed to see.
 pub struct PlayerView {

@@ -46,8 +46,17 @@ pub enum UiAction {
 /// One hotbar or backpack cell. An empty label means the slot is empty.
 #[derive(Clone, Debug)]
 pub struct UiSlot {
+    pub id: u16,
     pub label: String,
     pub count: i32,
+}
+
+/// A mark on the wayfinder. `rel` is degrees, -180..180, with 0 straight ahead.
+#[derive(Clone, Copy, Debug)]
+pub struct Bearing {
+    pub rel: f32,
+    pub meters: f32,
+    pub kind: u8,
 }
 
 /// Plain numbers the screens are allowed to read. No GPU, no world.
@@ -83,6 +92,8 @@ pub struct UiModel {
     pub journal_tab: usize,
     pub version: &'static str,
     pub spires: u32,
+    pub gifts: String,
+    pub bearings: Vec<Bearing>,
     pub toast_title: String,
     pub toast_sub: String,
     pub toast_left: f32,
@@ -375,9 +386,8 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                 let on = i == model.selected;
                 ui.round_rect(x, y, 56.0, 56.0, 6.0, if on { [1.0, 0.93, 0.88, 1.0] } else { [1.0, 1.0, 1.0, 0.7] });
                 if let Some(slot) = model.hotbar.get(i) {
-                    if slot.count > 0 {
-                        ui.text(1, &slot.label.chars().take(8).collect::<String>(), x + 28.0, y + 24.0, 11.0, ink, true);
-                        ui.text(2, &format!("{}", slot.count), x + 28.0, y + 44.0, 12.0, ink, true);
+                    if slot.count > 0 && slot.id != 0 {
+                        draw_item(ui, x + 8.0, y + 8.0, 40.0, slot.id, slot.count);
                     }
                 }
                 ui.text(1, &format!("{}", i + 1), x + 6.0, y + 16.0, 10.0, muted, false);
@@ -441,10 +451,8 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                         ui.border(x, y, size, size, 2.0, peach);
                     }
                     if let Some(slot) = model.hotbar.get(k) {
-                        if slot.count > 0 {
-                            ui.icon(x + 8.0, y + 6.0, 18.0, 18.0, [0.0, 0.0, 1.0 / 512.0, 1.0 / 512.0], [1.0, 1.0, 1.0, 0.0]);
-                            ui.text(2, &slot.label.chars().take(7).collect::<String>(), x + size * 0.5, y + 28.0, 11.0, ink, true);
-                            ui.text(1, &format!("{}", slot.count), x + size * 0.5, y + 42.0, 11.0, muted, true);
+                        if slot.count > 0 && slot.id != 0 {
+                            draw_item(ui, x + 6.0, y + 4.0, size - 12.0, slot.id, slot.count);
                         }
                     }
                     ui.text(1, &format!("{}", k + 1), x + 6.0, y + 16.0, 10.0, [0.3, 0.25, 0.4, 0.7], false);
@@ -469,18 +477,9 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                         ui.circle(x, by, 6.5 * (0.55 + 0.45 * v), [1.0, 0.76, 0.40, 1.0]);
                     }
                 }
-                let dx = 44.0;
-                let dy = 44.0;
-                ui.circle(dx, dy, 26.0, [0.2, 0.15, 0.3, 0.30]);
-                let dusk = tide::dusk_amount(tide::phase_of(model.time));
-                ui.circle(dx, dy, 22.0, if dusk < 0.5 { [0.98, 0.88, 0.62, 1.0] } else { [0.62, 0.58, 0.92, 1.0] });
-                ui.text(2, tide_name, dx + 36.0, dy + 6.0, 14.0, white, false);
-                ui.text(1, &format!("glimmer {}", model.glimmer), dx + 36.0, dy + 24.0, 12.0, [1.0, 1.0, 1.0, 0.85], false);
+                draw_tide_dial(ui, model, tide_name);
                 if !model.tutorial {
-                    let ww = 380.0;
-                    let wh = 26.0;
-                    ui.rect(fw * 0.5 - ww * 0.5, 12.0, ww, wh, [0.2, 0.15, 0.3, 0.28]);
-                    ui.text(1, "sleeping spires wait past the next island", fw * 0.5, 52.0, 12.0, [1.0, 1.0, 1.0, 0.85], true);
+                    draw_wayfinder(ui, model, fw);
                 }
                 if model.time < 40.0 && !model.show_debug {
                     let hint = "Hold left click: mine   ·   Right click: place / use   ·   E backpack   ·   J journal   ·   V / F5 camera";
@@ -512,7 +511,11 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                     ui.text(2, if biting { "A bite!  Right-click to reel" } else { "Waiting…  the bobber will dip" }, fw * 0.5, fh * 0.5 - 48.0, 14.0, white, true);
                 }
                 if let Some(line) = model.talk.as_deref() {
-                    ui.text(2, line, fw * 0.5, fh * 0.5 - 86.0, 14.0, white, true);
+                    let tw = ui.fonts.width(2, line, 14.0).min(fw - 80.0) + 28.0;
+                    let tx = fw * 0.5 - tw * 0.5;
+                    let ty = fh * 0.5 - 110.0;
+                    ui.round_rect(tx, ty, tw, 32.0, 10.0, [0.99, 0.97, 0.94, 0.92]);
+                    ui.text(2, line, fw * 0.5, ty + 22.0, 14.0, ink, true);
                 }
             }
             if let Some(cmd) = &model.command {
@@ -712,6 +715,102 @@ fn pill(ui: &mut Writer, b: Button, label: &str, primary: bool, input: &UiInput)
     }
     ui.round_rect(b.x, b.y + lift, b.w, b.h, radius, fill);
     ui.text(2, label, b.x + b.w * 0.5, b.y + lift + b.h * 0.68, 14.0, ink, true);
+}
+
+fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, count: i32) {
+    use tidewake_core::craft;
+    use tidewake_core::materials;
+    let col = if (id as usize) < materials::N {
+        let m = &materials::MATS[id as usize];
+        [m.top[0], m.top[1], m.top[2], 1.0]
+    } else {
+        let pal = [
+            [0.95, 0.55, 0.35, 1.0],
+            [0.45, 0.72, 0.95, 1.0],
+            [0.55, 0.78, 0.42, 1.0],
+            [0.95, 0.82, 0.40, 1.0],
+            [0.86, 0.55, 0.86, 1.0],
+            [0.70, 0.55, 0.38, 1.0],
+        ];
+        pal[(id as usize) % pal.len()]
+    };
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.42;
+    if craft::food_of(id) > 0 {
+        ui.circle(cx, cy, size * 0.32, col);
+        ui.circle(cx - size * 0.08, cy - size * 0.08, size * 0.08, [1.0, 1.0, 1.0, 0.45]);
+    } else if (274..=294).contains(&id) || id == 311 || id == 294 {
+        ui.line(x + size * 0.28, y + size * 0.72, x + size * 0.72, y + size * 0.26, (size * 0.12).max(2.0), [0.62, 0.42, 0.26, 1.0]);
+        ui.hexagon(x + size * 0.70, y + size * 0.28, size * 0.18, col);
+    } else {
+        ui.hexagon(cx, cy, size * 0.34, [0.15, 0.10, 0.2, 0.35]);
+        ui.hexagon(cx, cy, size * 0.28, col);
+    }
+    if count > 1 {
+        let label = format!("{count}");
+        let tw = ui.fonts.width(2, &label, 11.0);
+        ui.text(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
+        ui.text(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
+    }
+}
+
+fn draw_tide_dial(ui: &mut Writer, model: &UiModel, tide_name: &str) {
+    let dx = 44.0;
+    let dy = 44.0;
+    let phase = tide::phase_of(model.time);
+    let dusk = tide::dusk_amount(phase);
+    ui.circle(dx, dy, 26.0, [0.2, 0.15, 0.3, 0.30]);
+    ui.circle(dx, dy, 22.0, if dusk < 0.5 { [0.98, 0.88, 0.62, 1.0] } else { [0.62, 0.58, 0.92, 1.0] });
+    let a = phase * std::f32::consts::TAU + std::f32::consts::FRAC_PI_2;
+    ui.circle(dx + a.cos() * 15.0, dy + a.sin() * 15.0, 4.5, [1.0, 1.0, 1.0, 1.0]);
+    ui.text(2, tide_name, dx + 36.0, dy + 4.0, 14.0, [1.0, 1.0, 1.0, 1.0], false);
+    let word = if model.spires == 1 { "spire" } else { "spires" };
+    ui.text(1, &format!("glimmer {}   ·   {} {word} awake", model.glimmer, model.spires), dx + 36.0, dy + 22.0, 12.0, [1.0, 1.0, 1.0, 0.88], false);
+    if !model.gifts.is_empty() {
+        ui.text(1, &model.gifts, dx - 8.0, dy + 48.0, 12.0, [1.0, 0.95, 0.85, 0.92], false);
+    }
+}
+
+fn draw_wayfinder(ui: &mut Writer, model: &UiModel, fw: f32) {
+    let ww = 380.0;
+    let wh = 26.0;
+    let wx = fw * 0.5 - ww * 0.5;
+    let wy = 12.0;
+    ui.round_rect(wx, wy, ww, wh, wh * 0.5, [0.2, 0.15, 0.3, 0.38]);
+    for k in -6..=6 {
+        let tx = fw * 0.5 + k as f32 * ww / 14.0;
+        let h = if k == 0 { 12.0 } else { 8.0 };
+        ui.rect(tx - 0.7, wy + 9.0, 1.4, h, [1.0, 1.0, 1.0, if k == 0 { 0.85 } else { 0.35 }]);
+    }
+    let mut nearest: Option<&Bearing> = None;
+    for mark in &model.bearings {
+        let t = (mark.rel / 90.0).clamp(-1.0, 1.0);
+        let gx = fw * 0.5 + t * (ww * 0.5 - 14.0);
+        let gy = wy + wh * 0.5;
+        let col = match mark.kind {
+            1 => [0.85, 0.78, 1.0, 1.0],
+            2 => [1.0, 0.84, 0.45, 1.0],
+            _ => [0.72, 0.66, 0.95, 1.0],
+        };
+        let pulse = if mark.kind == 0 { 1.0 + 0.12 * (model.time * 3.0).sin() } else { 1.0 };
+        ui.hexagon(gx, gy, 8.0 * pulse, col);
+        if mark.rel.abs() > 90.0 {
+            let chev = if mark.rel < 0.0 { "<" } else { ">" };
+            let ox = if mark.rel < 0.0 { -14.0 } else { 14.0 };
+            ui.text(2, chev, gx + ox, gy + 5.0, 14.0, [1.0, 1.0, 1.0, 0.95], true);
+        }
+        if mark.kind == 0 && nearest.map(|n| mark.meters < n.meters).unwrap_or(true) {
+            nearest = Some(mark);
+        }
+    }
+    let caption = if let Some(mark) = nearest {
+        format!("sleeping spire  ·  {:.0} m", mark.meters)
+    } else if model.bearings.iter().any(|b| b.kind == 1) {
+        "no sleeping spire nearby: wander on".to_string()
+    } else {
+        "sleeping spires wait past the next island".to_string()
+    };
+    ui.text(1, &caption, fw * 0.5, wy + wh + 16.0, 12.0, [1.0, 1.0, 1.0, 0.9], true);
 }
 
 fn reticle(ui: &mut Writer, cx: f32, cy: f32) {
