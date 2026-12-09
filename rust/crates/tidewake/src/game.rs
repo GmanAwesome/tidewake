@@ -336,7 +336,7 @@ impl Game {
         // device at once. The shipped binary still opens music and effects.
         if cfg!(not(test)) {
             game.music = music::Music::open();
-            game.sfx = sfx::Sfx::open();
+            game.sfx = game.music.as_ref().map(|music| sfx::Sfx::attach(music.handle()));
             if let Some(sfx) = game.sfx.as_mut() {
                 sfx.set_volume(game.sfx_volume);
             }
@@ -2121,5 +2121,26 @@ fn wgpu_projection(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
         Vec4::new(0.0, 0.0, 0.5, 1.0),
     );
     to_wgpu * Mat4::perspective_rh(fov, aspect, near, far)
+}
+
+#[cfg(test)]
+mod music_world {
+    use super::Screen;
+
+    #[test]
+    fn a_chest_or_kiln_stays_in_world_and_the_title_does_not() {
+        assert!(Screen::Play.is_world());
+        assert!(Screen::Pause.is_world());
+        assert!(Screen::Journal.is_world());
+        assert!(Screen::Backpack.is_world());
+        assert!(Screen::Loading.is_world());
+        assert!(Screen::Kiln.is_world());
+        assert!(Screen::Chest.is_world());
+        assert!(Screen::Path.is_world());
+        assert!(!Screen::Title.is_world());
+        assert!(!Screen::Skies.is_world());
+        assert!(!Screen::NewSky.is_world());
+        assert!(!Screen::Settings.is_world());
+    }
 }
 

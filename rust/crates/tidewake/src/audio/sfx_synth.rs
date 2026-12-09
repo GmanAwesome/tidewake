@@ -1,7 +1,7 @@
 //! Sound effects from `audio.py`: 22050 Hz, seeded with `default_rng(11)`, then declicked.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::mat_sound::MAT_SOUND;
 use super::numpy_rng::NumpyRng;
@@ -17,12 +17,18 @@ const NAMES: &[&str] = &[
 ];
 
 pub struct SfxBank {
-    pub sounds: HashMap<&'static str, Vec<Vec<f32>>>,
+    pub sounds: HashMap<&'static str, Vec<Arc<Vec<f32>>>>,
 }
 
+static BANK: OnceLock<SfxBank> = OnceLock::new();
+
 pub fn sfx_bank() -> &'static SfxBank {
-    static BANK: OnceLock<SfxBank> = OnceLock::new();
     BANK.get_or_init(build_bank)
+}
+
+/// The bank if the background build has finished. Playing does not start the build.
+pub fn sfx_bank_ready() -> Option<&'static SfxBank> {
+    BANK.get()
 }
 
 pub fn material_sound(mat: u8) -> &'static str {
@@ -37,7 +43,7 @@ fn build_bank() -> SfxBank {
         let mut takes = Vec::with_capacity(n);
         for _ in 0..n {
             let raw = declick(&synth(name, &mut rng));
-            takes.push(raw.iter().map(|s| s.clamp(-1.0, 1.0) as f32).collect());
+            takes.push(Arc::new(raw.iter().map(|s| s.clamp(-1.0, 1.0) as f32).collect()));
         }
         sounds.insert(*name, takes);
     }
@@ -281,7 +287,7 @@ mod tests {
                 assert!(take.len() > 8, "{name} #{i} empty");
                 let mut rms = 0.0f64;
                 let mut peak = 0.0f64;
-                for s in take {
+                for s in take.iter() {
                     assert!(s.is_finite(), "{name} NaN");
                     let a = s.abs() as f64;
                     assert!(a <= 1.0 + 1e-6, "{name} clips at {a}");

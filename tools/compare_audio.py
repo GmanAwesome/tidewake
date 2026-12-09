@@ -3,7 +3,7 @@
 
 Usage:
   TIDEWAKE_AUDIO_OUT=/tmp/tw-rs cargo test -p tidewake --release -- --test-threads=8 dump_
-  python3 rust/crates/tidewake/compare_audio.py /tmp/tw-rs
+  python3 tools/compare_audio.py /tmp/tw-rs /tmp/py-songs
 
 Prints per-sound correlation and a spectral similarity for each 3-second song preview.
 Song previews are not the full circular mix, so music scores are a sanity check;
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tidewake import audio as A  # noqa: E402

@@ -12,7 +12,7 @@ mod ziggurat_tables;
 
 pub use render::{render_song, song_samples};
 pub use score_data::{ALL_SONGS, DAY_SONGS};
-pub use sfx_synth::{material_sound, sfx_bank, SFX_RATE};
+pub use sfx_synth::{material_sound, sfx_bank, sfx_bank_ready, SFX_RATE};
 
 pub const MUSIC_SR: u32 = 44_100;
 pub const MUSIC_GAIN: f32 = 0.32;

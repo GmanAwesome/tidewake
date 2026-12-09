@@ -422,36 +422,46 @@ fn render_limited(name: &str, limit: Option<usize>) -> Rendered {
     let perc_g = if song.jungle { 1.75 } else { 1.2 };
     let bass_g = (if song.jungle { 1.05 } else { 0.9 }) * 0.85;
     let hand_g = perc_g * 0.84;
+    // Owned so each track's f32 buffers free as soon as that stem is mixed in.
     let spec = [
-        ("hand", &hand, hand_g, 0.4, true),
-        ("lead", &lead, 0.62, 1.25, false),
-        ("keys", &keys, 0.8, 1.0, false),
-        ("piano", &piano_t, 0.75, 1.2, false),
-        ("bass", &bass_t, bass_g, 0.25, true),
-        ("perc", &perc, perc_g, 0.4, false),
-        ("pad", &pad_t, song.pad, 1.4, false),
-        ("cave", &cave, 1.0, 2.0, false),
-        ("amb", &amb, 3.0, 1.5, false),
+        (hand, hand_g, 0.4, true),
+        (lead, 0.62, 1.25, false),
+        (keys, 0.8, 1.0, false),
+        (piano_t, 0.75, 1.2, false),
+        (bass_t, bass_g, 0.25, true),
+        (perc, perc_g, 0.4, false),
+        (pad_t, song.pad, 1.4, false),
+        (cave, 1.0, 2.0, false),
+        (amb, 3.0, 1.5, false),
     ];
-    let mut stems = Vec::new();
-    for (_name, tr, gain, send, ducked) in spec {
+    // Fold each stem into one f32 mix and drop it before the next convolution.
+    // Keeping every f64 stem until the limiter peaked near 1.8 GB on Undertide.
+    let mut mix_l = vec![0f32; n];
+    let mut mix_r = vec![0f32; n];
+    let dry_k = 1.0 - song.verb * 0.5;
+    for (tr, gain, send, ducked) in spec {
         if gain == 0.0 || tr.silent() {
             continue;
         }
+        let wet_k = song.verb * send * 1.6;
         let dref = if ducked { Some(duck.as_slice()) } else { None };
-        let (dl, dr) = scaled(tr, gain, dref);
+        let (dl, dr) = scaled(&tr, gain, dref);
         let wl = dsp.conv_loop(&dl, &hl);
-        let wr = dsp.conv_loop(&dr, &hr);
-        let wet = song.verb;
-        let mut ol = vec![0.0; n];
-        let mut orr = vec![0.0; n];
         for i in 0..n {
-            ol[i] = dl[i] * (1.0 - wet * 0.5) + wl[i] * wet * send * 1.6;
-            orr[i] = dr[i] * (1.0 - wet * 0.5) + wr[i] * wet * send * 1.6;
+            let wet = wl.get(i).copied().unwrap_or(0.0);
+            mix_l[i] += (dl[i] * dry_k + wet * wet_k) as f32;
         }
-        stems.push((ol, orr));
+        drop(dl);
+        drop(wl);
+        let wr = dsp.conv_loop(&dr, &hr);
+        for i in 0..n {
+            let wet = wr.get(i).copied().unwrap_or(0.0);
+            mix_r[i] += (dr[i] * dry_k + wet * wet_k) as f32;
+        }
+        drop(dr);
+        drop(wr);
     }
-    let (pcm, peak, rms, nans) = mix_stems(&stems);
+    let (pcm, peak, rms, nans) = limit_mix(&mix_l, &mix_r);
     Rendered { pcm, rate: SR as u32, peak, rms, nans }
 }
 
@@ -597,19 +607,13 @@ fn scaled(tr: &Track, gain: f64, duck: Option<&[f64]>) -> (Vec<f64>, Vec<f64>) {
     (l, r)
 }
 
-fn mix_stems(stems: &[(Vec<f64>, Vec<f64>)]) -> (Vec<i16>, f64, f64, u32) {
-    if stems.is_empty() {
+fn limit_mix(mix_l: &[f32], mix_r: &[f32]) -> (Vec<i16>, f64, f64, u32) {
+    let n = mix_l.len();
+    if n == 0 {
         return (Vec::new(), 0.0, 0.0, 0);
     }
-    let n = stems[0].0.len();
-    let mut l = vec![0.0; n];
-    let mut r = vec![0.0; n];
-    for (sl, sr) in stems {
-        for i in 0..n.min(sl.len()) {
-            l[i] += sl[i];
-            r[i] += sr[i];
-        }
-    }
+    let mut l: Vec<f64> = mix_l.iter().map(|s| *s as f64).collect();
+    let mut r: Vec<f64> = mix_r.iter().map(|s| *s as f64).collect();
     let mut nans = 0u32;
     let mut peak = 0.0f64;
     for s in l.iter().chain(r.iter()) {
@@ -726,7 +730,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let names: Vec<&str> = if spec == "all" { ALL_SONGS.to_vec() } else { spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect() };
         for name in names {
+            let started = std::time::Instant::now();
             let rendered = render_song(name);
+            println!("render {name} {:.3}s", started.elapsed().as_secs_f64());
             let bytes: Vec<u8> = rendered.pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
             std::fs::write(dir.join(format!("{name}-full.pcm")), bytes).unwrap();
             std::fs::write(

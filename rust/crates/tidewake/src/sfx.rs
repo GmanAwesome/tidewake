@@ -1,12 +1,16 @@
-//! The 1.4.6 sound bank: synthesized at 22050 Hz, then played through rodio.
+//! The 1.4.6 sound bank. Each cue starts immediately on the shared output.
+//! A busy mixer drops the new cue instead of queueing it behind the ones already playing.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rodio::{OutputStream, Sink, Source};
+use rodio::{OutputStreamHandle, Source};
 
-use crate::audio::{material_sound, sfx_bank, SFX_RATE};
+use crate::audio::{material_sound, sfx_bank, sfx_bank_ready, SFX_RATE};
+
+/// Concurrent one-shots. Past this, new cues are dropped so a click never waits on a whoosh.
+const MAX_VOICES: usize = 16;
 
 #[derive(Clone, Copy)]
 pub enum Cue {
@@ -29,25 +33,36 @@ pub enum Cue {
     Whoosh,
 }
 
-struct Take {
+struct Voice {
     samples: Arc<Vec<f32>>,
     pos: usize,
     amp: f32,
+    live: Arc<AtomicUsize>,
 }
 
-impl Iterator for Take {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if self.pos >= self.samples.len() {
-            return None;
-        }
-        let s = self.samples[self.pos] * self.amp;
-        self.pos += 1;
-        Some(s)
+impl Voice {
+    fn start(samples: Arc<Vec<f32>>, amp: f32, live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::Relaxed);
+        Self { samples, pos: 0, amp, live: Arc::clone(live) }
     }
 }
 
-impl Source for Take {
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Iterator for Voice {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        let s = *self.samples.get(self.pos)?;
+        self.pos += 1;
+        Some(s * self.amp)
+    }
+}
+
+impl Source for Voice {
     fn current_frame_len(&self) -> Option<usize> { None }
     fn channels(&self) -> u16 { 1 }
     fn sample_rate(&self) -> u32 { SFX_RATE }
@@ -57,19 +72,21 @@ impl Source for Take {
 }
 
 pub struct Sfx {
-    _stream: OutputStream,
-    sink: Sink,
+    handle: OutputStreamHandle,
     volume: f32,
+    live: Arc<AtomicUsize>,
     cursor: AtomicUsize,
 }
 
 impl Sfx {
-    pub fn open() -> Option<Self> {
-        let (stream, handle) = OutputStream::try_default().ok()?;
-        let sink = Sink::try_new(&handle).ok()?;
-        // Build the bank off the audio callback so the first click doesn't hitch.
-        let _ = sfx_bank();
-        Some(Self { _stream: stream, sink, volume: 0.8, cursor: AtomicUsize::new(0) })
+    /// `handle` is the game's one output stream. The sample bank is built on another thread.
+    pub fn attach(handle: OutputStreamHandle) -> Self {
+        let _ = std::thread::Builder::new().name("tidewake-sfx".into()).spawn(|| {
+            let _ = std::panic::catch_unwind(|| {
+                let _ = sfx_bank();
+            });
+        });
+        Self { handle, volume: 0.8, live: Arc::new(AtomicUsize::new(0)), cursor: AtomicUsize::new(0) }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -77,7 +94,7 @@ impl Sfx {
     }
 
     pub fn play(&self, cue: Cue) {
-        if self.volume <= 0.001 || self.sink.len() > 24 {
+        if self.volume <= 0.001 || self.live.load(Ordering::Relaxed) >= MAX_VOICES {
             return;
         }
         let (name, gain) = match cue {
@@ -100,15 +117,18 @@ impl Sfx {
             Cue::Bite => ("mote", 0.45),
             Cue::Whoosh => ("whoosh", 0.8),
         };
-        let bank = sfx_bank();
+        let Some(bank) = sfx_bank_ready() else { return };
         let Some(takes) = bank.sounds.get(name) else { return };
         if takes.is_empty() {
             return;
         }
         let n = self.cursor.fetch_add(1, Ordering::Relaxed);
-        let samples = Arc::new(takes[n % takes.len()].clone());
+        let samples = Arc::clone(&takes[n % takes.len()]);
         let amp = (self.volume * gain).clamp(0.0, 1.0);
-        self.sink.append(Take { samples, pos: 0, amp });
+        let voice = Voice::start(samples, amp, &self.live);
+        if self.handle.play_raw(voice).is_err() {
+            // play_raw drops the voice on failure, which releases the slot.
+        }
     }
 }
 
