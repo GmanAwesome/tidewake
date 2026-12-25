@@ -20,6 +20,7 @@ glam.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
 rodio = "0.19"
+rustfft = "6.2"
 tidewake-core = { path = "../tidewake-core" }
 tidewake-mesh = { path = "../tidewake-mesh" }
 tidewake-render = { path = "../tidewake-render" }
