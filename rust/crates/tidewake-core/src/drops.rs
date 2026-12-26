@@ -202,7 +202,7 @@ impl DroppedItemStore {
         save: &mut SkySave,
     ) -> PickupReport {
         self.ticks = self.ticks.wrapping_add(1);
-        let cloud = CLOUD_SEA as f64 * LAYER - 0.4;
+        let cloud = CLOUD_SEA as f64 * LAYER;
         let mut report = PickupReport { last_pitch: 0.7, ..PickupReport::default() };
         let mut keep = Vec::with_capacity(self.items.len());
         let mut collected_n = 0u16;
@@ -367,7 +367,7 @@ mod tests {
     struct Floor;
     impl Cells for Floor {
         fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
-            if y == 10 { id::STONE } else { 0 }
+            if y == 40 { id::STONE } else { 0 }
         }
         fn column_loaded(&self, _q: i64, _r: i64) -> bool {
             true
@@ -377,7 +377,7 @@ mod tests {
     struct Unloaded;
     impl Cells for Unloaded {
         fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
-            if y == 10 { id::STONE } else { 0 }
+            if y == 40 { id::STONE } else { 0 }
         }
         fn column_loaded(&self, _q: i64, _r: i64) -> bool {
             false
@@ -401,14 +401,14 @@ mod tests {
     fn drops_land_on_hex_ground_and_bounce() {
         let mut store = DroppedItemStore::new();
         let world = Floor;
-        store.spawn_mined(&world, 0, 0, 11, 2, 1, 0, (0.2, 12.0, 0.0), 3);
+        store.spawn_mined(&world, 0, 0, 41, 2, 1, 0, (0.2, 42.0, 0.0), 3);
         assert_eq!(store.len(), 1);
         let mut save = save_with_room();
         for _ in 0..40 {
-            store.tick(&world, 1.0 / 30.0, (8.0, 12.0, 8.0), &mut save);
+            store.tick(&world, 1.0 / 30.0, (8.0, 42.0, 8.0), &mut save);
         }
         let y = store.items[0].y;
-        let stand = 11.0 * LAYER;
+        let stand = 41.0 * LAYER;
         assert!(y >= stand - 0.02, "landed y {y}");
         assert!(y < stand + 0.4, "landed y {y}");
     }
@@ -433,21 +433,22 @@ mod tests {
     fn mined_drops_wait_out_the_grace_delay() {
         let mut store = DroppedItemStore::new();
         let world = Floor;
-        store.spawn_mined(&world, 0, 0, 11, 2, 1, 0, (0.0, 12.0, 0.0), 1);
+        store.spawn_mined(&world, 0, 0, 41, 2, 1, 0, (0.0, 42.0, 0.0), 1);
         store.items[0].x = 0.0;
-        store.items[0].y = 12.0;
+        store.items[0].y = 41.0 * LAYER + 0.9;
         store.items[0].z = 0.0;
         store.items[0].vx = 0.0;
         store.items[0].vy = 0.0;
         store.items[0].vz = 0.0;
         store.items[0].age = 0.10;
         let mut save = save_with_room();
-        store.tick(&world, 0.05, (0.0, 11.0 * LAYER, 0.0), &mut save);
+        store.tick(&world, 0.05, (0.0, 41.0 * LAYER, 0.0), &mut save);
         assert_eq!(store.len(), 1, "still inside 0.35 s grace");
         store.items[0].age = 0.40;
         store.items[0].x = 0.0;
+        store.items[0].y = 41.0 * LAYER + 0.9;
         store.items[0].z = 0.0;
-        store.tick(&world, 0.02, (0.0, 11.0 * LAYER, 0.0), &mut save);
+        store.tick(&world, 0.02, (0.0, 41.0 * LAYER, 0.0), &mut save);
         assert!(store.is_empty(), "picked up after grace");
         assert!(save.count_item(2) >= 1);
     }
@@ -456,17 +457,17 @@ mod tests {
     fn full_inventory_disables_magnet_pickup() {
         let mut store = DroppedItemStore::new();
         let world = Floor;
-        store.spawn_mined(&world, 0, 0, 11, 2, 1, 0, (0.0, 12.0, 0.0), 1);
+        store.spawn_mined(&world, 0, 0, 41, 2, 1, 0, (0.0, 42.0, 0.0), 1);
         store.items[0].age = 1.0;
         store.items[0].x = 0.3;
-        store.items[0].y = 12.0;
+        store.items[0].y = 41.0 * LAYER + 0.9;
         store.items[0].z = 0.0;
         let mut save = save_with_room();
         fill_inventory(&mut save);
-        let report = store.tick(&world, 0.05, (0.0, 11.0 * LAYER, 0.0), &mut save);
+        let report = store.tick(&world, 0.05, (0.0, 41.0 * LAYER, 0.0), &mut save);
         assert_eq!(store.len(), 1);
         assert!(report.backpack_full);
-        let report2 = store.tick(&world, 0.05, (0.0, 11.0 * LAYER, 0.0), &mut save);
+        let report2 = store.tick(&world, 0.05, (0.0, 41.0 * LAYER, 0.0), &mut save);
         assert!(!report2.backpack_full, "toast is not spammy");
         assert_eq!(save.count_item(2), 0);
     }
@@ -476,7 +477,7 @@ mod tests {
         let mut store = DroppedItemStore::new();
         let world = Floor;
         for i in 0..260 {
-            store.spawn_mined(&world, 0, 0, 11, 2, 1, 0, (0.0, 12.0, 0.0), i);
+            store.spawn_mined(&world, 0, 0, 41, 2, 1, 0, (0.0, 42.0, 0.0), i);
         }
         assert_eq!(store.len(), DROP_CAP);
         assert!(store.items.iter().all(|d| d.born > 4));
@@ -485,7 +486,7 @@ mod tests {
     #[test]
     fn unloaded_columns_freeze_drops_in_place() {
         let mut store = DroppedItemStore::new();
-        store.spawn_mined(&Floor, 0, 0, 11, 2, 1, 0, (0.0, 12.0, 0.0), 1);
+        store.spawn_mined(&Floor, 0, 0, 41, 2, 1, 0, (0.0, 42.0, 0.0), 1);
         let y0 = store.items[0].y;
         let mut save = save_with_room();
         store.tick(&Unloaded, 0.5, (0.0, 12.0, 0.0), &mut save);

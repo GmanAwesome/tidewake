@@ -1464,6 +1464,11 @@ mod tests {
         let mut game = Game::boot();
         game.screen = Screen::Play;
         game.save.ensure_inv();
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                game.insert_ready((cq, cr), tidewake_core::chunk::Chunk::blank(cq, cr));
+            }
+        }
         game.save.hotbar[0] = Slot::stack(26, 4);
         game.save.selected = 0;
         assert!(game.handle_key(KeyCode::KeyQ, true));

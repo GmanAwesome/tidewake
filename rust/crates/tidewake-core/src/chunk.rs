@@ -45,6 +45,13 @@ impl Store {
             d[section_index(lq, ly, lr)] = value;
         }
     }
+
+    fn is_air(&self) -> bool {
+        match self {
+            Store::Uniform(v) => *v == 0,
+            Store::Dense(d) => d.iter().all(|&v| v == 0),
+        }
+    }
 }
 
 fn section_index(lq: i32, ly: i32, lr: i32) -> usize {
@@ -156,7 +163,7 @@ impl Chunk {
     }
 
     fn section_is_air(section: &Section) -> bool {
-        matches!(section.blocks, Store::Uniform(0)) && matches!(section.meta, Store::Uniform(0))
+        section.blocks.is_air() && section.meta.is_air()
     }
 
     fn refresh_section(&mut self, sy: usize) {

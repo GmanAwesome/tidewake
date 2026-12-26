@@ -10,6 +10,8 @@ pub const LAYERS: i32 = 704;
 pub const SECTION_H: i32 = 16;
 pub const SECTION_COUNT: usize = (LAYERS / SECTION_H) as usize;
 pub const CLOUD_SEA: i32 = 12;
+/// 1.4.6 column height. Classic sky structures keep this ceiling so recorded sites match.
+pub const CLASSIC_LAYERS: i32 = 500;
 
 /// Lowlands: classic dense Tidewake meadows, groves, and fen pools.
 pub const LOWLAND_LO: i32 = 24;
@@ -59,5 +61,5 @@ pub const TOP_MIN: i32 = CLOUD_SEA + 12;
 /// Classic v6 column ceiling. Kept at the 1.4.6 value so recorded Python
 /// samples still match; mid-sky and high-sky islands are stamped afterwards.
 pub const TOP_MAX_V6: i32 = 482;
-/// Sky-tier altitude ceiling, derived from the taller 2.1 column.
-pub const ALT_HI: f64 = (LAYERS - 30) as f64;
+/// Classic sky-tier altitude ceiling. Mid-sky and high-sky strata use `HIGH_SKY_HI`.
+pub const ALT_HI: f64 = 470.0;

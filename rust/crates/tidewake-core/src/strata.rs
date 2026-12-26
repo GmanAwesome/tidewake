@@ -14,7 +14,7 @@ use crate::materials::id;
 use crate::noise::{hash_ints, rand01};
 
 const MID_PERIOD: f64 = 210.0;
-const HIGH_PERIOD: f64 = 340.0;
+const HIGH_PERIOD: f64 = 168.0;
 
 pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
     stamp_band(gen, cq, cr, chunk, Band::Mid);
@@ -38,7 +38,7 @@ struct Isle {
 fn stamp_band(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, band: Band) {
     let (period, accept, salt, alt_lo, alt_hi, rmin, rmax) = match band {
         Band::Mid => (MID_PERIOD, 0.46, 701u64, MID_SKY_LO as f64 + 8.0, MID_SKY_HI as f64 - 12.0, 18.0, 42.0),
-        Band::High => (HIGH_PERIOD, 0.22, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 16.0, 14.0, 32.0),
+        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 16.0, 16.0, 36.0),
     };
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
@@ -268,8 +268,8 @@ mod tests {
         let g = Generator::new(7, Settings::default());
         let mut mid = 0;
         let mut high = 0;
-        for cq in -6..=6 {
-            for cr in -6..=6 {
+        for cq in -7..=7 {
+            for cr in -7..=7 {
                 let chunk = generate(&g, cq, cr);
                 for i in 0..CHUNK {
                     for k in 0..CHUNK {
@@ -288,6 +288,6 @@ mod tests {
             }
         }
         assert!(mid > 80, "expected mid-sky solids, got {mid}");
-        assert!(high > 20, "expected high-sky solids, got {high}");
+        assert!(high > 40, "expected high-sky solids, got {high}");
     }
 }
