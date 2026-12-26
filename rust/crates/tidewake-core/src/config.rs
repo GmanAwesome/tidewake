@@ -4,8 +4,26 @@ pub const HEX: f64 = 1.0;
 pub const LAYER: f64 = 0.85;
 pub const SQ3: f64 = 1.7320508075688772;
 pub const CHUNK: i32 = 16;
-pub const LAYERS: i32 = 500;
+/// Column height. 704 layers × 0.85 m ≈ 598 m, with surfaces up to layer 700.
+pub const LAYERS: i32 = 704;
+/// 16-layer mesh sections covering `LAYERS` (704 / 16 = 44).
+pub const SECTION_H: i32 = 16;
+pub const SECTION_COUNT: usize = (LAYERS / SECTION_H) as usize;
 pub const CLOUD_SEA: i32 = 12;
+/// 1.4.6 column height. Classic sky structures keep this ceiling so recorded sites match.
+pub const CLASSIC_LAYERS: i32 = 500;
+
+/// Lowlands: classic dense Tidewake meadows, groves, and fen pools.
+pub const LOWLAND_LO: i32 = 24;
+pub const LOWLAND_HI: i32 = 280;
+/// Mid-sky mist shelf: terraced floating archipelagos.
+pub const MID_SKY_LO: i32 = 280;
+pub const MID_SKY_HI: i32 = 460;
+/// High-sky crown: rare aether-spire and crystal-peak sanctuaries.
+pub const HIGH_SKY_LO: i32 = 460;
+pub const HIGH_SKY_HI: i32 = 700;
+/// Highest layer a generated island surface may occupy.
+pub const SURFACE_CAP: i32 = HIGH_SKY_HI;
 
 /// Full-detail radius, in chunks. Python `World` defaults to 8.
 pub const VIEW_DISTANCE: i32 = 8;
@@ -40,4 +58,8 @@ pub const REACH: f64 = 8.0;
 pub const VERSION: &str = "2.1";
 
 pub const TOP_MIN: i32 = CLOUD_SEA + 12;
-pub const TOP_MAX_V6: i32 = LAYERS - 18;
+/// Classic v6 column ceiling. Kept at the 1.4.6 value so recorded Python
+/// samples still match; mid-sky and high-sky islands are stamped afterwards.
+pub const TOP_MAX_V6: i32 = 482;
+/// Classic sky-tier altitude ceiling. Mid-sky and high-sky strata use `HIGH_SKY_HI`.
+pub const ALT_HI: f64 = 470.0;

@@ -5,7 +5,7 @@
 //! Waterfalls are water, so they are not treated as rock pillars.
 
 use crate::columns::{Column, Generator};
-use crate::config::{CHUNK, CLOUD_SEA, LAYERS};
+use crate::config::{CHUNK, CLOUD_SEA, LAYERS, SECTION_COUNT, SECTION_H};
 use crate::hex::DIRS;
 use crate::materials::id;
 use crate::noise::{hash_ints, rand01};
@@ -14,8 +14,7 @@ use crate::tiers;
 
 pub const PAD: i32 = 4;
 
-const SECTION_H: i32 = 16;
-const SECTION_COUNT: usize = 32;
+pub use crate::config::{SECTION_COUNT as CHUNK_SECTIONS, SECTION_H as CHUNK_SECTION_H};
 const SECTION_VOL: usize = 16 * 16 * 16;
 
 #[derive(Clone)]
@@ -46,6 +45,13 @@ impl Store {
             d[section_index(lq, ly, lr)] = value;
         }
     }
+
+    fn is_air(&self) -> bool {
+        match self {
+            Store::Uniform(v) => *v == 0,
+            Store::Dense(d) => d.iter().all(|&v| v == 0),
+        }
+    }
 }
 
 fn section_index(lq: i32, ly: i32, lr: i32) -> usize {
@@ -58,13 +64,16 @@ struct Section {
     meta: Store,
 }
 
-/// One chunk column: 32 sections of 16×16×16, empty sections stay absent.
+/// One chunk column: 44 sections of 16×16×16, empty sections stay absent.
 #[derive(Clone)]
 pub struct Chunk {
     pub cq: i32,
     pub cr: i32,
     sections: [Option<Box<Section>>; SECTION_COUNT],
     pub realm: Vec<u8>,
+    /// Min/max non-empty section index. Meshing, skylight sweeps, and culling
+    /// skip air outside this range. `None` means the column is empty air.
+    pub solid_sy_range: Option<(u8, u8)>,
 }
 
 impl Chunk {
@@ -72,55 +81,125 @@ impl Chunk {
         ((lq as usize) * LAYERS as usize + y as usize) * CHUNK as usize + lr as usize
     }
 
-    fn section_mut(&mut self, y: i32) -> &mut Section {
+    fn section_index_of(y: i32) -> Option<usize> {
+        if !(0..LAYERS).contains(&y) {
+            return None;
+        }
         let sy = (y / SECTION_H) as usize;
+        if sy >= SECTION_COUNT {
+            None
+        } else {
+            Some(sy)
+        }
+    }
+
+    fn section_mut(&mut self, y: i32) -> Option<&mut Section> {
+        let sy = Self::section_index_of(y)?;
         if self.sections[sy].is_none() {
             self.sections[sy] = Some(Box::new(Section {
                 blocks: Store::Uniform(0),
                 meta: Store::Uniform(0),
             }));
         }
-        self.sections[sy].as_mut().unwrap()
+        self.sections[sy].as_mut().map(|s| s.as_mut())
     }
 
     pub fn get(&self, lq: i32, y: i32, lr: i32) -> u8 {
-        if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
+        if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
             return 0;
         }
-        match &self.sections[(y / SECTION_H) as usize] {
+        let Some(sy) = Self::section_index_of(y) else {
+            return 0;
+        };
+        match &self.sections[sy] {
             None => 0,
             Some(s) => s.blocks.get(lq, y % SECTION_H, lr),
         }
     }
 
     pub fn set(&mut self, lq: i32, y: i32, lr: i32, mat: u8) {
-        if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
+        if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
             return;
         }
-        if mat == 0 && self.sections[(y / SECTION_H) as usize].is_none() {
+        let Some(sy) = Self::section_index_of(y) else {
+            return;
+        };
+        if mat == 0 && self.sections[sy].is_none() {
             return;
         }
-        self.section_mut(y).blocks.set(lq, y % SECTION_H, lr, mat);
+        if let Some(section) = self.section_mut(y) {
+            section.blocks.set(lq, y % SECTION_H, lr, mat);
+        }
+        self.refresh_section(sy);
     }
 
     pub fn get_meta(&self, lq: i32, y: i32, lr: i32) -> u8 {
-        if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
+        if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
             return 0;
         }
-        match &self.sections[(y / SECTION_H) as usize] {
+        let Some(sy) = Self::section_index_of(y) else {
+            return 0;
+        };
+        match &self.sections[sy] {
             None => 0,
             Some(s) => s.meta.get(lq, y % SECTION_H, lr),
         }
     }
 
     pub fn set_meta(&mut self, lq: i32, y: i32, lr: i32, meta: u8) {
-        if lq < 0 || lr < 0 || y < 0 || lq >= CHUNK || lr >= CHUNK || y >= LAYERS {
+        if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
             return;
         }
-        if meta == 0 && self.sections[(y / SECTION_H) as usize].is_none() {
+        let Some(sy) = Self::section_index_of(y) else {
+            return;
+        };
+        if meta == 0 && self.sections[sy].is_none() {
             return;
         }
-        self.section_mut(y).meta.set(lq, y % SECTION_H, lr, meta);
+        if let Some(section) = self.section_mut(y) {
+            section.meta.set(lq, y % SECTION_H, lr, meta);
+        }
+        self.refresh_section(sy);
+    }
+
+    fn section_is_air(section: &Section) -> bool {
+        section.blocks.is_air() && section.meta.is_air()
+    }
+
+    fn refresh_section(&mut self, sy: usize) {
+        if sy >= SECTION_COUNT {
+            return;
+        }
+        if let Some(section) = self.sections[sy].as_ref() {
+            if Self::section_is_air(section) {
+                self.sections[sy] = None;
+            }
+        }
+        self.recompute_solid_sy_range();
+    }
+
+    /// Rebuild `solid_sy_range` from occupied sections. Call after bulk generation.
+    pub fn recompute_solid_sy_range(&mut self) {
+        let mut min_sy: Option<u8> = None;
+        let mut max_sy: Option<u8> = None;
+        for (i, section) in self.sections.iter().enumerate() {
+            let Some(section) = section.as_ref() else { continue };
+            if Self::section_is_air(section) {
+                continue;
+            }
+            let sy = i as u8;
+            min_sy = Some(min_sy.map(|m| m.min(sy)).unwrap_or(sy));
+            max_sy = Some(max_sy.map(|m| m.max(sy)).unwrap_or(sy));
+        }
+        self.solid_sy_range = match (min_sy, max_sy) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        };
+    }
+
+    /// Inclusive section span that can contain solids, or `None` if the column is air.
+    pub fn occupied_sy_span(&self) -> Option<(i32, i32)> {
+        self.solid_sy_range.map(|(lo, hi)| (lo as i32, hi as i32))
     }
 
     pub fn get_index(&self, ix: usize) -> u8 {
@@ -164,11 +243,17 @@ impl Chunk {
 
     /// Section indices that contain something other than air.
     pub fn solid_sections(&self) -> Vec<i32> {
-        self.sections.iter().enumerate().filter_map(|(i, section)| {
-            let section = section.as_ref()?;
-            let air = matches!(section.blocks, Store::Uniform(0));
-            if air { None } else { Some(i as i32) }
-        }).collect()
+        let Some((lo, hi)) = self.solid_sy_range else {
+            return Vec::new();
+        };
+        (lo as i32..=hi as i32)
+            .filter(|&sy| {
+                let Some(section) = self.sections[sy as usize].as_ref() else {
+                    return false;
+                };
+                !matches!(section.blocks, Store::Uniform(0))
+            })
+            .collect()
     }
 
     pub fn blank(cq: i32, cr: i32) -> Self {
@@ -177,6 +262,7 @@ impl Chunk {
             cr,
             sections: std::array::from_fn(|_| None),
             realm: vec![0; (CHUNK * CHUNK) as usize],
+            solid_sy_range: None,
         }
     }
 }
@@ -403,10 +489,16 @@ fn world_get(chunks: &std::collections::HashMap<(i32, i32), Chunk>, q: i64, r: i
     chunks.get(&key).map(|c| c.get(lq, y, lr))
 }
 
-fn world_column_top(chunks: &std::collections::HashMap<(i32, i32), Chunk>, q: i64, r: i64) -> Option<i32> {
+fn world_column_top_below(
+    chunks: &std::collections::HashMap<(i32, i32), Chunk>,
+    q: i64,
+    r: i64,
+    y_hi: i32,
+) -> Option<i32> {
     let (key, lq, lr) = chunk_local(q, r);
     let chunk = chunks.get(&key)?;
-    for y in (0..LAYERS).rev() {
+    let hi = y_hi.min(LAYERS);
+    for y in (0..hi).rev() {
         if crate::materials::is_solid(chunk.get(lq, y, lr)) {
             return Some(y);
         }
@@ -431,7 +523,9 @@ pub fn settle_spawn(chunks: &std::collections::HashMap<(i32, i32), Chunk>, site:
     let ground = [id::TURF, id::SAND, id::SNOW, id::STONE, id::BASALT, id::ROSESTONE, id::LOAM];
 
     let good = |a: i64, b: i64, open_r: i64, picky: bool| -> Option<i32> {
-        let top = world_column_top(chunks, a, b)?;
+        // Stay on the lowland clearing. Mid-sky and high-sky islands sit above
+        // this cap, so Seed-7 still wakes on its sunlit shelf at layer 221.
+        let top = world_column_top_below(chunks, a, b, crate::config::LOWLAND_HI)?;
         if top < 0 {
             return None;
         }
@@ -454,7 +548,7 @@ pub fn settle_spawn(chunks: &std::collections::HashMap<(i32, i32), Chunk>, site:
             return None;
         }
         for (c, d) in spiral(a, b, open_r) {
-            let t = world_column_top(chunks, c, d)?;
+            let t = world_column_top_below(chunks, c, d, crate::config::LOWLAND_HI)?;
             if t > top + 1 {
                 return None;
             }
@@ -658,6 +752,8 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
     tiers::stamp(gen, cq, cr, &mut chunk);
     crate::trees::stamp(gen, &mut chunk);
     crate::structures::stamp(gen, &mut chunk);
+    crate::strata::stamp(gen, cq, cr, &mut chunk);
+    chunk.recompute_solid_sy_range();
     chunk
 }
 
@@ -1832,6 +1928,52 @@ mod tests {
             }
         }
         assert!(sky_checked >= 1, "no sky-tier trunks found for seed 7");
+    }
+
+    #[test]
+    fn layers_and_sections_cover_704_without_u8_wrap() {
+        assert_eq!(LAYERS, 704);
+        assert_eq!(SECTION_COUNT, 44);
+        assert_eq!(SECTION_H, 16);
+        assert_eq!(crate::config::SECTION_COUNT, 44);
+        let mut chunk = Chunk::blank(0, 0);
+        chunk.set(3, 300, 4, id::STONE);
+        assert_eq!(chunk.get(3, 300, 4), id::STONE);
+        chunk.set(3, 703, 4, id::SNOW);
+        assert_eq!(chunk.get(3, 703, 4), id::SNOW);
+        chunk.set(3, 704, 4, id::TURF);
+        assert_eq!(chunk.get(3, 704, 4), 0, "layer 704 is out of range");
+        assert_eq!(chunk.get(3, 255, 4), 0);
+        chunk.set(1, 255, 1, id::CRYSTAL);
+        chunk.set(1, 256, 1, id::AETHERITE_ORE);
+        assert_eq!(chunk.get(1, 255, 1), id::CRYSTAL);
+        assert_eq!(chunk.get(1, 256, 1), id::AETHERITE_ORE);
+        assert_ne!(chunk.get(1, 256, 1), chunk.get(1, 0, 1));
+    }
+
+    #[test]
+    fn solid_sy_range_tracks_edits_and_skips_empty_air() {
+        let mut chunk = Chunk::blank(1, 2);
+        assert!(chunk.solid_sy_range.is_none());
+        assert!(chunk.solid_sections().is_empty());
+        chunk.set(2, 10, 2, id::STONE);
+        assert_eq!(chunk.solid_sy_range, Some((0, 0)));
+        chunk.set(2, 400, 2, id::STARSTONE);
+        assert_eq!(chunk.solid_sy_range, Some((0, 25)));
+        chunk.set(2, 10, 2, 0);
+        assert_eq!(chunk.solid_sy_range, Some((25, 25)));
+        chunk.set(2, 400, 2, 0);
+        assert!(chunk.solid_sy_range.is_none());
+        assert_eq!(chunk.occupied_sections(), 0);
+        let g = Generator::new(7, Settings::default());
+        let gen = generate(&g, 0, 0);
+        assert!(gen.solid_sy_range.is_some());
+        let (lo, hi) = gen.solid_sy_range.unwrap();
+        assert!(lo <= hi);
+        assert!((hi as usize) < SECTION_COUNT);
+        for sy in gen.solid_sections() {
+            assert!(sy >= lo as i32 && sy <= hi as i32);
+        }
     }
 
     #[test]

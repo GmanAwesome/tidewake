@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::chunk::Chunk;
 use crate::columns::{size_class, Generator, SizeClass};
-use crate::config::{CHUNK, HEX, LAYERS, SQ3};
+use crate::config::{ALT_HI, CHUNK, HEX, LAYERS, SQ3};
 use crate::hex::DIRS;
 use crate::materials::id;
 use crate::noise::rand01;
@@ -17,7 +17,6 @@ pub const CLEAR: f64 = 5.0;
 pub const TREE_ROOM: f64 = 16.0;
 const TOP_CAP: i32 = LAYERS - 20;
 const ALT_LO: f64 = 40.0;
-const ALT_HI: f64 = 470.0;
 const DEPTH_MAX: f64 = 70.0;
 
 /// (name, period, accept, rmin, rmax, seed offset)

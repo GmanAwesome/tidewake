@@ -209,6 +209,26 @@ impl SkySave {
         crate::bag::count_of(&self.hotbar, id) + crate::bag::count_of(&self.bag, id)
     }
 
+    /// True when at least one of `count` items with this id/uses can enter the inventory.
+    pub fn has_room(&self, id: u16, uses: u16) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let mx = crate::craft::stack_of(id);
+        let tool = crate::craft::is_tool(id);
+        for slots in [&self.hotbar, &self.bag] {
+            for slot in slots {
+                if slot.is_empty() {
+                    return true;
+                }
+                if !tool && slot.id == id && slot.uses == uses && slot.count < mx {
+                    return true;
+                }
+            }
+        }
+        self.hotbar.len() < 9 || self.bag.len() < 27
+    }
+
     pub fn remove_item(&mut self, id: u16, mut count: u16) -> bool {
         self.ensure_inv();
         for slots in [&mut self.hotbar, &mut self.bag] {

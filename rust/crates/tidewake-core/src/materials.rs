@@ -16,7 +16,7 @@ pub struct Mat {
     pub emit: f32,
     pub solid: bool,
 }
-pub const N: usize = 252;
+pub const N: usize = 253;
 pub static MATS: [Mat; N] = [
     Mat { name: "Air", kind: 0, top: [0.0000, 0.0000, 0.0000], side: [0.0000, 0.0000, 0.0000], emit: 0.000, solid: false },
     Mat { name: "Stone", kind: 1, top: [0.8000, 0.7800, 0.7200], side: [0.7400, 0.7100, 0.6600], emit: 0.000, solid: true },
@@ -270,6 +270,7 @@ pub static MATS: [Mat; N] = [
     Mat { name: "Frost Canopy", kind: 1, top: [0.7000, 0.8800, 0.9800], side: [0.6000, 0.7800, 0.9000], emit: 0.000, solid: true },
     Mat { name: "Violet Canopy", kind: 1, top: [0.6600, 0.4600, 0.9000], side: [0.5600, 0.3800, 0.8000], emit: 0.000, solid: true },
     Mat { name: "Golden Canopy", kind: 1, top: [0.9800, 0.8200, 0.3000], side: [0.8800, 0.7200, 0.2400], emit: 0.000, solid: true },
+    Mat { name: "Updraft Beacon", kind: 1, top: [0.7200, 0.9000, 1.0000], side: [0.4800, 0.7000, 0.9200], emit: 0.550, solid: true },
 ];
 pub mod id {
     pub const AIR: u8 = 0;
@@ -524,6 +525,7 @@ pub mod id {
     pub const FROST_CANOPY: u8 = 249;
     pub const VIOLET_CANOPY: u8 = 250;
     pub const GOLDEN_CANOPY: u8 = 251;
+    pub const UPDRAFT_BEACON: u8 = 252;
 }
 
 /// Resolve a `materials.py` snake_case id (`ink_terrazzo`) to the stable material id.

@@ -172,7 +172,14 @@ pub(crate) struct Game {
     pub(crate) path_scroll: f32,
     pub(crate) tide_rush: f32,
     pub(crate) mob_spawn_t: f32,
-    pub(crate) loose: Vec<Loose>,
+    pub(crate) drops: tidewake_core::drops::DroppedItemStore,
+    pub(crate) last_safe: tidewake_core::rescue::SafeRing,
+    /// 0..1 cloud-surge veil for Wave 2. Counts down after a void rescue.
+    pub(crate) void_rescue_veil: f32,
+    slow_fall: f32,
+    fall_immune: f32,
+    pub(crate) pickup_combo: f32,
+    beacons: Vec<tidewake_core::updraft::UpdraftColumn>,
     pub(crate) drag_from: Option<(u8, u16)>,
     pub(crate) look_hint: String,
     pub(crate) admin_scroll: i32,
@@ -192,20 +199,6 @@ pub(crate) struct Game {
     pub(crate) undo: Vec<Vec<(i64, i64, i32, u8)>>,
     hotbar_label: f32,
     last_hotbar: usize,
-}
-
-pub(crate) struct Loose {
-    pub id: u16,
-    pub count: u16,
-    pub uses: u16,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub vx: f64,
-    pub vy: f64,
-    pub vz: f64,
-    /// Seconds since the drop appeared. Player tosses start at -1, so pickup waits about a second.
-    pub age: f32,
 }
 
 impl Keys {
@@ -345,7 +338,13 @@ impl Game {
             path_scroll: 0.0,
             tide_rush: 0.0,
             mob_spawn_t: 1.0,
-            loose: Vec::new(),
+            drops: tidewake_core::drops::DroppedItemStore::new(),
+            last_safe: tidewake_core::rescue::SafeRing::new(),
+            void_rescue_veil: 0.0,
+            slow_fall: 0.0,
+            fall_immune: 0.0,
+            pickup_combo: 0.0,
+            beacons: Vec::new(),
             drag_from: None,
             look_hint: String::new(),
             admin_scroll: 0,
@@ -438,6 +437,12 @@ impl Game {
         self.render_eye = self.prev_eye;
         self.crops.clear();
         self.clear_mobs();
+        self.drops.clear();
+        self.last_safe.clear();
+        self.void_rescue_veil = 0.0;
+        self.slow_fall = 0.0;
+        self.fall_immune = 0.0;
+        self.beacons.clear();
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
         self.save.yaw = self.player.yaw;
@@ -583,6 +588,7 @@ impl Game {
             let down = self.keys.down || (self.keys.crouch && self.player.drifting);
             player.update(self, dt, fwd, strafe, self.keys.up, jump_pressed, down, self.keys.fast, self.keys.crouch);
             self.player = player;
+            self.apply_updrafts(dt);
             if self.dev {
                 self.save.health = 20.0;
                 self.save.food = 20.0;
@@ -607,26 +613,12 @@ impl Game {
                 }
                 if self.player.landed > 0.0 {
                     self.cue(Cue::Land);
-                    if !self.dev {
+                    if !self.dev && self.fall_immune <= 0.0 {
                         self.save.health = (self.save.health - self.player.landed).max(1.0);
                     }
                     self.player.landed = 0.0;
                 }
-                let cloud = tidewake_core::config::CLOUD_SEA as f64 * LAYER - 2.0;
-                if self.player.y < cloud && !self.player.drifting {
-                    self.cue(Cue::Whoosh);
-                    self.player.x = self.spawn.0;
-                    self.player.y = self.spawn.1;
-                    self.player.z = self.spawn.2;
-                    self.player.vx = 0.0;
-                    self.player.vy = 0.0;
-                    self.player.vz = 0.0;
-                    self.prev_feet = (self.player.x, self.player.y, self.player.z);
-                    self.render_feet = self.prev_feet;
-                    if !self.save.dreamer && !self.dev {
-                        self.save.health = (self.save.health - 3.0).max(1.0);
-                    }
-                }
+                self.tick_void_rescue(dt);
             }
             self.save.stats.play += dt;
             let walk_spd = self.player.vx.hypot(self.player.vz);
@@ -896,12 +888,144 @@ impl Game {
         self.pool.retarget(self.world_version, self.edit_version);
         self.drop_sections = true;
         self.clear_mobs();
+        self.drops.clear();
+        self.last_safe.clear();
+        self.beacons.clear();
+        self.void_rescue_veil = 0.0;
     }
 
     fn clear_mobs(&mut self) {
         self.mobs.clear();
         self.mobs_ready = false;
         self.mob_spawn_t = 1.0;
+    }
+
+    fn spawn_mined_drop(
+        &mut self,
+        q: i64,
+        r: i64,
+        y: i32,
+        id: u16,
+        count: u16,
+        uses: u16,
+        player: (f64, f64, f64),
+        salt: u32,
+    ) {
+        let (cx, cz) = center(q, r);
+        let x = cx;
+        let z = cz;
+        let mut yy = (y as f64 + 0.35) * LAYER;
+        let ly = (yy / LAYER).floor() as i32;
+        if tidewake_core::materials::is_solid(self.get(q, r, ly)) {
+            yy += LAYER;
+        }
+        self.drops.spawn_mined_at(x, yy, z, id, count, uses, player, salt);
+        let _ = (cx, cz);
+    }
+
+    pub(crate) fn rebuild_beacons(&mut self) {
+        self.beacons.clear();
+        let beacon = tidewake_core::materials::id::UPDRAFT_BEACON;
+        for chunk in self.chunks.values() {
+            let q0 = chunk.cpu.cq as i64 * CHUNK as i64;
+            let r0 = chunk.cpu.cr as i64 * CHUNK as i64;
+            let Some((lo, hi)) = chunk.cpu.solid_sy_range else { continue };
+            for lq in 0..CHUNK {
+                for lr in 0..CHUNK {
+                    for sy in lo..=hi {
+                        let y0 = sy as i32 * 16;
+                        for y in y0..(y0 + 16).min(tidewake_core::config::LAYERS) {
+                            if chunk.cpu.get(lq, y, lr) == beacon {
+                                self.beacons.push(tidewake_core::updraft::beacon_column(
+                                    q0 + lq as i64,
+                                    r0 + lr as i64,
+                                    y,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_updrafts(&mut self, dt: f32) {
+        if self.slow_fall > 0.0 {
+            self.slow_fall = (self.slow_fall - dt).max(0.0);
+            if self.player.vy < -tidewake_core::config::GLIDE_FALL {
+                self.player.vy = -tidewake_core::config::GLIDE_FALL;
+            }
+        }
+        if self.fall_immune > 0.0 {
+            self.fall_immune = (self.fall_immune - dt).max(0.0);
+        }
+        if self.void_rescue_veil > 0.0 {
+            self.void_rescue_veil = (self.void_rescue_veil - dt / 1.2).max(0.0);
+        }
+        if self.player.drifting {
+            return;
+        }
+        let beacons = self.beacons.clone();
+        let lift = tidewake_core::updraft::lift_at(
+            &self.gen,
+            self,
+            &beacons,
+            self.player.x,
+            self.player.y,
+            self.player.z,
+        );
+        if lift > 0.0 {
+            self.player.vy = self.player.vy.max(lift);
+            self.player.on_ground = false;
+        }
+    }
+
+    pub(crate) fn tick_void_rescue(&mut self, dt: f32) {
+        let mut ring = std::mem::take(&mut self.last_safe);
+        ring.sample(
+            self,
+            dt,
+            self.player.x,
+            self.player.y,
+            self.player.z,
+            self.player.on_ground,
+        );
+        self.last_safe = ring;
+        if self.player.drifting || self.player.noclip || self.dev {
+            return;
+        }
+        if !tidewake_core::rescue::below_cloud_sea(self.player.y) {
+            return;
+        }
+        let player = (self.player.x, self.player.y, self.player.z);
+        let (x, y, z, need_pad) =
+            tidewake_core::rescue::choose_rescue(self, &self.last_safe, player, self.spawn);
+        if need_pad {
+            let (q, r) = cell_at(x, z);
+            let top = (y / LAYER).floor() as i32 - 1;
+            for dq in -1..=1 {
+                for dr in -1..=1 {
+                    self.set_cell(q + dq, r + dr, top.max(1), tidewake_core::materials::id::STONE, 0);
+                    self.set_cell(q + dq, r + dr, top.max(1) + 1, 0, 0);
+                    self.set_cell(q + dq, r + dr, top.max(1) + 2, 0, 0);
+                }
+            }
+        }
+        self.player.x = x;
+        self.player.y = y;
+        self.player.z = z;
+        self.player.vx = 0.0;
+        self.player.vy = 0.0;
+        self.player.vz = 0.0;
+        self.player.landed = 0.0;
+        self.prev_feet = (x, y, z);
+        self.render_feet = self.prev_feet;
+        self.slow_fall = tidewake_core::rescue::SLOW_FALL_SECS;
+        self.fall_immune = tidewake_core::rescue::IMMUNE_SECS;
+        self.void_rescue_veil = 1.0;
+        self.toast("The cloud sea carried you back.", "", 2.8);
+        self.cue(Cue::Whoosh);
+        self.cue(Cue::Chime);
     }
 
     pub(crate) fn despawn_mobs(&mut self) {
@@ -998,21 +1122,26 @@ impl Game {
         }
         let meta = self.meta(q, r, y);
         self.set_cell(q, r, y, 0, 0);
+        let salt = (q.wrapping_mul(13) ^ r.wrapping_mul(7) ^ y as i64) as u32;
+        let player = (self.player.x, self.player.y, self.player.z);
         if farm::is_crop(mat) {
-            let roll = ((q.wrapping_mul(13) ^ r.wrapping_mul(7) ^ y as i64) as u32 % 1000) as f32 / 1000.0;
+            let roll = (salt % 1000) as f32 / 1000.0;
             for (id, n) in farm::harvest_roll(mat, meta, roll) {
-                self.save.give(id, n);
+                self.spawn_mined_drop(q, r, y, id, n, 0, player, salt);
             }
             if meta >= farm::STAGES - 1 {
                 self.save.stats.farmed += 1;
             }
         } else if drops {
-            let roll = ((q.wrapping_mul(13) ^ r.wrapping_mul(7) ^ y as i64) as u32 % 1000) as f32 / 1000.0;
+            let roll = (salt % 1000) as f32 / 1000.0;
             for (id, n) in mine::drops_for(mat, roll) {
                 if id != 0 {
-                    self.save.give(id, n);
+                    self.spawn_mined_drop(q, r, y, id, n, 0, player, salt);
                 }
             }
+        }
+        if mat == tidewake_core::materials::id::UPDRAFT_BEACON {
+            self.rebuild_beacons();
         }
         self.save.stats.mined += 1;
         self.cue(Cue::Break(mat));
@@ -1082,6 +1211,9 @@ impl Game {
         }
         self.save.stats.placed += 1;
         self.cue(Cue::Place);
+        if mat == tidewake_core::materials::id::UPDRAFT_BEACON {
+            self.rebuild_beacons();
+        }
         if mat == tidewake_core::materials::id::DOOR {
             self.save.stats.doors += 1;
         }
@@ -2035,6 +2167,7 @@ impl Game {
             mesh_stamp: 1,
             snap_stamp: 0,
         });
+        self.rebuild_beacons();
         // Hex-adjacent columns, including the diagonal seams `(1, -1)` and `(-1, 1)`.
         // Water sections on those borders must remesh: the earlier snapshot treated
         // the missing neighbour as air and emitted a vertical water wall.
@@ -2386,6 +2519,62 @@ mod music_world {
         assert!(!Screen::Skies.is_world());
         assert!(!Screen::NewSky.is_world());
         assert!(!Screen::Settings.is_world());
+    }
+
+    #[test]
+    fn void_rescue_resets_velocity_and_skips_dev_fly() {
+        let mut game = crate::game::Game::boot();
+        game.screen = Screen::Play;
+        game.dev = false;
+        game.player.drifting = false;
+        game.player.noclip = false;
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                let mut chunk = tidewake_core::chunk::Chunk::blank(cq, cr);
+                for lq in 0..tidewake_core::config::CHUNK {
+                    for lr in 0..tidewake_core::config::CHUNK {
+                        chunk.set(lq, 20, lr, tidewake_core::materials::id::STONE);
+                    }
+                }
+                game.insert_ready((cq, cr), chunk);
+            }
+        }
+        let (x, z) = tidewake_core::hex::center(0, 0);
+        game.spawn = (x, 21.0 * tidewake_core::config::LAYER + 0.001, z);
+        game.player.x = x;
+        game.player.z = z;
+        game.player.y = game.spawn.1;
+        game.player.on_ground = true;
+        for _ in 0..6 {
+            game.tick_void_rescue(0.5);
+        }
+        game.player.y = 1.0;
+        game.player.vy = -18.0;
+        game.player.vx = 3.0;
+        game.player.landed = 6.0;
+        let health = game.save.health;
+        game.tick_void_rescue(0.05);
+        assert!(game.player.y > 8.0, "rescued y {}", game.player.y);
+        assert_eq!(game.player.vx, 0.0);
+        assert_eq!(game.player.vy, 0.0);
+        assert_eq!(game.player.vz, 0.0);
+        assert_eq!(game.player.landed, 0.0);
+        assert!((game.save.health - health).abs() < 1e-4);
+        assert!(game.void_rescue_veil > 0.9);
+        assert_eq!(game.toast_title, "The cloud sea carried you back.");
+
+        game.player.y = 1.0;
+        game.player.vy = -12.0;
+        game.dev = true;
+        game.player.drifting = true;
+        game.tick_void_rescue(0.05);
+        assert!(game.player.y < 2.0, "F4 fly stays in the void");
+        game.dev = false;
+        game.player.drifting = false;
+        game.player.noclip = true;
+        game.player.y = 1.0;
+        game.tick_void_rescue(0.05);
+        assert!(game.player.y < 2.0, "noclip stays in the void");
     }
 
     #[test]

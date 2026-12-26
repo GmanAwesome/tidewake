@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn recipes_match_the_python_table() {
-        assert_eq!(book().recipes.len(), 274);
+        assert_eq!(book().recipes.len(), 275);
         assert_eq!(match_grid(&[vec![Some(HEARTWOOD)]]), Some((PLANKS, 4)));
         assert_eq!(
             match_grid(&[vec![Some(WHEAT), Some(WHEAT), Some(WHEAT)]]),

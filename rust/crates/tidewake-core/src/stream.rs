@@ -103,7 +103,7 @@ pub fn section_slot_budget(view_chunks: i32, far_chunks: i32) -> u32 {
     let (x, z) = center(CHUNK as i64 / 2, CHUNK as i64 / 2);
     let n = columns_in_view(0, 0, x, z, view_chunks.max(1), far).len() as f64;
     let cols = (n * 1.45).ceil() as u32;
-    (cols.saturating_mul(12)).max(16384)
+    (cols.saturating_mul(16)).max(16384)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +126,7 @@ pub struct SectionKey {
 /// `realm` is the column's 16×16 realm map, carried alongside the blocks.
 /// `sky_span` is one byte per padded column: bit 0 opaque roof above the 18-layer
 /// window, bit 1 leaf above that window, bit 2 opaque floor below it. Python
-/// `mesher.py` sees the whole 500-layer column, so a sky-tier island many
+/// `mesher.py` sees the whole column (`LAYERS` tall), so a sky-tier island many
 /// sections up still darkens the land beneath it.
 pub struct PaddedSnapshot {
     pub key: SectionKey,
