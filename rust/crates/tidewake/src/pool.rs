@@ -14,8 +14,8 @@ use tidewake_core::stream::PaddedSnapshot;
 use tidewake_mesh::MeshData;
 
 pub enum Built {
-    /// A freshly generated column plus one mesh per solid section.
-    Column { chunk: Chunk, sections: Vec<(i32, MeshData)> },
+    /// A freshly generated column. Meshes wait for a neighbour-aware remesh.
+    Column { chunk: Chunk },
     /// A remesh of sections the main thread snapshotted (neighbors included).
     Remesh { sections: Vec<(i32, MeshData)> },
 }
@@ -172,8 +172,8 @@ fn worker(shared: Arc<Shared>) {
                     let gen = Generator::new(seed, settings);
                     chunk::generate(&gen, key.0, key.1)
                 };
-                let sections = mesh_sections(&chunk, &|_, _, _| 0, lod, version, edit);
-                Built::Column { chunk, sections }
+                let _ = lod;
+                Built::Column { chunk }
             }
             Work::Remesh { snaps } => {
                 let sections = snaps
@@ -190,30 +190,4 @@ fn worker(shared: Arc<Shared>) {
         };
         shared.done.lock().unwrap().push(Finished { key, version, edit, started, skipped, result });
     }
-}
-
-/// Keep a section that has solid ground, a canopy, or water. An empty opaque list
-/// used to drop water-only and leaf-only sections.
-fn mesh_kept(data: &tidewake_mesh::MeshData) -> bool {
-    !data.packed_opaque.idx.is_empty()
-        || !data.packed_cutout.idx.is_empty()
-        || !data.packed_translucent.idx.is_empty()
-}
-
-fn mesh_sections(
-    chunk: &Chunk,
-    neighbors: &dyn Fn(i32, i32, i32) -> u8,
-    lod: bool,
-    version: u64,
-    edit: u64,
-) -> Vec<(i32, MeshData)> {
-    chunk
-        .solid_sections()
-        .into_iter()
-        .filter_map(|sy| {
-            let snap = tidewake_mesh::snapshot_of(chunk, neighbors, sy, lod, version, edit);
-            let data = tidewake_mesh::mesh_snapshot(&snap, lod);
-            if mesh_kept(&data) { Some((sy, data)) } else { None }
-        })
-        .collect()
 }

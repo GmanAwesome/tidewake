@@ -294,7 +294,7 @@ impl RenderWorld {
         let sky = self.sky;
         let lit = crate::atmo::light(sky.time);
         let gpu = &self.gpu;
-        gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
+        gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit, cam[1]);
         gpu.write_clouds(vp, cam, &sky, &lit, self.fog_end);
         let cloud_y = crate::atmo::cloud_y(cam[1]);
         let fog_end = self.fog_end;
@@ -463,22 +463,7 @@ mod tests {
     }
 
     fn perspective(fov: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
-        let f = 1.0 / (fov * 0.5).tan();
-        let nf = 1.0 / (near - far);
-        // Column-major, OpenGL-style, then the same wgpu z remap the game uses.
-        let gl = [
-            [f / aspect, 0.0, 0.0, 0.0],
-            [0.0, f, 0.0, 0.0],
-            [0.0, 0.0, (far + near) * nf, -1.0],
-            [0.0, 0.0, 2.0 * far * near * nf, 0.0],
-        ];
-        let mut out = [[0.0; 4]; 4];
-        for c in 0..4 {
-            let z = gl[c][2];
-            let w = gl[c][3];
-            out[c] = [gl[c][0], gl[c][1], 0.5 * z + 0.5 * w, w];
-        }
-        out
+        crate::reversed_z_perspective(fov, aspect, near, far).to_cols_array_2d()
     }
 }
 

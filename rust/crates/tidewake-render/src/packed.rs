@@ -134,7 +134,7 @@ fn pipe(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: depth_write,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_compare: crate::DEPTH_COMPARE,
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -359,14 +359,17 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    // Python shaders.fogged uses 3D distance and a 45% start. On a high ledge the
-    // camera sits far above the cloud sea, so that start washed distant islands
-    // into a white wall. Hold the fade until later while the camera is high, and
-    // keep fog fully on at fog_end.
+    // Radial fog stays tuned for render distance 45. Height haze only thickens
+    // when looking down from altitude, so a high horizontal vista stays crisp.
     let dist = length(pos);
     let high = smoothstep(24.0, 72.0, -u.cloud.w);
     let start = mix(sect.offset.w, u.fog.w * 0.58, high);
-    let f = smoothstep(start, u.fog.w, dist);
+    let radial = smoothstep(start, u.fog.w, dist);
+    let look_down = clamp(-pos.y / max(dist, 0.001), 0.0, 1.0);
+    let alt = smoothstep(80.0, 280.0, u.cam.y);
+    let drop = max(-pos.y, 0.0);
+    let haze = alt * look_down * (1.0 - exp(-drop * 0.010));
+    let f = max(radial, haze * 0.82);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     return mix(mix(c, u.cloud.rgb, h * 0.85), u.fog.rgb, f);
 }

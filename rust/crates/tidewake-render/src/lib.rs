@@ -9,6 +9,23 @@ mod packed;
 mod world;
 pub use world::{Atmosphere, RenderWorld, SectionKey};
 
+/// Finite reversed-Z perspective for wgpu clip space `[0, 1]`.
+/// Near maps to `1.0`, far maps to `0.0`.
+pub fn reversed_z_perspective(fov: f32, aspect: f32, near: f32, far: f32) -> glam::Mat4 {
+    let f = 1.0 / (fov * 0.5).tan();
+    let a = near / (far - near);
+    let b = near * far / (far - near);
+    glam::Mat4::from_cols(
+        glam::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, f, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, a, -1.0),
+        glam::Vec4::new(0.0, 0.0, b, 0.0),
+    )
+}
+
+pub const DEPTH_CLEAR: f32 = 0.0;
+pub const DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::Greater;
+
 use std::sync::Arc;
 
 use winit::window::Window;
@@ -57,7 +74,7 @@ struct SkyUni {
     sun_dir: [f32; 4],
     sun_col: [f32; 4],
     moon_dir: [f32; 4],
-    /// x = time, y = dusk.
+    /// x = time, y = dusk, z = camera altitude in metres.
     misc: [f32; 4],
 }
 
@@ -319,7 +336,7 @@ impl Gpu {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_compare: DEPTH_COMPARE,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -423,7 +440,7 @@ impl Gpu {
 
     pub fn write_sky(&self, zenith: [f32; 3], horizon: [f32; 3], sun: [f32; 3], time: f32) {
         let lit = atmo::light(time);
-        self.write_sky_frame([[0.0; 4]; 4], zenith, horizon, sun, time, &lit);
+        self.write_sky_frame([[0.0; 4]; 4], zenith, horizon, sun, time, &lit, 0.0);
     }
 
     pub(crate) fn write_sky_frame(
@@ -434,6 +451,7 @@ impl Gpu {
         sun: [f32; 3],
         time: f32,
         lit: &atmo::Light,
+        cam_y: f32,
     ) {
         let uni = SkyUni {
             inv_vp,
@@ -442,7 +460,7 @@ impl Gpu {
             sun_dir: [lit.sun_dir[0], lit.sun_dir[1], lit.sun_dir[2], 0.0],
             sun_col: [sun[0], sun[1], sun[2], 1.0],
             moon_dir: [lit.moon_dir[0], lit.moon_dir[1], lit.moon_dir[2], 0.0],
-            misc: [time, lit.dusk, 0.0, 0.0],
+            misc: [time, lit.dusk, cam_y, 0.0],
         };
         self.queue.write_buffer(&self.sky_buf, 0, bytemuck::bytes_of(&uni));
     }
@@ -456,12 +474,12 @@ impl Gpu {
             vp,
             snap: [snap_x, snap_z, sky.time % 10000.0, atmo::CLOUD_WORLD_Y - cam[1]],
             cam_mod: [(cam[0] - snap_x).rem_euclid(period), (cam[2] - snap_z).rem_euclid(period), fog_end, lit.dusk],
-            sun_col: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], 1.0],
+            sun_col: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], atmo::CLOUD_MID_Y - cam[1]],
             cloud_col: [sky.cloud_top[0], sky.cloud_top[1], sky.cloud_top[2], 1.0],
-            deep_col: [sky.cloud_deep[0], sky.cloud_deep[1], sky.cloud_deep[2], 1.0],
+            deep_col: [sky.cloud_deep[0], sky.cloud_deep[1], sky.cloud_deep[2], atmo::CLOUD_HIGH_Y - cam[1]],
             fog_col: {
                 let f = atmo::fog_color(sky.horizon, sky.zenith);
-                [f[0], f[1], f[2], 1.0]
+                [f[0], f[1], f[2], cam[1]]
             },
         };
         self.queue.write_buffer(&self.cloud_buf, 0, bytemuck::bytes_of(&uni));
@@ -705,7 +723,7 @@ impl Gpu {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -1223,9 +1241,9 @@ fn cloud_pipeline(
             module: &shader,
             entry_point: Some("vs"),
             buffers: &[wgpu::VertexBufferLayout {
-                array_stride: 8,
+                array_stride: 12,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
             }],
             compilation_options: Default::default(),
         },
@@ -1234,7 +1252,7 @@ fn cloud_pipeline(
             entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -1248,7 +1266,7 @@ fn cloud_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_compare: DEPTH_COMPARE,
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -1266,23 +1284,29 @@ fn cloud_grid(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, u32) {
     use wgpu::util::DeviceExt;
     let n = 80i32;
     let step = 6.0f32;
-    let mut verts = Vec::with_capacity(((n + 1) * (n + 1)) as usize);
-    for iz in 0..=n {
-        for ix in 0..=n {
-            let x = (ix as f32 - n as f32 * 0.5) * step;
-            let z = (iz as f32 - n as f32 * 0.5) * step;
-            verts.push([x, z]);
+    let mut verts = Vec::with_capacity(((n + 1) * (n + 1) * 3) as usize);
+    for layer in 0..3 {
+        for iz in 0..=n {
+            for ix in 0..=n {
+                let x = (ix as f32 - n as f32 * 0.5) * step;
+                let z = (iz as f32 - n as f32 * 0.5) * step;
+                verts.push([x, z, layer as f32]);
+            }
         }
     }
-    let mut idx = Vec::with_capacity((n * n * 6) as usize);
+    let mut idx = Vec::with_capacity((n * n * 6 * 3) as usize);
     let row = (n + 1) as u32;
-    for iz in 0..n as u32 {
-        for ix in 0..n as u32 {
-            let a = iz * row + ix;
-            let b = a + 1;
-            let c = a + row;
-            let d = c + 1;
-            idx.extend([a, c, b, b, c, d]);
+    let layer_stride = row * row;
+    for layer in 0..3u32 {
+        let base = layer * layer_stride;
+        for iz in 0..n as u32 {
+            for ix in 0..n as u32 {
+                let a = base + iz * row + ix;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                idx.extend([a, c, b, b, c, d]);
+            }
         }
     }
     let n_idx = idx.len() as u32;
@@ -1387,29 +1411,47 @@ struct U {
 @group(0) @binding(1) var noise_tex: texture_2d<f32>;
 @group(0) @binding(2) var noise_samp: sampler;
 
-struct Vin { @location(0) pos: vec2<f32> }
+struct Vin { @location(0) pos: vec3<f32> }
 struct Vout {
     @builtin(position) clip: vec4<f32>,
     @location(0) rel: vec3<f32>,
     @location(1) h: f32,
+    @location(2) layer: f32,
 }
 
-fn sample_h(wp: vec2<f32>) -> f32 {
+fn sample_h(wp: vec2<f32>, layer: f32) -> f32 {
     let period = 1024.0;
-    let a = textureSampleLevel(noise_tex, noise_samp, (wp + vec2<f32>(u.snap.z * 1.1, u.snap.z * 0.4)) / period, 0.0).r;
-    let b = textureSampleLevel(noise_tex, noise_samp, (wp * 4.0 - vec2<f32>(u.snap.z * 2.3, -u.snap.z * 1.7)) / period, 0.0).g;
-    return a * 0.75 + b * 0.25;
+    let drift = vec2<f32>(u.snap.z * 1.1, u.snap.z * 0.4);
+    if (layer < 0.5) {
+        let a = textureSampleLevel(noise_tex, noise_samp, (wp + drift) / period, 0.0).r;
+        let b = textureSampleLevel(noise_tex, noise_samp, (wp * 4.0 - vec2<f32>(u.snap.z * 2.3, -u.snap.z * 1.7)) / period, 0.0).g;
+        return a * 0.75 + b * 0.25;
+    }
+    if (layer < 1.5) {
+        let a = textureSampleLevel(noise_tex, noise_samp, (wp * 1.7 + drift * 0.6) / period, 0.0).r;
+        let b = textureSampleLevel(noise_tex, noise_samp, (wp * 5.5 - drift) / period, 0.0).g;
+        return a * 0.62 + b * 0.38;
+    }
+    let streak = textureSampleLevel(noise_tex, noise_samp, vec2<f32>(wp.x * 0.35, wp.y * 2.8) / period + drift / period, 0.0).r;
+    return streak;
 }
 
 @vertex
 fn vs(i: Vin) -> Vout {
-    let rel = i.pos - u.snap.xy;
+    let rel = i.pos.xy - u.snap.xy;
     let wp = rel + u.cam_mod.xy;
-    let h = sample_h(wp);
-    let y = u.snap.w + (h - 0.5) * 9.0;
+    let layer = i.pos.z;
+    let h = sample_h(wp, layer);
+    var y = u.snap.w + (h - 0.5) * 9.0;
+    if (layer > 0.5 && layer < 1.5) {
+        y = u.sun_col.w + (h - 0.5) * 18.0;
+    } else if (layer > 1.5) {
+        y = u.deep_col.w + (h - 0.5) * 4.0;
+    }
     var o: Vout;
     o.rel = vec3<f32>(rel.x, y, rel.y);
     o.h = h;
+    o.layer = layer;
     o.clip = u.vp * vec4<f32>(o.rel, 1.0);
     return o;
 }
@@ -1420,13 +1462,23 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     let dy = dpdy(i.rel);
     var n = normalize(cross(dx, dy));
     if (n.y < 0.0) { n = -n; }
-    let t = smoothstep(0.25, 0.85, i.h);
+    var t = smoothstep(0.25, 0.85, i.h);
+    var alpha = 1.0;
+    if (i.layer > 0.5 && i.layer < 1.5) {
+        t = smoothstep(0.48, 0.82, i.h);
+        alpha = t * 0.78;
+        if (alpha < 0.04) { discard; }
+    } else if (i.layer > 1.5) {
+        t = smoothstep(0.58, 0.90, i.h);
+        alpha = t * 0.38;
+        if (alpha < 0.03) { discard; }
+    }
     var c = mix(u.deep_col.rgb, u.cloud_col.rgb, t);
     c = c * (0.75 + 0.25 * n.y);
     c = c + u.sun_col.rgb * pow(t, 3.0) * 0.12;
     let d = length(i.rel.xz);
     let f = smoothstep(u.cam_mod.z * 0.35, u.cam_mod.z * 1.4, d);
-    return vec4<f32>(mix(c, u.fog_col.rgb, f), 1.0);
+    return vec4<f32>(mix(c, u.fog_col.rgb, f), alpha);
 }
 "#;
 
@@ -1452,7 +1504,7 @@ fn vs(@builtin(vertex_index) i: u32) -> Vout {
     let x = f32(i32(i & 1u) * 4 - 1);
     let y = f32(i32(i & 2u) * 2 - 1);
     var o: Vout;
-    o.clip = vec4<f32>(x, y, 0.9999, 1.0);
+    o.clip = vec4<f32>(x, y, 0.0, 1.0);
     o.ndc = vec2<f32>(x, y);
     return o;
 }
@@ -1466,12 +1518,16 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     let w = u.inv_vp * vec4<f32>(i.ndc, 1.0, 1.0);
     let d = normalize(w.xyz / max(abs(w.w), 0.0001) * sign(w.w));
     let h = d.y;
-    var c = mix(u.horizon.rgb, u.zenith.rgb, pow(clamp(h, 0.0, 1.0), 0.55));
-    c = mix(c, u.horizon.rgb * 0.92, clamp(-h * 3.0, 0.0, 1.0));
+    let alt = smoothstep(150.0, 600.0, u.misc.z);
+    var zenith = mix(u.zenith.rgb, vec3<f32>(0.18, 0.28, 0.62), alt * 0.72);
+    var horizon = mix(u.horizon.rgb, vec3<f32>(0.78, 0.84, 0.92), alt * 0.45);
+    var c = mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55));
+    c = mix(c, horizon * 0.92, clamp(-h * 3.0, 0.0, 1.0));
     let s = max(dot(d, normalize(u.sun_dir.xyz)), 0.0);
     let dusk = u.misc.y;
     let time = u.misc.x;
-    c = c + u.sun_col.rgb * (pow(s, 900.0) * 3.0 + pow(s, 30.0) * 0.25 + pow(s, 4.0) * 0.08) * (1.0 - dusk * 0.6);
+    let contrast = 1.0 + alt * 0.35;
+    c = c + u.sun_col.rgb * (pow(s, 900.0) * 3.0 * contrast + pow(s, 30.0) * 0.25 + pow(s, 4.0) * 0.08) * (1.0 - dusk * 0.6);
     let m = dot(d, normalize(u.moon_dir.xyz));
     let ang = acos(clamp(m, -1.0, 1.0));
     let ringm = smoothstep(0.012, 0.0, abs(ang - 0.10)) + 0.35 * smoothstep(0.006, 0.0, abs(ang - 0.135));
@@ -1480,7 +1536,8 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     let g = floor(d * 220.0);
     let st = step(0.9965, hash3(g)) * smoothstep(0.0, 0.25, h);
     let tw = 0.6 + 0.4 * sin(time * 2.0 + hash3(g + vec3<f32>(3.1, 3.1, 3.1)) * 40.0);
-    c = c + vec3<f32>(st * tw) * dusk * 0.9;
+    let star_k = max(dusk, alt * 0.55 * (1.0 - dusk * 0.35));
+    c = c + vec3<f32>(st * tw) * star_k * 0.9;
     let band = sin(d.x * 4.0 + sin(d.z * 3.0 + time * 0.07) * 2.0 + time * 0.05);
     let au = smoothstep(0.6, 1.0, band) * smoothstep(0.15, 0.45, h) * smoothstep(0.95, 0.5, h);
     c = c + mix(vec3<f32>(0.2, 0.9, 0.7), vec3<f32>(0.7, 0.4, 1.0), d.z * 0.5 + 0.5) * au * 0.35 * dusk;
@@ -1748,9 +1805,9 @@ fn vs(i: Vin) -> Vout {
     let p = i.pos + u.offset.xyz;
     var o: Vout;
     o.clip = u.vp * vec4<f32>(p, 1.0);
-    // Python CHUNK_VS u_hand: squash depth so the held item stays in front of the world.
+    // Reversed-Z: pull the held item toward the near plane (1.0) so it stays in front.
     if (u.cam.w > 0.5) {
-        o.clip.z = o.clip.z * 0.02;
+        o.clip.z = o.clip.w - (o.clip.w - o.clip.z) * 0.02;
     }
     let n = normalize(i.nrm);
     let sun = normalize(u.sun_dir.xyz);
@@ -1771,11 +1828,17 @@ fn vs(i: Vin) -> Vout {
 }
 
 fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    // Python shaders.fogged, with a later start when the camera is high so a
-    // ledge vista keeps island contrast. Fog still reaches 1 at fog_end.
+    // Radial fog stays tuned for render distance 45. Height haze only thickens
+    // when looking down from altitude, so a high horizontal vista stays crisp.
+    let dist = length(pos);
     let high = smoothstep(24.0, 72.0, -u.cloud.w);
     let start = mix(u.offset.w, u.fog.w * 0.58, high);
-    let f = smoothstep(start, u.fog.w, length(pos));
+    let radial = smoothstep(start, u.fog.w, dist);
+    let look_down = clamp(-pos.y / max(dist, 0.001), 0.0, 1.0);
+    let alt = smoothstep(80.0, 280.0, u.cam.y);
+    let drop = max(u.cam.y - (u.cam.y + pos.y), 0.0);
+    let haze = alt * look_down * (1.0 - exp(-drop * 0.010));
+    let f = max(radial, haze * 0.82);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     let lifted = mix(c, u.cloud.rgb, h * 0.85);
     return mix(lifted, u.fog.xyz, f);
@@ -1824,5 +1887,20 @@ mod wgsl {
         check(super::CLOUD_SHADER);
         check(super::SHADER);
         check(super::BLIT_SHADER);
+    }
+
+    #[test]
+    fn reversed_z_maps_near_to_one_and_far_to_zero() {
+        let near = 0.08;
+        let far = 45.0 * 24.0 * 0.98 * 1.2;
+        let proj = super::reversed_z_perspective(70.0_f32.to_radians(), 16.0 / 9.0, near, far);
+        let n = proj * glam::Vec4::new(0.0, 0.0, -near, 1.0);
+        let f = proj * glam::Vec4::new(0.0, 0.0, -far, 1.0);
+        let nz = n.z / n.w;
+        let fz = f.z / f.w;
+        assert!((nz - 1.0).abs() < 1e-4, "near maps to {nz}");
+        assert!(fz.abs() < 1e-4, "far maps to {fz}");
+        assert_eq!(super::DEPTH_CLEAR, 0.0);
+        assert_eq!(super::DEPTH_COMPARE, wgpu::CompareFunction::Greater);
     }
 }

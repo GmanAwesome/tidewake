@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
 use tidewake_core::config::{CHUNK, EYE, FAR_DISTANCE_MAX, LAYER, REACH, VERSION, VIEW_DISTANCE_MAX, VIEW_DISTANCE_MIN};
@@ -1983,7 +1983,7 @@ impl Game {
                 continue;
             }
             match job.result {
-                Ok(pool::Built::Column { mut chunk, sections: _ }) => {
+                Ok(pool::Built::Column { mut chunk }) => {
                     self.save.apply_edits(&mut chunk);
                     self.insert_ready(job.key, chunk);
                     // The worker meshed this column against air, which emits vertical
@@ -2228,7 +2228,7 @@ impl Game {
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
         let fog = tidewake_core::stream::fog_end(self.prefs.view_distance, self.prefs.far_distance);
-        let proj = wgpu_projection((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 1.2);
+        let proj = tidewake_render::reversed_z_perspective((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 1.2);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
         let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(fx, fy, fz), Vec3::Y);
@@ -2355,18 +2355,6 @@ fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
     (yaw.sin() * cp, pitch.sin(), -yaw.cos() * cp)
 }
 
-/// glam's perspective is OpenGL clip z in [-1, 1]. wgpu clips z to [0, 1],
-/// so without this remap the near half of every prism is discarded and only
-/// the inside of the far wall remains.
-fn wgpu_projection(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let to_wgpu = Mat4::from_cols(
-        Vec4::new(1.0, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, 1.0, 0.0, 0.0),
-        Vec4::new(0.0, 0.0, 0.5, 0.0),
-        Vec4::new(0.0, 0.0, 0.5, 1.0),
-    );
-    to_wgpu * Mat4::perspective_rh(fov, aspect, near, far)
-}
 
 #[cfg(test)]
 mod music_world {
