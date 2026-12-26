@@ -409,6 +409,8 @@ fn hide_side(self_id: u8, neighbor: u8) -> bool {
         return false;
     }
     if k == KIND_WATER {
+        // Water hides against water and full solids, including the padded
+        // neighbour that lives across a chunk, section, or LOD border.
         return is_water(neighbor) || occludes(neighbor);
     }
     if k == KIND_GLASS {
@@ -1142,5 +1144,75 @@ mod tests {
         let buried = island.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6 || v.normal_idx == 7).count();
         // turf top, turf bottom hidden by stone, stone top hidden, stone bottom shown: one up, one down
         assert_eq!(buried, 12, "internal cap between stone and turf is gone, got {buried}");
+    }
+
+    fn water_side_face_count(data: &crate::MeshData) -> usize {
+        data.packed_translucent.verts.iter().filter(|v| v.normal_idx < 6).count() / 4
+    }
+
+    #[test]
+    fn adjacent_water_hexes_across_a_chunk_boundary_emit_no_interior_sides() {
+        use tidewake_core::chunk::Chunk;
+
+        let mut left = Chunk::blank(0, 0);
+        let mut right = Chunk::blank(1, 0);
+        left.set(15, 6, 4, id::WATER);
+        right.set(0, 6, 4, id::WATER);
+
+        let open_left = {
+            let snap = crate::snapshot_of(&left, &|_, _, _| 0, 0, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+        assert_eq!(water_side_face_count(&open_left), 6, "an isolated water hex keeps all six vertical sides");
+
+        let joined_left = mesh_pool_chunk(&left, &right);
+        let joined_right = mesh_pool_chunk(&right, &left);
+        assert_eq!(
+            water_side_face_count(&joined_left),
+            5,
+            "left water hex kept an interior vertical side across the chunk border"
+        );
+        assert_eq!(
+            water_side_face_count(&joined_right),
+            5,
+            "right water hex kept an interior vertical side across the chunk border"
+        );
+
+        // Same pair on LOD, and again on a section Y border (water at y=16).
+        let lod_left = {
+            let neighbors = |lq, y, lr| lookup_chunk(&left, &right, lq, y, lr);
+            let snap = crate::snapshot_of(&left, &neighbors, 0, true, 0, 0);
+            crate::mesh_snapshot(&snap, true)
+        };
+        assert_eq!(water_side_face_count(&lod_left), 5, "LOD water kept a chunk-border side");
+
+        let mut left_hi = Chunk::blank(0, 0);
+        let mut right_hi = Chunk::blank(1, 0);
+        left_hi.set(15, 16, 4, id::WATER);
+        right_hi.set(0, 16, 4, id::WATER);
+        let hi_left = {
+            let neighbors = |lq, y, lr| lookup_chunk(&left_hi, &right_hi, lq, y, lr);
+            let snap = crate::snapshot_of(&left_hi, &neighbors, 1, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+        assert_eq!(
+            water_side_face_count(&hi_left),
+            5,
+            "section-border water kept an interior vertical side"
+        );
+
+        // Water beside a non-full reed on the far side of the border still hides
+        // the shared water-water face of a neighbouring pool hex.
+        let mut left_reed = Chunk::blank(0, 0);
+        let mut right_reed = Chunk::blank(1, 0);
+        left_reed.set(15, 6, 4, id::WATER);
+        right_reed.set(0, 6, 4, id::WATER);
+        right_reed.set(0, 7, 4, id::REEDS);
+        let reed_left = mesh_pool_chunk(&left_reed, &right_reed);
+        assert_eq!(
+            water_side_face_count(&reed_left),
+            5,
+            "water beside a reed on the neighbour chunk kept the shared water side"
+        );
     }
 }

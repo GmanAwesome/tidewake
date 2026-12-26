@@ -13,6 +13,7 @@ tidewake-ui = { path = "../tidewake-ui" }
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
+glam.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 log.workspace = true
 

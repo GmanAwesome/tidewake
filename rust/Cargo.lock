@@ -2332,6 +2332,7 @@ name = "tidewake-render"
 version = "2.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "log",
  "naga",
  "pollster",

@@ -82,6 +82,10 @@ pub fn light(time: f32) -> Light {
 
 /// World-space height of the cloud sea (`CLOUD_SEA * LAYER`).
 pub const CLOUD_WORLD_Y: f32 = 12.0 * 0.85;
+/// Mid-altitude broken cumulus the player climbs through.
+pub const CLOUD_MID_Y: f32 = 250.0;
+/// High cirrus streaks near the top of the sky.
+pub const CLOUD_HIGH_Y: f32 = 560.0;
 
 pub fn fog_color(horizon: [f32; 3], zenith: [f32; 3]) -> [f32; 3] {
     [
@@ -116,6 +120,15 @@ mod tests {
         assert!(dusk.dusk > 0.99, "{}", dusk.dusk);
         assert!(dusk.glow > 1.6);
         assert!(dusk.sun_col[2] > dusk.sun_col[0]);
+    }
+
+    #[test]
+    fn cloud_decks_sit_at_sea_mid_and_cirrus_heights() {
+        assert!((CLOUD_WORLD_Y - 10.2).abs() < 1e-4);
+        assert!((CLOUD_MID_Y - 250.0).abs() < 1e-4);
+        assert!((CLOUD_HIGH_Y - 560.0).abs() < 1e-4);
+        assert!(CLOUD_MID_Y > 220.0 && CLOUD_MID_Y < 280.0);
+        assert!(CLOUD_HIGH_Y > 520.0 && CLOUD_HIGH_Y < 600.0);
     }
 
     #[test]
