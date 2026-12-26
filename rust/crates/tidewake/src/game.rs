@@ -6,10 +6,10 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
-use tidewake_core::config::{CHUNK, EYE, LAYER, REACH, VERSION};
+use tidewake_core::config::{CHUNK, EYE, FAR_DISTANCE_MAX, LAYER, REACH, VERSION, VIEW_DISTANCE_MAX, VIEW_DISTANCE_MIN};
 use tidewake_core::hex::{center, cell_at, chunk_of};
 use tidewake_core::lesson;
-use tidewake_core::mobs::Mob;
+use tidewake_core::mobs::{Mob, MobStore};
 use tidewake_core::mine;
 use tidewake_core::player::{raycast, Cells, Player};
 use tidewake_core::glimmer::Glimmer;
@@ -35,7 +35,7 @@ const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
 /// Section snapshots built on the main thread each frame. Nearest first.
 const REMESH_PER_FRAME: usize = 4;
-const FAR_CAP: i32 = 24;
+const FAR_CAP: i32 = FAR_DISTANCE_MAX;
 
 pub(crate) struct Keys {
     pub(crate) w: bool,
@@ -128,7 +128,7 @@ pub(crate) struct Game {
     pub(crate) bite_cue: bool,
     pub(crate) mine_sound: f32,
     pub(crate) raining: bool,
-    pub(crate) mobs: Vec<Mob>,
+    pub(crate) mobs: MobStore,
     pub(crate) mobs_ready: bool,
     /// Forget the GPU sections on the next step. Set on every world change.
     pub(crate) drop_sections: bool,
@@ -164,8 +164,6 @@ pub(crate) struct Game {
     pub(crate) render_feet: (f64, f64, f64),
     prev_eye: f64,
     render_eye: f64,
-    prev_mobs: Vec<(f64, f64, f64)>,
-    pub(crate) render_mobs: Vec<(f64, f64, f64)>,
     pub(crate) craft_n: u8,
     pub(crate) grid: Vec<tidewake_core::save::Slot>,
     pub(crate) cursor_item: Option<tidewake_core::save::Slot>,
@@ -245,6 +243,11 @@ impl Cells for Game {
         let lr = r.rem_euclid(CHUNK as i64) as i32;
         self.chunks.get(&(cq, cr)).map(|s| s.cpu.get_meta(lq, y, lr)).unwrap_or(0)
     }
+
+    fn column_loaded(&self, q: i64, r: i64) -> bool {
+        let (cq, cr) = chunk_of(q, r);
+        self.chunks.contains_key(&(cq, cr))
+    }
 }
 
 impl Game {
@@ -300,7 +303,7 @@ impl Game {
             bite_cue: false,
             mine_sound: 0.0,
             raining: false,
-            mobs: Vec::new(),
+            mobs: MobStore::new(),
             mobs_ready: false,
             drop_sections: false,
             pinned_cam: parse_cam(),
@@ -326,14 +329,12 @@ impl Game {
             queued: std::collections::HashSet::new(),
             world_version: 1,
             edit_version: 0,
-            cache: tidewake_core::cache::ChunkCache::new(48),
+            cache: tidewake_core::cache::ChunkCache::new(256),
             acc: 0.0,
             prev_feet: (0.0, 40.0, 0.0),
             render_feet: (0.0, 40.0, 0.0),
             prev_eye: EYE_FALLBACK,
             render_eye: EYE_FALLBACK,
-            prev_mobs: Vec::new(),
-            render_mobs: Vec::new(),
             craft_n: 2,
             grid: vec![tidewake_core::save::Slot::empty(); 4],
             cursor_item: None,
@@ -432,8 +433,7 @@ impl Game {
         self.prev_eye = self.player.eye_height();
         self.render_eye = self.prev_eye;
         self.crops.clear();
-        self.prev_mobs.clear();
-        self.render_mobs.clear();
+        self.clear_mobs();
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
         self.save.yaw = self.player.yaw;
@@ -570,7 +570,7 @@ impl Game {
         } else if self.screen == Screen::Play && self.load_err.is_none() {
             self.prev_feet = (self.player.x, self.player.y, self.player.z);
             self.prev_eye = self.player.eye_height();
-            self.prev_mobs = self.mobs.iter().map(|m| (m.x, m.y, m.z)).collect();
+            self.mobs.snapshot_prev();
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
             let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
             let jump_pressed = self.jump_edge;
@@ -647,10 +647,11 @@ impl Game {
             let dusk = tide::atmosphere(self.time).dusk;
             let (px, py, pz) = (self.player.x, self.player.y, self.player.z);
             let mut mobs = std::mem::take(&mut self.mobs);
-            for mob in &mut mobs {
+            for mob in mobs.iter_mut() {
                 mob.update(dt, self, px, py, pz, dusk, self.tutorial);
             }
             self.mobs = mobs;
+            self.despawn_mobs();
             self.tick_gloom(dt);
             self.tick_loose(dt);
             self.refresh_look();
@@ -664,21 +665,7 @@ impl Game {
                     let gy = (lesson::SURFACE as f64 + 1.0) * LAYER;
                     self.mobs.push(Mob::guide(name, line, gx, gy, gz));
                 }
-                for (kind, q, r, hover, tether) in lesson::cast() {
-                    let (mx, mz) = tidewake_core::hex::center(q, r);
-                    let my = (lesson::SURFACE as f64 + 1.0 + hover) * LAYER;
-                    let mut mob = Mob::new(kind, mx, my, mz, 0.2);
-                    mob.tether = Some(tether);
-                    mob.home = (mx, my, mz);
-                    mob.cruise_y = my;
-                    self.mobs.push(mob);
-                }
-            } else if self.prefs.creatures {
-                for (i, kind) in ["woolhop", "pebblebeak", "mossback", "islekit", "woolhop", "fairy"].into_iter().enumerate() {
-                    let ang = i as f64 * 1.05;
-                    self.mobs.push(Mob::new(kind, x + ang.cos() * 8.0, y, z + ang.sin() * 8.0, i as f32));
-                }
-                self.mobs.push(Mob::new("skyjelly", x, y + 6.0, z + 10.0, 1.0));
+                self.replenish_tutorial();
             }
             self.motes.clear();
             if self.prefs.motes {
@@ -734,22 +721,7 @@ impl Game {
             self.prev_feet.2 + (self.player.z - self.prev_feet.2) * alpha,
         );
         self.render_eye = self.prev_eye + (self.player.eye_height() - self.prev_eye) * alpha;
-        self.render_mobs = self
-            .mobs
-            .iter()
-            .enumerate()
-            .map(|(i, mob)| {
-                if let Some(prev) = self.prev_mobs.get(i) {
-                    (
-                        prev.0 + (mob.x - prev.0) * alpha,
-                        prev.1 + (mob.y - prev.1) * alpha,
-                        prev.2 + (mob.z - prev.2) * alpha,
-                    )
-                } else {
-                    (mob.x, mob.y, mob.z)
-                }
-            })
-            .collect();
+        self.mobs.interpolate(alpha);
 
         if self.drop_sections {
             world.clear_sections();
@@ -791,11 +763,14 @@ impl Game {
             tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z)
                 > tidewake_core::stream::keep_radius(far)
         }).collect();
-        for key in gone {
-            if let Some(slot) = self.chunks.remove(&key) {
+        for key in &gone {
+            if let Some(slot) = self.chunks.remove(key) {
                 self.cache.insert(slot.cpu);
                 world.remove_column(key.0, key.1);
             }
+        }
+        if !gone.is_empty() {
+            self.despawn_mobs();
         }
 
         let mut uploaded = 0;
@@ -903,6 +878,31 @@ impl Game {
         self.edit_version = self.edit_version.wrapping_add(1);
         self.pool.retarget(self.world_version, self.edit_version);
         self.drop_sections = true;
+        self.clear_mobs();
+    }
+
+    fn clear_mobs(&mut self) {
+        self.mobs.clear();
+        self.mobs_ready = false;
+        self.mob_spawn_t = 1.0;
+    }
+
+    pub(crate) fn despawn_mobs(&mut self) {
+        let (px, pz) = (self.player.x, self.player.z);
+        let loaded: Vec<bool> = self.mobs.iter().map(|m| {
+            let (q, r) = cell_at(m.x, m.z);
+            self.column_loaded(q, r)
+        }).collect();
+        let mut i = 0;
+        self.mobs.retain(|m| {
+            let keep_col = loaded.get(i).copied().unwrap_or(false);
+            i += 1;
+            if m.name.is_some() {
+                return m.alive;
+            }
+            m.alive && keep_col && (m.x - px).hypot(m.z - pz) < m.despawn_range()
+                && m.y >= tidewake_core::config::CLOUD_SEA as f64 * LAYER - 4.0
+        });
     }
 
     pub(crate) fn ensure_menu_world(&mut self) {
@@ -1820,7 +1820,7 @@ impl Game {
     fn set_pref(&mut self, id: u8, value: i32) {
         let p = &mut self.prefs;
         match id {
-            0 => p.view_distance = value.clamp(3, 20),
+            0 => p.view_distance = value.clamp(VIEW_DISTANCE_MIN, VIEW_DISTANCE_MAX),
             1 => p.far_distance = value.clamp(p.view_distance, FAR_CAP),
             2 => p.sensitivity = value.clamp(20, 300),
             4 => p.music = value.clamp(0, 100),
@@ -2004,6 +2004,7 @@ impl Game {
             self.cam.z,
             self.prefs.view_distance,
         );
+        let fresh = !self.chunks.contains_key(&key);
         self.chunks.insert(key, Slot {
             cpu,
             ready: None,
@@ -2027,6 +2028,12 @@ impl Game {
                 n.dirty = true;
                 n.mesh_stamp = n.mesh_stamp.wrapping_add(1);
                 n.pending.clear();
+            }
+        }
+        if fresh && self.screen == Screen::Play && self.prefs.creatures && !self.tutorial {
+            let dist = tidewake_core::stream::column_distance(key.0, key.1, self.player.x, self.player.z);
+            if dist <= tidewake_core::stream::detail_radius(self.prefs.view_distance) {
+                self.try_spawn_ground(false);
             }
         }
     }
@@ -2199,10 +2206,8 @@ impl Game {
         self.chunks.get(&(ncq, ncr)).map(|slot| slot.cpu.get(nlq, y, nlr)).unwrap_or(0)
     }
 
-    pub(crate) fn mob_draw_pos(&self, index: usize) -> (f64, f64, f64) {
-        self.render_mobs.get(index).copied().unwrap_or_else(|| {
-            self.mobs.get(index).map(|m| (m.x, m.y, m.z)).unwrap_or((0.0, 0.0, 0.0))
-        })
+    pub(crate) fn mob_draw_pos(&self, id: u64) -> (f64, f64, f64) {
+        self.mobs.draw_pos(id)
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
@@ -2273,8 +2278,8 @@ fn load_prefs() -> PlayPrefs {
             _ => {}
         }
     }
-    prefs.view_distance = prefs.view_distance.clamp(3, 20);
-    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, FAR_CAP);
+    prefs.view_distance = prefs.view_distance.clamp(VIEW_DISTANCE_MIN, VIEW_DISTANCE_MAX);
+    prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, FAR_CAP.max(prefs.view_distance));
     prefs.fov = prefs.fov.clamp(50, 110);
     prefs
 }
@@ -2366,6 +2371,43 @@ mod music_world {
         assert!(!Screen::Skies.is_world());
         assert!(!Screen::NewSky.is_world());
         assert!(!Screen::Settings.is_world());
+    }
+
+    #[test]
+    fn forget_world_and_begin_clear_every_creature() {
+        let mut game = crate::game::Game::boot();
+        game.mobs.push(tidewake_core::mobs::Mob::new("woolhop", 0.0, 40.0, 0.0, 0.0));
+        game.mobs.snapshot_prev();
+        game.mobs.interpolate(1.0);
+        game.mobs_ready = true;
+        game.forget_world();
+        assert!(game.mobs.is_empty(), "forget_world left {} mobs", game.mobs.len());
+        assert!(!game.mobs_ready);
+        game.mobs.push(tidewake_core::mobs::Mob::new("skyjelly", 4.0, 46.0, 0.0, 0.0));
+        game.mobs_ready = true;
+        game.begin(false, 7);
+        assert!(game.mobs.is_empty(), "begin left {} mobs", game.mobs.len());
+        assert!(!game.mobs_ready);
+    }
+
+    #[test]
+    fn settings_clamp_view_distance_up_to_45() {
+        assert_eq!(tidewake_core::config::VIEW_DISTANCE_MAX, 45);
+        let mut prefs = tidewake_ui::PlayPrefs::default();
+        prefs.view_distance = 80;
+        prefs.far_distance = 90;
+        prefs.view_distance = prefs.view_distance.clamp(
+            tidewake_core::config::VIEW_DISTANCE_MIN,
+            tidewake_core::config::VIEW_DISTANCE_MAX,
+        );
+        prefs.far_distance = prefs.far_distance.clamp(prefs.view_distance, super::FAR_CAP.max(prefs.view_distance));
+        assert_eq!(prefs.view_distance, 45);
+        assert_eq!(prefs.far_distance, 45);
+        let mut game = crate::game::Game::boot();
+        game.set_pref(0, 45);
+        game.set_pref(1, 45);
+        assert_eq!(game.prefs.view_distance, 45);
+        assert!(game.prefs.far_distance >= 45);
     }
 
     fn head_bob(phase: f32) -> f64 {

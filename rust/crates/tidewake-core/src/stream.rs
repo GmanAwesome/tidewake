@@ -96,6 +96,16 @@ pub fn is_lod(cq: i32, cr: i32, cam_x: f64, cam_z: f64, view_chunks: i32) -> boo
     column_distance(cq, cr, cam_x, cam_z) > detail_radius(view_chunks)
 }
 
+/// Uniform slots for every loaded column at the given radii. Four sections and
+/// three passes each, plus the unload margin, so view 45 cannot exhaust the pool.
+pub fn section_slot_budget(view_chunks: i32, far_chunks: i32) -> u32 {
+    let far = far_chunks.max(view_chunks).max(1);
+    let (x, z) = center(CHUNK as i64 / 2, CHUNK as i64 / 2);
+    let n = columns_in_view(0, 0, x, z, view_chunks.max(1), far).len() as f64;
+    let cols = (n * 1.45).ceil() as u32;
+    (cols.saturating_mul(12)).max(16384)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GenJob {
     pub cq: i32,
@@ -174,5 +184,23 @@ mod tests {
         let (x, z) = center(0, 0);
         let n = columns_in_view(0, 0, x, z, VIEW_DISTANCE, FAR_DISTANCE).len();
         assert!(n > 500 && n < 900, "default columns {n}");
+    }
+
+    #[test]
+    fn view_distance_45_streams_and_budgets_without_overflow() {
+        let (x, z) = center(CHUNK as i64 / 2, CHUNK as i64 / 2);
+        let n = columns_in_view(0, 0, x, z, 45, 45).len();
+        assert!(n > 4000 && n < 9000, "view 45 columns {n}");
+        assert!((detail_radius(45) - 45.0 * CHUNK_SPAN).abs() < 1e-9);
+        assert!((lod_radius(45) - 45.0 * CHUNK_SPAN).abs() < 1e-9);
+        let fog = fog_end(45, 45);
+        assert!(fog > fog_end(20, 24), "fog {fog} should grow with view 45");
+        assert!(fog.is_finite() && fog > 1000.0);
+        let slots = section_slot_budget(45, 45);
+        assert!(slots >= 16384);
+        assert!(slots as usize > n * 3, "slots {slots} for {n} columns");
+        assert!(keep_radius(45) > load_radius(45));
+        let wide = columns_in_view(0, 0, x, z, 45, 45);
+        assert_eq!(wide[0], (0, 0));
     }
 }

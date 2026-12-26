@@ -11,6 +11,11 @@ pub const CLOUD_SEA: i32 = 12;
 pub const VIEW_DISTANCE: i32 = 8;
 /// Far terrain radius, in chunks. Python `far_distance` defaults to 16.
 pub const FAR_DISTANCE: i32 = 16;
+/// Highest detail and far radii the settings screen will accept.
+pub const VIEW_DISTANCE_MAX: i32 = 45;
+pub const FAR_DISTANCE_MAX: i32 = 45;
+/// Lowest radii the settings screen will accept.
+pub const VIEW_DISTANCE_MIN: i32 = 3;
 /// World units per view-distance chunk. `CHUNK * 1.5`, Python `CHUNK_SPAN`.
 pub const CHUNK_SPAN: f64 = 24.0;
 

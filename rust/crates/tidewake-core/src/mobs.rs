@@ -2,15 +2,29 @@
 //!
 //! Ground animals walk, shy away, and step up. Fliers cruise. Gloomlings fade
 //! when the tide is light and fall away below the cloud sea.
+//!
+//! Each creature has a stable `id` so interpolation and despawn never mix two
+//! bodies, and a tracked `chunk` so physics can freeze when neighbours unload.
 
-use crate::config::{CLOUD_SEA, LAYER};
-use crate::hex::cell_at;
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+
+use crate::config::{CLOUD_SEA, LAYER, LAYERS};
+use crate::hex::{cell_at, center, chunk_of};
 use crate::materials::{self, id};
 use crate::player::Cells;
 
-const FLYING: &[&str] = &["skywhale", "fairy", "skyjelly", "cloudray"];
+pub const FLYING: &[&str] = &["skywhale", "fairy", "skyjelly", "cloudray"];
+/// Local cap of grounded passive animals around the wanderer.
+pub const GROUND_CAP: usize = 12;
+/// Hard cap on living creatures, including fliers and dusk hostiles.
+pub const GLOBAL_CAP: usize = 32;
+const DESPAWN_M: f64 = 70.0;
+const WHALE_DESPAWN_M: f64 = 140.0;
 
 pub struct Mob {
+    pub id: u64,
+    pub chunk: (i32, i32),
     pub kind: &'static str,
     pub x: f64,
     pub y: f64,
@@ -35,6 +49,7 @@ pub struct Mob {
     pub home: (f64, f64, f64),
     pub cruise_y: f64,
     pub tether: Option<f64>,
+    pub tut_id: Option<usize>,
     pub alive: bool,
     pub name: Option<&'static str>,
     pub line: Option<&'static str>,
@@ -82,12 +97,28 @@ fn scale_of(kind: &str) -> f32 {
 impl Mob {
     pub fn new(kind: &'static str, x: f64, y: f64, z: f64, yaw: f32) -> Self {
         let (hp, speed, radius, height, hostile) = kind_stats(kind);
+        let (q, r) = cell_at(x, z);
         Self {
+            id: 0,
+            chunk: chunk_of(q, r),
             kind, x, y, z, yaw, vx: 0.0, vy: 0.0, vz: 0.0, hp, speed, radius, height,
             scale: scale_of(kind), hostile, think: 0.4, walking: false, on_ground: true,
             t: 0.0, fade: 1.0, panic: 0.0, seed: 0.37, home: (x, y, z), cruise_y: y,
-            tether: None, alive: true, name: None, line: None,
+            tether: None, tut_id: None, alive: true, name: None, line: None,
         }
+    }
+
+    pub fn refresh_chunk(&mut self) {
+        let (q, r) = cell_at(self.x, self.z);
+        self.chunk = chunk_of(q, r);
+    }
+
+    pub fn is_flying(&self) -> bool {
+        FLYING.contains(&self.kind)
+    }
+
+    pub fn despawn_range(&self) -> f64 {
+        if self.kind == "skywhale" { WHALE_DESPAWN_M } else { DESPAWN_M }
     }
 
     pub fn guide(name: &'static str, line: &'static str, x: f64, y: f64, z: f64) -> Self {
@@ -107,11 +138,18 @@ impl Mob {
             return;
         }
         let _ = py;
+        self.refresh_chunk();
+        if !neighbors_loaded(world, self.chunk) {
+            // Unloaded columns read as air. Freeze until the 3×3 is in memory.
+            return;
+        }
         self.t += dt;
         self.think -= dt;
         self.panic = (self.panic - dt).max(0.0);
         if FLYING.contains(&self.kind) {
             self.fly(dt, world, dusk);
+            self.unstuck(world);
+            self.refresh_chunk();
             return;
         }
         let dx = px - self.x;
@@ -172,8 +210,24 @@ impl Mob {
             self.vy = self.vy.min(0.0);
         }
         self.step(world, dt);
+        self.unstuck(world);
+        self.refresh_chunk();
         if self.y < CLOUD_SEA as f64 * LAYER - 4.0 {
             self.alive = false;
+        }
+    }
+
+    fn unstuck<W: Cells + ?Sized>(&mut self, world: &W) {
+        if !blocked(world, self, self.x, self.y, self.z) {
+            return;
+        }
+        for _ in 0..8 {
+            self.y += LAYER;
+            if !blocked(world, self, self.x, self.y, self.z) {
+                self.vy = 0.0;
+                self.on_ground = !self.is_flying();
+                return;
+            }
         }
     }
 
@@ -357,6 +411,202 @@ fn blocked<W: Cells + ?Sized>(world: &W, mob: &Mob, x: f64, y: f64, z: f64) -> b
     false
 }
 
+/// Highest solid layer in a loaded column, matching Python `world.column_top`.
+pub fn column_top<W: Cells + ?Sized>(world: &W, q: i64, r: i64) -> Option<i32> {
+    if !world.column_loaded(q, r) {
+        return None;
+    }
+    for y in (0..LAYERS).rev() {
+        let m = world.get(q, r, y);
+        if m != 0 && materials::is_solid(m) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// Standing spot on a loaded column. Python `entities.spawn_spot`.
+pub fn spawn_spot<W: Cells + ?Sized>(world: &W, x: f64, z: f64) -> Option<(f64, f64, f64, u8)> {
+    let (q, r) = cell_at(x, z);
+    if !world.column_loaded(q, r) {
+        return None;
+    }
+    let top = column_top(world, q, r)?;
+    if top < CLOUD_SEA + 2 {
+        return None;
+    }
+    let m = world.get(q, r, top);
+    if m == 0 || !materials::is_solid(m) || materials::get(m).kind != materials::KIND_FULL {
+        return None;
+    }
+    let above = world.get(q, r, top + 1);
+    if above != 0 && above != id::PETALS {
+        return None;
+    }
+    if world.get(q, r, top + 2) != 0 {
+        return None;
+    }
+    let (cx, cz) = center(q, r);
+    Some((cx, (top as f64 + 1.0) * LAYER + 0.001, cz, m))
+}
+
+pub fn ground_material_ok(mat: u8) -> bool {
+    matches!(mat, id::TURF | id::SNOW | id::SAND | id::LOAM | id::MOSSROCK)
+}
+
+pub fn passive_realms(kind: &str) -> &'static [u8] {
+    match kind {
+        "woolhop" => &[0, 1, 5, 3, 7, 8, 9, 10, 14],
+        "pebblebeak" => &[0, 2, 6, 1, 4, 11, 12],
+        "mossback" | "mossturtle" => &[5, 4, 3, 7, 9, 12, 15],
+        "crystalbeetle" => &[1, 4, 8, 11, 13, 14],
+        "islekit" => &[0, 1, 3, 5, 8, 9, 10, 14],
+        _ => &[],
+    }
+}
+
+pub fn flower_block(mat: u8) -> bool {
+    matches!(mat, id::BLOOM | id::PETALS | id::BERRY_BUSH | id::SPROUT | id::SKYWHEAT | id::BERRY_CROP)
+}
+
+/// The mob's chunk and its eight neighbours must be loaded before physics runs.
+pub fn neighbors_loaded<W: Cells + ?Sized>(world: &W, chunk: (i32, i32)) -> bool {
+    for dq in -1..=1 {
+        for dr in -1..=1 {
+            let q = (chunk.0 + dq) as i64 * crate::config::CHUNK as i64;
+            let r = (chunk.1 + dr) as i64 * crate::config::CHUNK as i64;
+            if !world.column_loaded(q, r) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn should_despawn<W: Cells + ?Sized>(mob: &Mob, world: &W, px: f64, pz: f64) -> bool {
+    if !mob.alive {
+        return true;
+    }
+    if mob.y < CLOUD_SEA as f64 * LAYER - 4.0 {
+        return true;
+    }
+    let (q, r) = cell_at(mob.x, mob.z);
+    if !world.column_loaded(q, r) {
+        return true;
+    }
+    (mob.x - px).hypot(mob.z - pz) >= mob.despawn_range()
+}
+
+/// Draw range. Python culls at 60 m with a view check; sky life stays visible farther.
+pub fn draw_range(kind: &str) -> f64 {
+    match kind {
+        "skywhale" => 140.0,
+        "skyjelly" | "cloudray" => 90.0,
+        _ => 60.0,
+    }
+}
+
+pub fn in_view(dx: f64, dz: f64, fx: f64, fz: f64, range: f64) -> bool {
+    let d = dx.hypot(dz);
+    if d >= range {
+        return false;
+    }
+    d < 4.0 || (dx * fx + dz * fz) > -0.3 * d
+}
+
+/// Living creatures keyed by stable id. Interpolation looks up previous poses by id.
+#[derive(Default)]
+pub struct MobStore {
+    mobs: Vec<Mob>,
+    next_id: u64,
+    prev: HashMap<u64, (f64, f64, f64)>,
+    render: HashMap<u64, (f64, f64, f64)>,
+}
+
+impl Deref for MobStore {
+    type Target = [Mob];
+    fn deref(&self) -> &[Mob] {
+        &self.mobs
+    }
+}
+
+impl DerefMut for MobStore {
+    fn deref_mut(&mut self) -> &mut [Mob] {
+        &mut self.mobs
+    }
+}
+
+impl MobStore {
+    pub fn new() -> Self {
+        Self { next_id: 1, ..Self::default() }
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Mob> {
+        self.mobs.iter_mut()
+    }
+
+    pub fn push(&mut self, mut mob: Mob) -> u64 {
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        if mob.id == 0 {
+            mob.id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+        } else {
+            self.next_id = self.next_id.max(mob.id.wrapping_add(1).max(1));
+        }
+        mob.refresh_chunk();
+        let id = mob.id;
+        self.mobs.push(mob);
+        id
+    }
+
+    pub fn retain<F: FnMut(&Mob) -> bool>(&mut self, mut keep: F) {
+        self.mobs.retain(|m| keep(m));
+        self.prev.retain(|id, _| self.mobs.iter().any(|m| m.id == *id));
+        self.render.retain(|id, _| self.mobs.iter().any(|m| m.id == *id));
+    }
+
+    pub fn clear(&mut self) {
+        self.mobs.clear();
+        self.prev.clear();
+        self.render.clear();
+    }
+
+    pub fn snapshot_prev(&mut self) {
+        self.prev.clear();
+        for mob in &self.mobs {
+            self.prev.insert(mob.id, (mob.x, mob.y, mob.z));
+        }
+    }
+
+    pub fn interpolate(&mut self, alpha: f64) {
+        self.render.clear();
+        for mob in &self.mobs {
+            let pose = if let Some(prev) = self.prev.get(&mob.id) {
+                (
+                    prev.0 + (mob.x - prev.0) * alpha,
+                    prev.1 + (mob.y - prev.1) * alpha,
+                    prev.2 + (mob.z - prev.2) * alpha,
+                )
+            } else {
+                (mob.x, mob.y, mob.z)
+            };
+            self.render.insert(mob.id, pose);
+        }
+    }
+
+    pub fn draw_pos(&self, id: u64) -> (f64, f64, f64) {
+        self.render.get(&id).copied().or_else(|| {
+            self.mobs.iter().find(|m| m.id == id).map(|m| (m.x, m.y, m.z))
+        }).unwrap_or((0.0, 0.0, 0.0))
+    }
+
+    pub fn ground_passive_count(&self) -> usize {
+        self.mobs.iter().filter(|m| m.alive && !m.hostile && !m.is_flying() && m.name.is_none()).count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +678,89 @@ mod tests {
         }
         assert!(m.on_ground, "y {}", m.y);
         assert!((m.y - (slab_top + 0.001)).abs() < 0.02, "slab rest y {}", m.y);
+    }
+
+    #[test]
+    fn interpolation_follows_id_when_a_neighbour_despawns() {
+        let mut store = MobStore::new();
+        let a = store.push(Mob::new("woolhop", 0.0, 40.0, 0.0, 0.0));
+        let b = store.push(Mob::new("pebblebeak", 10.0, 40.0, 0.0, 0.0));
+        store.snapshot_prev();
+        store.iter_mut().find(|m| m.id == a).unwrap().x = 1.0;
+        store.iter_mut().find(|m| m.id == b).unwrap().x = 12.0;
+        store.retain(|m| m.id != a);
+        store.interpolate(0.5);
+        let (x, _, _) = store.draw_pos(b);
+        assert!((x - 11.0).abs() < 1e-9, "surviving mob jumped to {x}, expected its own midpoint 11");
+        assert!(store.iter().all(|m| m.id != a));
+    }
+
+    struct Land;
+    impl Cells for Land {
+        fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
+            if y == 40 { id::TURF } else { 0 }
+        }
+    }
+
+    #[test]
+    fn spawn_spot_stands_on_the_column_centre() {
+        let world = Land;
+        let (cx, cz) = center(0, 0);
+        let spot = spawn_spot(&world, cx + 0.2, cz - 0.1).expect("open turf");
+        assert!((spot.0 - cx).abs() < 1e-9 && (spot.2 - cz).abs() < 1e-9);
+        let want_y = 41.0 * LAYER + 0.001;
+        assert!((spot.1 - want_y).abs() < 1e-9, "y {}", spot.1);
+        assert_eq!(spot.3, id::TURF);
+        assert!(spawn_spot(&Empty, 0.0, 0.0).is_none(), "air is not a standing spot");
+    }
+
+    struct Partial {
+        loaded: (i32, i32),
+    }
+    impl Cells for Partial {
+        fn get(&self, q: i64, r: i64, y: i32) -> u8 {
+            if chunk_of(q, r) != self.loaded {
+                return 0;
+            }
+            if y == 40 { id::STONE } else { 0 }
+        }
+        fn column_loaded(&self, q: i64, r: i64) -> bool {
+            chunk_of(q, r) == self.loaded
+        }
+    }
+
+    #[test]
+    fn unloaded_neighbours_freeze_physics_instead_of_falling() {
+        let world = Partial { loaded: (0, 0) };
+        let surface = 41.0 * LAYER + 0.001;
+        let mut m = Mob::new("woolhop", 0.0, surface, 0.0, 0.0);
+        m.on_ground = true;
+        let y0 = m.y;
+        for _ in 0..30 {
+            m.update(1.0 / 30.0, &world, 80.0, surface, 80.0, 0.0, true);
+        }
+        assert!((m.y - y0).abs() < 1e-9, "mob fell through unloaded columns to {}", m.y);
+        assert!(m.alive);
+    }
+
+    #[test]
+    fn despawn_when_the_chunk_unloads_or_the_body_is_far() {
+        let world = Partial { loaded: (0, 0) };
+        let near = Mob::new("woolhop", 0.0, 41.0 * LAYER, 0.0, 0.0);
+        assert!(!should_despawn(&near, &world, 0.0, 0.0));
+        let far = Mob::new("woolhop", 90.0, 41.0 * LAYER, 0.0, 0.0);
+        // 90 m is past 70 m, and that column is also unloaded in Partial.
+        assert!(should_despawn(&far, &world, 0.0, 0.0));
+        let whale = Mob::new("skywhale", 90.0, 50.0, 0.0, 0.0);
+        assert!(!should_despawn(&whale, &LandAlways, 0.0, 0.0), "whales stay out to 140 m");
+        let unloaded = Mob::new("woolhop", 40.0, 41.0 * LAYER, 0.0, 0.0);
+        assert!(should_despawn(&unloaded, &world, 0.0, 0.0), "chunk unload despawns");
+    }
+
+    struct LandAlways;
+    impl Cells for LandAlways {
+        fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
+            if y == 40 { id::TURF } else { 0 }
+        }
     }
 }

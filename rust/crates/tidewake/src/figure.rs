@@ -267,17 +267,18 @@ pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
 /// Move the figure so its feet sit on the player and its face (-z) looks along `yaw`.
 /// Vertices come out camera-relative, matching the terrain shader with a zero offset.
 pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
-    // yaw 0 looks along -z, which is the face. No extra half turn.
+    // yaw 0 looks along -z, which is the face. Matches Python `models.rot_matrix`
+    // (yaw about Y with the sign flipped so positive yaw turns toward +x).
     let ang = yaw;
     let (s, c) = (ang.sin(), ang.cos());
     let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
     for v in &mesh.verts {
         let (x, y, z) = (v.pos[0], v.pos[1], v.pos[2]);
         let (nx, ny, nz) = (v.nrm[0], v.nrm[1], v.nrm[2]);
-        let wx = x * c + z * s;
-        let wz = -x * s + z * c;
-        let nwx = nx * c + nz * s;
-        let nwz = -nx * s + nz * c;
+        let wx = x * c - z * s;
+        let wz = x * s + z * c;
+        let nwx = nx * c - nz * s;
+        let nwz = nx * s + nz * c;
         out.verts.push(Vert {
             pos: [
                 wx + (feet[0] - cam[0]) as f32,
@@ -407,5 +408,25 @@ mod tests {
         assert!(guide_mesh.verts.len() > 80);
         let cloth = guide_mesh.verts.iter().any(|v| (v.col[1] - 0.57).abs() < 0.05);
         assert!(cloth, "Bram's guide wears his own cloth colour");
+    }
+
+    #[test]
+    fn f5_player_faces_the_look_vector() {
+        // Behind-the-player F5 keeps the wanderer's yaw. The face sits on local -z.
+        for yaw in [0.0f32, 0.4, 1.2, -0.8, std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+            let mesh = wanderer(0.0, false);
+            let cam = [0.0, 1.5, 4.0];
+            let placed = place(&mesh, yaw, [0.0, 0.0, 0.0], cam);
+            let face = mesh.verts.iter().enumerate().min_by(|(_, a), (_, b)| {
+                a.pos[2].partial_cmp(&b.pos[2]).unwrap()
+            }).map(|(i, _)| i).unwrap();
+            let p = placed.verts[face].pos;
+            let wx = p[0] + cam[0] as f32;
+            let wz = p[2] + cam[2] as f32;
+            let (fx, fz) = (yaw.sin(), -yaw.cos());
+            let len = (wx * wx + wz * wz).sqrt().max(1e-5);
+            let dot = (wx / len) * fx + (wz / len) * fz;
+            assert!(dot > 0.85, "yaw {yaw} face ({wx}, {wz}) vs look ({fx}, {fz}) dot {dot}");
+        }
     }
 }
