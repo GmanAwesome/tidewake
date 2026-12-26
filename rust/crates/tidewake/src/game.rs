@@ -1921,7 +1921,10 @@ impl Game {
         if replace {
             world.remove_lod(key.0, key.1, lod_u);
         }
-        world.remove_lod(key.0, key.1, 1 - lod_u);
+        let pending_done = self.chunks.get(&key).map(|s| s.pending.is_empty()).unwrap_or(true);
+        if pending_done {
+            world.remove_lod(key.0, key.1, 1 - lod_u);
+        }
         let q0 = key.0 as i64 * CHUNK as i64;
         let r0 = key.1 as i64 * CHUNK as i64;
         let (ox, oz) = center(q0, r0);
@@ -1939,7 +1942,7 @@ impl Game {
         }
         if let Some(slot) = self.chunks.get_mut(&key) {
             slot.lod = lod;
-            slot.dirty = false;
+            slot.dirty = !slot.pending.is_empty();
         }
     }
 

@@ -220,6 +220,10 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
         if !any {
             continue;
         }
+        // Clearance against everything placed before this tier, not this tier's
+        // own cells. Python snapshots `solid_any` here so neighbouring columns
+        // of the same island do not clash with each other while stamping.
+        let occ = snapshot_occupancy(chunk);
         let mut placed_col = vec![false; (CHUNK * CHUNK) as usize];
         for i in 0..CHUNK {
             for k in 0..CHUNK {
@@ -244,7 +248,7 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
                     if !(0..LAYERS).contains(&y) {
                         continue;
                     }
-                    if solid_near(chunk, i, y, k) {
+                    if solid_near(&occ, i, y, k) {
                         clash = true;
                         break;
                     }
@@ -298,18 +302,111 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
     }
 }
 
-fn solid_near(chunk: &Chunk, i: i32, y: i32, k: i32) -> bool {
-    if chunk.get(i, y, k) > 0 {
+fn occ_index(i: i32, y: i32, k: i32) -> usize {
+    ((i as usize) * LAYERS as usize + y as usize) * CHUNK as usize + k as usize
+}
+
+fn snapshot_occupancy(chunk: &Chunk) -> Vec<u8> {
+    let mut occ = vec![0u8; (CHUNK * LAYERS * CHUNK) as usize];
+    for i in 0..CHUNK {
+        for y in 0..LAYERS {
+            for k in 0..CHUNK {
+                occ[occ_index(i, y, k)] = chunk.get(i, y, k);
+            }
+        }
+    }
+    occ
+}
+
+fn solid_near(occ: &[u8], i: i32, y: i32, k: i32) -> bool {
+    if occ[occ_index(i, y, k)] > 0 {
         return true;
     }
     for (dq, dr) in DIRS {
         let a = i + dq;
         let b = k + dr;
-        if (0..CHUNK).contains(&a) && (0..CHUNK).contains(&b) && chunk.get(a, y, b) > 0 {
+        if (0..CHUNK).contains(&a) && (0..CHUNK).contains(&b) && occ[occ_index(a, y, b)] > 0 {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::generate;
+    use crate::columns::Generator;
+    use crate::settings::Settings;
+
+    fn sky_solids(chunk: &Chunk, i: i32, k: i32, main_top: i32) -> Vec<i32> {
+        let mut ys = Vec::new();
+        for y in (main_top + 12).max(20)..LAYERS {
+            let idn = chunk.get(i, y, k);
+            if idn != 0 && crate::materials::is_solid(idn) {
+                ys.push(y);
+            }
+        }
+        ys
+    }
+
+    #[test]
+    fn sky_tier_islands_are_solid_without_checkerboard_holes() {
+        let g = Generator::new(7, Settings::default());
+        let mut found = 0usize;
+        let mut neighbor_hits = 0usize;
+        let mut neighbor_total = 0usize;
+        let mut interior = 0usize;
+        let mut interior_full = 0usize;
+        for cq in -4..=4 {
+            for cr in -4..=4 {
+                let chunk = generate(&g, cq, cr);
+                let q0 = cq as i64 * CHUNK as i64;
+                let r0 = cr as i64 * CHUNK as i64;
+                for i in 1..CHUNK - 1 {
+                    for k in 1..CHUNK - 1 {
+                        let col = g.sample(q0 + i as i64, r0 + k as i64);
+                        let main_top = if col.land { col.top } else { 0 };
+                        let ys = sky_solids(&chunk, i, k, main_top);
+                        if ys.is_empty() {
+                            continue;
+                        }
+                        found += ys.len();
+                        // Use a mid-body layer so trees and plants on the cap do not
+                        // change the neighbour count.
+                        let y = ys[ys.len() / 2];
+                        let mut n_solid = 0;
+                        for (dq, dr) in DIRS {
+                            neighbor_total += 1;
+                            let nid = chunk.get(i + dq, y, k + dr);
+                            if nid != 0 && crate::materials::is_solid(nid) {
+                                neighbor_hits += 1;
+                                n_solid += 1;
+                            }
+                        }
+                        if n_solid >= 4 {
+                            interior += 1;
+                            if n_solid == 6 {
+                                interior_full += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 200, "expected sky-tier blocks on seed 7, found {found}");
+        let fill = neighbor_hits as f64 / neighbor_total as f64;
+        assert!(
+            fill > 0.70,
+            "sky-tier neighbour fill {fill:.3} looks like a checkerboard sieve ({neighbor_hits}/{neighbor_total})"
+        );
+        assert!(interior > 20, "expected interior sky-tier columns, got {interior}");
+        let solid_interior = interior_full as f64 / interior as f64;
+        assert!(
+            solid_interior > 0.55,
+            "interior sky-tier columns missing neighbours: {interior_full}/{interior}"
+        );
+    }
 }
 
 /// Size classes of accepted tier islands inside a grid window. `n` is cells of the finest tier.

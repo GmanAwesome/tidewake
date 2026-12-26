@@ -139,4 +139,50 @@ mod tests {
         assert_eq!(c.tick(0.3), Some(true));
         assert_eq!(catch_id(0.0, false).0, REED_MINNOW);
     }
+
+    fn fish_ids(realm: u8, dusk: bool) -> Vec<u16> {
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            let roll = 0.13 + (i as f32) * 0.0043;
+            let (id, _) = roll_catch(realm, dusk, roll);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn biomes_roll_their_own_catches() {
+        assert_eq!(biome_group(0), "mild");
+        assert_eq!(biome_group(3), "frost");
+        assert_eq!(biome_group(5), "wet");
+        assert_eq!(biome_group(6), "arid");
+        assert_eq!(biome_group(7), "lumen");
+        assert_eq!(biome_group(14), "sky");
+
+        let mild = fish_ids(0, false);
+        let arid = fish_ids(6, false);
+        let wet = fish_ids(5, false);
+        let frost = fish_ids(3, false);
+        let lumen = fish_ids(7, true);
+        let sky = fish_ids(14, true);
+
+        assert!(mild.contains(&REED_MINNOW), "{mild:?}");
+        assert!(!mild.contains(&SALTSKIPPER) && !mild.contains(&FROSTFIN) && !mild.contains(&MOSS_EEL), "{mild:?}");
+
+        assert!(arid.contains(&SALTSKIPPER), "{arid:?}");
+        assert!(!arid.contains(&FROSTFIN) && !arid.contains(&MOSS_EEL), "{arid:?}");
+
+        assert!(wet.contains(&MOSS_EEL), "{wet:?}");
+        assert!(!wet.contains(&SALTSKIPPER) && !wet.contains(&FROSTFIN), "{wet:?}");
+
+        assert!(frost.contains(&FROSTFIN), "{frost:?}");
+        assert!(!frost.contains(&SALTSKIPPER) && !frost.contains(&MOSS_EEL), "{frost:?}");
+
+        assert!(lumen.contains(&CLOUD_KOI) && lumen.contains(&GLIMMERFIN), "{lumen:?}");
+        assert!(sky.contains(&CLOUD_KOI) && sky.contains(&GLIMMERFIN), "{sky:?}");
+        assert_ne!(arid, mild);
+        assert_ne!(wet, frost);
+    }
 }
