@@ -227,6 +227,8 @@ pub struct UiModel {
     pub mine_prog: f32,
     /// Seconds left on the selected-item name above the hotbar.
     pub hotbar_label: f32,
+    /// 0..1 cloud-surge veil after a void fall. Clamped before drawing.
+    pub void_rescue_veil: f32,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -619,6 +621,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             pill(ui, done, "Done", true, input);
         }
         Screen::Pause => {
+            draw_void_veil(ui, model, fw, fh);
             ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.35]);
             ui.text(0, "Resting", fw * 0.5, from_bottom(fh, fh * 0.74, 0.0), 40.0, white, true);
             let word = if model.spires == 1 { "spire" } else { "spires" };
@@ -699,6 +702,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             }
         }
         Screen::Play => {
+            draw_void_veil(ui, model, fw, fh);
             reticle(ui, fw * 0.5, fh * 0.5);
             if model.mine_prog > 0.0 {
                 mining_ring(ui, fw * 0.5, fh * 0.5, model.mine_prog);
@@ -1172,6 +1176,9 @@ pub(crate) fn role_tag(id: u16) -> String {
     }
     if (id as usize) < materials::N {
         let m = materials::get(id as u8);
+        if id as u8 == bid::UPDRAFT_BEACON {
+            return "Traversal · lifts 96 layers".into();
+        }
         if m.emit >= 0.45
             || matches!(
                 id as u8,
@@ -1205,6 +1212,42 @@ pub(crate) fn draw_role_tip(ui: &mut Writer, input: &UiInput, slot: &UiSlot) {
     ui.round_rect(tx, ty, tw, 38.0, 6.0, [0.24, 0.20, 0.34, 0.95]);
     ui.text(2, &line1, tx + 8.0, ty + 16.0, 12.0, [1.0, 1.0, 1.0, 1.0], false);
     ui.text(1, &tag, tx + 8.0, ty + 32.0, 11.0, [0.92, 0.86, 0.78, 1.0], false);
+}
+
+fn draw_void_veil(ui: &mut Writer, model: &UiModel, fw: f32, fh: f32) {
+    let a = tidewake_core::rescue::veil_alpha(model.void_rescue_veil);
+    if a <= 0.01 {
+        return;
+    }
+    let dusk = tide::dusk_amount(tide::phase_of(model.time));
+    let mist = if dusk < 0.5 {
+        [0.98, 0.90, 0.78, 0.18 + 0.52 * a]
+    } else {
+        [0.62, 0.48, 0.78, 0.20 + 0.50 * a]
+    };
+    ui.rect(0.0, 0.0, fw, fh, mist);
+    let cx = fw * 0.5;
+    let cy = fh * 0.52;
+    let reach = fw.max(fh) * 0.62;
+    for i in 0..14 {
+        let ang = i as f32 * std::f32::consts::TAU / 14.0 + model.time * 0.35;
+        let inner = 28.0 + 18.0 * a;
+        let outer = inner + reach * (0.35 + 0.45 * a);
+        let x0 = cx + ang.cos() * inner;
+        let y0 = cy + ang.sin() * inner * 0.72;
+        let x1 = cx + ang.cos() * outer;
+        let y1 = cy + ang.sin() * outer * 0.72 - 36.0 * a;
+        let streak = if dusk < 0.5 {
+            [1.0, 0.96, 0.88, 0.10 + 0.28 * a]
+        } else {
+            [0.86, 0.78, 1.0, 0.10 + 0.26 * a]
+        };
+        ui.line(x0, y0, x1, y1, 2.0 + 3.0 * a, streak);
+    }
+    let part = (1.0 - a).clamp(0.0, 1.0);
+    if part > 0.02 && a < 0.98 {
+        ui.circle(cx, cy, 40.0 + 220.0 * part, [mist[0], mist[1], mist[2], 0.10 * a]);
+    }
 }
 
 fn draw_tide_dial(ui: &mut Writer, model: &UiModel, tide_name: &str) {
@@ -1731,6 +1774,19 @@ mod tests {
         let (view, shown) = pref_slider(&prefs, 0);
         assert_eq!(view, 45);
         assert_eq!(shown, "45 chunks");
+    }
+
+    #[test]
+    fn updraft_beacon_has_a_traversal_role_tooltip() {
+        assert_eq!(role_tag(tidewake_core::materials::id::UPDRAFT_BEACON as u16), "Traversal · lifts 96 layers");
+        assert_eq!(tidewake_core::craft::name_of(252), "Updraft Beacon");
+    }
+
+    #[test]
+    fn void_rescue_veil_alpha_is_clamped_for_the_hud() {
+        assert_eq!(tidewake_core::rescue::veil_alpha(-1.0), 0.0);
+        assert_eq!(tidewake_core::rescue::veil_alpha(2.5), 1.0);
+        assert!((tidewake_core::rescue::veil_alpha(0.4) - 0.4).abs() < 1e-6);
     }
 
     #[test]

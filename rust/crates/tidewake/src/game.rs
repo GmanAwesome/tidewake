@@ -179,7 +179,7 @@ pub(crate) struct Game {
     slow_fall: f32,
     fall_immune: f32,
     pub(crate) pickup_combo: f32,
-    beacons: Vec<tidewake_core::updraft::UpdraftColumn>,
+    pub(crate) beacons: Vec<tidewake_core::updraft::UpdraftColumn>,
     pub(crate) drag_from: Option<(u8, u16)>,
     pub(crate) look_hint: String,
     pub(crate) admin_scroll: i32,
@@ -959,9 +959,13 @@ impl Game {
         if self.fall_immune > 0.0 {
             self.fall_immune = (self.fall_immune - dt).max(0.0);
         }
-        if self.void_rescue_veil > 0.0 {
+        let plunge = tidewake_core::rescue::plunge_veil(self.player.y);
+        if plunge > self.void_rescue_veil {
+            self.void_rescue_veil = (self.void_rescue_veil + dt * 2.4).min(plunge);
+        } else if self.void_rescue_veil > 0.0 {
             self.void_rescue_veil = (self.void_rescue_veil - dt / 1.2).max(0.0);
         }
+        self.void_rescue_veil = tidewake_core::rescue::veil_alpha(self.void_rescue_veil);
         if self.player.drifting {
             return;
         }
@@ -1798,6 +1802,7 @@ impl Game {
             pos_next_is_2: self.pos1.is_some() && self.pos2.is_none(),
             mine_prog: self.mining.map(|(_, p)| p).unwrap_or(0.0),
             hotbar_label: self.hotbar_label,
+            void_rescue_veil: tidewake_core::rescue::veil_alpha(self.void_rescue_veil),
         }
     }
 

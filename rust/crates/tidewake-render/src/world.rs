@@ -74,6 +74,7 @@ pub struct RenderWorld {
     sections: HashMap<SectionKey, Section>,
     entities: Option<GpuMesh>,
     held: Option<GpuMesh>,
+    fx: Option<GpuMesh>,
     sky: Atmosphere,
     /// Last inverse view-projection. The live shader does not read it yet.
     inv_vp: [[f32; 4]; 4],
@@ -95,6 +96,7 @@ impl RenderWorld {
             sections: HashMap::new(),
             entities: None,
             held: None,
+            fx: None,
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
             clouds: true,
@@ -190,6 +192,7 @@ impl RenderWorld {
         self.sections.clear();
         self.entities = None;
         self.held = None;
+        self.fx = None;
     }
 
     pub fn set_sky(&mut self, atmo: Atmosphere) {
@@ -217,6 +220,16 @@ impl RenderWorld {
         self.held = Some(self.gpu.upload(verts, idx));
     }
 
+    /// Translucent world FX: drop shadows, sparkles, wind motes. Camera-relative.
+    /// `tex.y` carries alpha. Depth-tested with reversed-Z, no depth write.
+    pub fn set_fx(&mut self, verts: &[Vert], idx: &[u32]) {
+        if idx.is_empty() {
+            self.fx = None;
+            return;
+        }
+        self.fx = Some(self.gpu.upload(verts, idx));
+    }
+
     /// Draw one isometric block icon into the frame. `slot` is a material id.
     /// `x, y, w, h` are framebuffer pixels, origin at the top left.
     /// Call this before `frame`. The UV of that cell is `icon_uv`.
@@ -239,6 +252,9 @@ impl RenderWorld {
             n += (add(&s.opaque) + add(&s.cutout) + add(&s.trans)) / 3;
         }
         if let Some(e) = &self.entities {
+            n += e.n_idx / 3;
+        }
+        if let Some(e) = &self.fx {
             n += e.n_idx / 3;
         }
         n
@@ -286,7 +302,8 @@ impl RenderWorld {
         }
         let ents: Vec<&GpuMesh> = self.entities.iter().collect();
         let held: Vec<&GpuMesh> = self.held.iter().collect();
-        self.gpu.render_world(clear, ents, &held, &opaque, &cutout, &trans, ui, front, clouds, readback)
+        let fx: Vec<&GpuMesh> = self.fx.iter().collect();
+        self.gpu.render_world(clear, ents, &held, &fx, &opaque, &cutout, &trans, ui, front, clouds, readback)
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
@@ -367,6 +384,11 @@ impl RenderWorld {
         if let Some(mesh) = &self.held {
             let mut uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
             uni.cam = [cam[0], cam[1], cam[2], 1.0];
+            gpu.write_uni(mesh, &uni);
+        }
+        if let Some(mesh) = &self.fx {
+            let mut uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
+            uni.cam = [cam[0], cam[1], cam[2], 0.0];
             gpu.write_uni(mesh, &uni);
         }
     }

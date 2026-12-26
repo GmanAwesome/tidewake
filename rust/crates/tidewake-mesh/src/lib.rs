@@ -1,9 +1,13 @@
 //! Hex-prism meshes. Near chunks are one prism per cell. Far chunks are one
 //! prism per vertical run, so stacked islands stay separate in the fog.
 
+mod drops;
 mod held;
 mod pack;
+mod wind;
+pub use drops::{cluster_count, cluster_instances, dropped_item_meshes, DropInstance};
 pub use held::{held_item_mesh, HeldPose};
+pub use wind::wind_column_mesh;
 
 use tidewake_core::chunk::Chunk;
 use tidewake_core::config::{CHUNK, LAYER};
