@@ -19,6 +19,7 @@ pub enum Screen {
     Kiln,
     Chest,
     Path,
+    Admin,
 }
 
 impl Screen {
@@ -80,6 +81,10 @@ pub enum UiAction {
     PathPick(usize),
     PathScroll(f32),
     DropCursor,
+    CloseAdmin,
+    AdminCmd(String),
+    AdminGive(u16),
+    AdminScroll(i32),
 }
 
 /// One hotbar or backpack cell. An empty label means the slot is empty.
@@ -204,6 +209,17 @@ pub struct UiModel {
     pub path: Vec<UiPathNode>,
     pub achieved: Vec<String>,
     pub look_hint: String,
+    /// F4. Hearts hide and the control strip replaces them, matching 1.4.6.
+    pub dev: bool,
+    pub drifting: bool,
+    pub noclip: bool,
+    pub fly_speed: f32,
+    /// Axial cell q, r and the layer under the feet.
+    pub cell: [i64; 3],
+    pub chunk: [i32; 2],
+    pub biome: String,
+    pub admin_items: Vec<(u16, String)>,
+    pub admin_scroll: i32,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -370,6 +386,9 @@ pub fn present(model: &UiModel, input: &UiInput, fonts: &mut Fonts) -> UiFrame {
         actions.extend(hit(model, input.cursor[0], input.cursor[1], fw, fh));
     }
     actions.extend(crate::inventory::interact(model, &input));
+    if model.screen == Screen::Admin && input.scroll.abs() > 0.05 {
+        actions.push(UiAction::AdminScroll(if input.scroll > 0.0 { -3 } else { 3 }));
+    }
     let typing = model.screen == Screen::NewSky || model.modal == 1;
     if typing {
         if !input.text.is_empty() {
@@ -635,6 +654,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         Screen::Kiln => crate::inventory::draw_kiln(ui, model, input),
         Screen::Chest => crate::inventory::draw_chest(ui, model, input),
         Screen::Path => crate::inventory::draw_path(ui, model, input),
+        Screen::Admin => draw_admin(ui, model, input, fw, fh, ink, muted, white, peach),
         Screen::Loading => {
             ui.rect(0.0, 0.0, fw, fh, [0.95, 0.88, 0.86, 1.0]);
             ui.rect(0.0, 0.0, fw, fh * 0.5, [0.84, 0.82, 0.95, 0.55]);
@@ -697,23 +717,32 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                     ui.text(1, &format!("{}", k + 1), x + 6.0, y + 16.0, 10.0, [0.3, 0.25, 0.4, 0.7], false);
                 }
                 if let Some(slot) = model.hotbar.get(model.selected).filter(|s| s.count > 0) {
-                    ui.text(2, &slot.label, fw * 0.5, hy - 18.0, 14.0, white, true);
+                    let lab = if model.dev {
+                        format!("{}  ·  endless", slot.label)
+                    } else {
+                        slot.label.clone()
+                    };
+                    ui.text(2, &lab, fw * 0.5, hy - 18.0, 14.0, white, true);
                 }
                 let by = from_bottom(fh, 14.0 + size + 46.0, 0.0);
-                for k in 0..10 {
-                    let x = hx + k as f32 * 20.0 + 8.0;
-                    let v = ((model.health - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
-                    ui.hexagon(x, by, 8.0, [0.3, 0.2, 0.3, 0.45]);
-                    if v > 0.0 {
-                        ui.hexagon(x, by, 7.0 * (0.55 + 0.45 * v), [1.0, 0.42, 0.52, 1.0]);
+                if model.dev {
+                    draw_dev_overlay(ui, model, fw, by);
+                } else {
+                    for k in 0..10 {
+                        let x = hx + k as f32 * 20.0 + 8.0;
+                        let v = ((model.health - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
+                        ui.hexagon(x, by, 8.0, [0.3, 0.2, 0.3, 0.45]);
+                        if v > 0.0 {
+                            ui.hexagon(x, by, 7.0 * (0.55 + 0.45 * v), [1.0, 0.42, 0.52, 1.0]);
+                        }
                     }
-                }
-                for k in 0..10 {
-                    let x = hx + total - k as f32 * 20.0 - 8.0;
-                    let v = ((model.food - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
-                    ui.circle(x, by, 7.5, [0.3, 0.2, 0.3, 0.45]);
-                    if v > 0.0 {
-                        ui.circle(x, by, 6.5 * (0.55 + 0.45 * v), [1.0, 0.76, 0.40, 1.0]);
+                    for k in 0..10 {
+                        let x = hx + total - k as f32 * 20.0 - 8.0;
+                        let v = ((model.food - k as f32 * 2.0) / 2.0).clamp(0.0, 1.0);
+                        ui.circle(x, by, 7.5, [0.3, 0.2, 0.3, 0.45]);
+                        if v > 0.0 {
+                            ui.circle(x, by, 6.5 * (0.55 + 0.45 * v), [1.0, 0.76, 0.40, 1.0]);
+                        }
                     }
                 }
                 draw_tide_dial(ui, model, tide_name);
@@ -740,8 +769,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                     }
                 }
                 if model.show_debug {
-                    let [x, y, z] = model.eye;
-                    ui.text(1, &format!("{}  {:.0} fps  {:.0}, {:.0}, {:.0}  layer {:.0}", model.version, model.shown_fps, x, y, z, y / 0.85), 14.0, 78.0, 13.0, white, false);
+                    draw_debug(ui, model);
                 }
                 if !model.look_hint.is_empty() {
                     ui.text(2, &model.look_hint, fw * 0.5, fh * 0.5 - 64.0, 13.0, [1.0, 0.92, 0.8, 1.0], true);
@@ -882,6 +910,7 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
             }
         }
         Screen::Backpack | Screen::Kiln | Screen::Chest | Screen::Path => {}
+        Screen::Admin => out.extend(hit_admin(model, mx, my, fw, fh)),
         _ => {}
     }
     out
@@ -1214,7 +1243,8 @@ fn journal_body(tab: usize) -> Vec<String> {
             "Left click — mine     Right click — place, use, eat".into(),
             "1-9 / wheel — hotbar     E — backpack     J or Tab — journal".into(),
             "Q — drop     P — the Path     T — tidecall once learned".into(),
-            "F1 hide HUD    F3 details    F4 dev mode    F fly    F5 camera".into(),
+            "F1 hide HUD    F3 details    F4 dev mode    F5 camera".into(),
+            "F4 on:  F fly    N noclip    [ ] fly speed    F7 admin panel".into(),
             "Esc — rest".into(),
         ],
         _ => vec![
@@ -1346,6 +1376,196 @@ fn toggle_row(ui: &mut Writer, b: Button, label: &str, on: bool, hot: bool) {
     ui.circle(knob, ky + kh * 0.5, kh * 0.5 - 2.0, [1.0, 1.0, 1.0, 1.0]);
 }
 
+const DEV_CONTROLS: &str = "DEV MODE  ·  F fly  ·  N noclip  ·  [ ] speed  ·  F5 camera  ·  F7 admin panel";
+
+const ADMIN_HELP: &[(&str, &str)] = &[
+    ("/tp spawn  ·  /tp spire", "waking spot, or the nearest sleeping spire"),
+    ("/tp x z  ·  /tp x y z", "go to a spot"),
+    ("/speed n", "flying speed (default 13; /speed resets)"),
+    ("/fly  ·  /noclip", "toggle flying / passing through walls"),
+    ("/tide light|dusk", "set the tide"),
+    ("/heal  ·  /feed", "full health / full food"),
+    ("/give item [count]", "e.g. /give glass 64"),
+    ("/help", "open this panel"),
+];
+
+fn draw_dev_overlay(ui: &mut Writer, model: &UiModel, fw: f32, by: f32) {
+    ui.text(2, DEV_CONTROLS, fw * 0.5, by, 12.0, [1.0, 0.90, 0.60, 1.0], true);
+    let mut flags = Vec::new();
+    if model.drifting {
+        flags.push(format!("flying {:.0}", model.fly_speed));
+    } else {
+        flags.push(format!("speed {:.0}", model.fly_speed));
+    }
+    if model.noclip {
+        flags.push("noclip".into());
+    }
+    flags.push(format!("{:.0} fps", model.shown_fps));
+    flags.push(format!("q {}  r {}  layer {}", model.cell[0], model.cell[1], model.cell[2]));
+    flags.push(format!("chunk {} {}", model.chunk[0], model.chunk[1]));
+    if !model.biome.is_empty() {
+        flags.push(model.biome.clone());
+    }
+    ui.text(1, &flags.join("  ·  "), fw * 0.5, by + 18.0, 11.0, [1.0, 1.0, 1.0, 0.88], true);
+}
+
+fn draw_debug(ui: &mut Writer, model: &UiModel) {
+    let [x, y, z] = model.eye;
+    let lines = [
+        format!("{}   {:.0} fps", model.version, model.shown_fps),
+        format!("position  x {x:.2}   y {y:.2}   z {z:.2}"),
+        format!("cell  q {}  r {}  layer {}   chunk {} {}", model.cell[0], model.cell[1], model.cell[2], model.chunk[0], model.chunk[1]),
+        format!("realm  {}   fly {:.0}{}", model.biome, model.fly_speed, if model.dev { "   DEV" } else { "" }),
+    ];
+    let mut top = 72.0;
+    for ln in &lines {
+        let tw = ui.fonts.width(1, ln, 12.0) + 16.0;
+        ui.round_rect(10.0, top, tw, 20.0, 6.0, [0.15, 0.10, 0.25, 0.55]);
+        ui.text(1, ln, 18.0, top + 15.0, 12.0, [1.0, 1.0, 1.0, 1.0], false);
+        top += 24.0;
+    }
+}
+
+fn admin_panel(fw: f32, fh: f32) -> Button {
+    let w = 1100.0_f32.min(fw - 20.0);
+    let h = 640.0_f32.min(fh - 20.0);
+    Button { x: (fw - w) * 0.5, y: (fh - h) * 0.5, w, h }
+}
+
+fn admin_buttons(panel: Button) -> Vec<(Button, String, String)> {
+    let labels = [
+        ("fly", "Flying"),
+        ("noclip", "Noclip"),
+        ("speed-", "Speed -"),
+        ("speed+", "Speed +"),
+        ("speed", "Reset speed"),
+        ("tide-light", "Lighttide"),
+        ("tide-dusk", "Dusktide"),
+        ("heal", "Heal + feed"),
+        ("tp-spire", "Go to spire"),
+        ("tp-spawn", "Go to spawn"),
+    ];
+    let bw = 150.0;
+    let bh = 32.0;
+    let x0 = panel.x + 430.0;
+    let y0 = panel.y + 78.0;
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, (cmd, label))| {
+            let col = i % 2;
+            let row = i / 2;
+            let b = Button {
+                x: x0 + col as f32 * (bw + 8.0),
+                y: y0 + row as f32 * (bh + 8.0),
+                w: bw,
+                h: bh,
+            };
+            (b, (*cmd).into(), (*label).into())
+        })
+        .collect()
+}
+
+fn admin_close(panel: Button) -> Button {
+    Button { x: panel.x + panel.w - 150.0, y: panel.y + panel.h - 50.0, w: 124.0, h: 34.0 }
+}
+
+fn admin_item_area(panel: Button) -> Button {
+    Button { x: panel.x + 760.0, y: panel.y + 70.0, w: panel.w - 786.0, h: panel.h - 130.0 }
+}
+
+fn admin_item_at(panel: Button, scroll: i32, mx: f32, my: f32, n: usize) -> Option<usize> {
+    let area = admin_item_area(panel);
+    if !area.hit(mx, my) {
+        return None;
+    }
+    let size = 36.0;
+    let gap = 4.0;
+    let cols = ((area.w + gap) / (size + gap)).floor().max(1.0) as usize;
+    let col = ((mx - area.x) / (size + gap)).floor() as usize;
+    let row = ((my - area.y) / (size + gap)).floor() as i32 + scroll;
+    if col >= cols || row < 0 {
+        return None;
+    }
+    let index = row as usize * cols + col;
+    (index < n).then_some(index)
+}
+
+fn draw_admin(ui: &mut Writer, model: &UiModel, input: &UiInput, fw: f32, fh: f32, ink: [f32; 4], muted: [f32; 4], white: [f32; 4], peach: [f32; 4]) {
+    ui.rect(0.0, 0.0, fw, fh, [0.20, 0.16, 0.32, 0.40]);
+    let panel = admin_panel(fw, fh);
+    paper_panel(ui, panel);
+    ui.text(0, "Admin panel", panel.x + 26.0, panel.y + 40.0, 26.0, ink, false);
+    ui.round_rect(panel.x + 230.0, panel.y + 18.0, 140.0, 30.0, 14.0, if model.dev { peach } else { [0.85, 0.82, 0.90, 1.0] });
+    ui.text(2, if model.dev { "Dev mode ON" } else { "Dev mode OFF" }, panel.x + 300.0, panel.y + 38.0, 12.0, white, true);
+    ui.text(1, "F4 toggles dev mode  ·  F7 closes this panel  ·  / types a command", panel.x + 384.0, panel.y + 38.0, 12.0, muted, false);
+    ui.text(2, "Commands", panel.x + 26.0, panel.y + 78.0, 14.0, ink, false);
+    for (i, (cmd, how)) in ADMIN_HELP.iter().enumerate() {
+        let y = panel.y + 104.0 + i as f32 * 36.0;
+        ui.text(2, cmd, panel.x + 26.0, y, 12.0, ink, false);
+        ui.text(1, how, panel.x + 26.0, y + 16.0, 11.0, muted, false);
+    }
+    for (b, cmd, label) in admin_buttons(panel) {
+        let shown = match cmd.as_str() {
+            "fly" => format!("Flying: {}", if model.drifting { "on" } else { "off" }),
+            "noclip" => format!("Noclip: {}", if model.noclip { "on" } else { "off" }),
+            "speed-" | "speed+" => format!("{label} ({:.0})", model.fly_speed),
+            _ => label,
+        };
+        pill(ui, b, &shown, false, input);
+    }
+    let area = admin_item_area(panel);
+    ui.round_rect(area.x - 8.0, area.y - 8.0, area.w + 16.0, area.h + 16.0, 12.0, [0.97, 0.95, 0.98, 1.0]);
+    ui.text(2, "Every item  ·  click for a stack", area.x, panel.y + 58.0, 12.0, ink, false);
+    let size = 36.0;
+    let gap = 4.0;
+    let cols = ((area.w + gap) / (size + gap)).floor().max(1.0) as usize;
+    let rows = ((area.h + gap) / (size + gap)).floor().max(1.0) as i32;
+    let start = model.admin_scroll.max(0) as usize * cols;
+    for (i, (id, name)) in model.admin_items.iter().enumerate().skip(start) {
+        let local = i - start;
+        let col = local % cols;
+        let row = local / cols;
+        if row as i32 >= rows {
+            break;
+        }
+        let x = area.x + col as f32 * (size + gap);
+        let y = area.y + row as f32 * (size + gap);
+        let hot = Button { x, y, w: size, h: size }.hit(input.cursor[0], input.cursor[1]);
+        ui.round_rect(x, y, size, size, 6.0, if hot { [1.0, 0.97, 0.92, 1.0] } else { [0.93, 0.91, 0.96, 1.0] });
+        draw_item(ui, x + 4.0, y + 4.0, size - 8.0, *id, 1);
+        if hot {
+            ui.text(1, name, area.x, area.y + area.h + 18.0, 12.0, ink, false);
+        }
+    }
+    pill(ui, admin_close(panel), "Close", true, input);
+}
+
+fn hit_admin(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
+    let mut out = Vec::new();
+    let panel = admin_panel(fw, fh);
+    if admin_close(panel).hit(mx, my) {
+        out.push(UiAction::CloseAdmin);
+        return out;
+    }
+    if (Button { x: panel.x + 230.0, y: panel.y + 18.0, w: 140.0, h: 30.0 }).hit(mx, my) {
+        out.push(UiAction::AdminCmd("dev".into()));
+        return out;
+    }
+    for (b, cmd, _) in admin_buttons(panel) {
+        if b.hit(mx, my) {
+            out.push(UiAction::AdminCmd(cmd));
+            return out;
+        }
+    }
+    if let Some(i) = admin_item_at(panel, model.admin_scroll, mx, my, model.admin_items.len()) {
+        if let Some((id, _)) = model.admin_items.get(i) {
+            out.push(UiAction::AdminGive(*id));
+        }
+    }
+    out
+}
+
 fn rest_buttons(fw: f32, fh: f32) -> [Button; 5] {
     let bw = 260.0;
     let bh = 42.0;
@@ -1391,6 +1611,7 @@ mod tests {
         assert!(Screen::Kiln.is_world());
         assert!(Screen::Chest.is_world());
         assert!(Screen::Path.is_world());
+        assert!(Screen::Admin.is_world());
         assert!(Screen::Loading.is_world());
         assert!(!Screen::Title.is_world());
         assert!(!Screen::Skies.is_world());

@@ -10,13 +10,6 @@ pub use inventory::book_page_rows;
 
 pub use screens::{present, to_logical, Bearing, IconSpot, PlayPrefs, Screen, UiAction, UiFrame, UiInput, UiModel, UiPathNode, UiRecipe, UiSlot};
 
-/// Read-only numbers the HUD is allowed to see.
-pub struct PlayerView {
-    pub health: f32,
-    pub food: f32,
-    pub selected: usize,
-}
-
 use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings};

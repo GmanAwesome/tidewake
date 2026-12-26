@@ -75,6 +75,10 @@ pub struct Player {
     pub climbing: bool,
     /// Damage from the landing that just happened. The caller clears it.
     pub landed: f32,
+    /// Dev-mode fly speed. Default matches `DRIFT_SPEED` (13).
+    pub fly_speed: f64,
+    /// Dev-mode noclip: fly through solids. Only applies while drifting.
+    pub noclip: bool,
 }
 
 impl Player {
@@ -98,6 +102,8 @@ impl Player {
             air_jumps: 0,
             climbing: false,
             landed: 0.0,
+            fly_speed: DRIFT_SPEED,
+            noclip: false,
         }
     }
 
@@ -190,15 +196,21 @@ impl Player {
         self.eye += (tgt - self.eye) * (12.0 * dt as f64).min(1.0);
         self.climbing = self.on_climb(world);
         if self.drifting {
-            let sp = DRIFT_SPEED * if hurry { 1.8 } else { 1.0 };
+            let sp = self.fly_speed * if hurry { 1.8 } else { 1.0 };
             self.vx = mx as f64 * sp;
             self.vz = mz as f64 * sp;
             self.vy = sp * 0.7 * ((jump_held as i32 as f64) - (down_held as i32 as f64));
-            self.x += self.vx * dt as f64;
-            self.y += self.vy * dt as f64;
-            self.z += self.vz * dt as f64;
-            self.on_ground = false;
             self.gliding = false;
+            if self.noclip {
+                self.x += self.vx * dt as f64;
+                self.y += self.vy * dt as f64;
+                self.z += self.vz * dt as f64;
+                self.on_ground = false;
+                return;
+            }
+            // Fly with collision uses the existing integrate path. Grounding
+            // and step-up stay in that helper so Phase 4A can keep owning it.
+            self.integrate(world, dt);
             return;
         }
         let mut sp = if self.crouching {
