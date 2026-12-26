@@ -1624,6 +1624,91 @@ mod tests {
         assert!(!game.keys.w && !game.keys.mine);
         assert_eq!(game.screen, Screen::Pause);
     }
+
+    fn survival_mine_world(held: u16) -> Game {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.dev = false;
+        game.save.ensure_inv();
+        game.save.hotbar = vec![Slot::empty(); 9];
+        if held != 0 {
+            game.save.hotbar[0] = Slot::fresh(held, 1);
+        }
+        game.save.selected = 0;
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                game.insert_ready((cq, cr), tidewake_core::chunk::Chunk::blank(cq, cr));
+            }
+        }
+        let (x, z) = tidewake_core::hex::center(0, 0);
+        game.player = tidewake_core::player::Player::at_feet(x, 11.0 * tidewake_core::config::LAYER, z);
+        game.player.yaw = 0.0;
+        game.player.pitch = -1.35;
+        game.sync_cam();
+        game
+    }
+
+    fn hold_mine_until_broken(game: &mut Game, q: i64, r: i64, y: i32) {
+        game.keys.mine = true;
+        let mut saw_progress = false;
+        for _ in 0..400 {
+            game.dig(1.0 / 60.0);
+            if let Some((_, prog)) = game.mining {
+                if prog > 0.0 && prog < 1.0 {
+                    saw_progress = true;
+                }
+            }
+            if game.get(q, r, y) == 0 {
+                break;
+            }
+        }
+        assert!(saw_progress, "survival mining never showed progress on ({q},{r},{y})");
+        assert_eq!(game.get(q, r, y), 0, "held left-click did not break ({q},{r},{y})");
+        assert!(game.edit_version > 0, "breaking a cell must bump edit_version");
+        let (cq, cr) = tidewake_core::hex::chunk_of(q, r);
+        assert!(game.chunks.get(&(cq, cr)).is_some_and(|s| s.dirty), "broken cell must dirty the chunk mesh");
+    }
+
+    #[test]
+    fn survival_hold_to_mine_breaks_turf_wood_leaves_and_stone() {
+        let cases: &[(u8, u16, u16)] = &[
+            (id::TURF, 0, 2),
+            (id::TURF, craft::BERRIES, 2),
+            (id::TURF, 276, 2),
+            (id::HEARTWOOD, 0, id::HEARTWOOD as u16),
+            (id::HEARTWOOD, craft::BERRIES, id::HEARTWOOD as u16),
+            (id::HEARTWOOD, 275, id::HEARTWOOD as u16),
+            (id::CANOPY, 0, 0),
+            (id::CANOPY, craft::BERRIES, 0),
+            (id::STONE, 274, id::STONE as u16),
+        ];
+        for &(mat, held, drop) in cases {
+            let mut game = survival_mine_world(held);
+            game.set_cell(0, 0, 10, mat, 0);
+            let before = game.save.count_item(drop);
+            hold_mine_until_broken(&mut game, 0, 0, 10);
+            if drop != 0 {
+                assert!(
+                    game.save.count_item(drop) > before,
+                    "drop {drop} missing after mining mat {mat} with held {held}"
+                );
+            }
+            assert!(game.save.stats.mined >= 1);
+        }
+    }
+
+    #[test]
+    fn duskberries_in_hand_mine_like_bare_hands() {
+        let (bare, _) = tidewake_core::mine::mine_time(id::TURF, 0);
+        let (berry, drops) = tidewake_core::mine::mine_time(id::TURF, craft::BERRIES);
+        assert!((bare - berry).abs() < 1e-6);
+        assert!(drops);
+        let (wood, _) = tidewake_core::mine::mine_time(id::HEARTWOOD, craft::BERRIES);
+        assert!((wood - 2.2).abs() < 1e-3, "{wood}");
+        let (stone, drops) = tidewake_core::mine::mine_time(id::STONE, craft::BERRIES);
+        assert!((stone - 4.8).abs() < 1e-3, "{stone}");
+        assert!(!drops);
+    }
 }
 
 fn format_rows(rows: &[Vec<Option<Ing>>]) -> String {

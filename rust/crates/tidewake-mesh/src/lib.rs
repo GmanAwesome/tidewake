@@ -72,6 +72,22 @@ pub struct PointLight {
 /// a Y=0..500 column would. The section's world offset goes to `RenderWorld`.
 pub const PACK_SCALE: f32 = 256.0;
 
+/// Snap a section origin onto the packed 1/`PACK_SCALE` grid so neighbouring
+/// chunks reconstruct the same world position for a shared hex corner.
+pub fn snap_section_origin(x: f64, y: f64, z: f64) -> [f32; 3] {
+    let s = PACK_SCALE as f64;
+    [
+        ((x * s).round() / s) as f32,
+        ((y * s).round() / s) as f32,
+        ((z * s).round() / s) as f32,
+    ]
+}
+
+/// Packed integer coordinate on the `PACK_SCALE` grid.
+pub fn pack_coord(v: f64) -> i32 {
+    (v * PACK_SCALE as f64).round() as i32
+}
+
 /// Packed section vertex. Exactly 16 bytes.
 ///
 /// ```text

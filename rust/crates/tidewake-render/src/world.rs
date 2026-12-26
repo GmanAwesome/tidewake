@@ -154,7 +154,11 @@ impl RenderWorld {
             self.sections.remove(&key);
             return;
         }
-        let origin = [world_offset[0], world_offset[1] + key.sy as f32 * 16.0 * 0.85, world_offset[2]];
+        let origin = tidewake_mesh::snap_section_origin(
+            world_offset[0] as f64,
+            (world_offset[1] + key.sy as f32 * 16.0 * 0.85) as f64,
+            world_offset[2] as f64,
+        );
         let section = Section {
             opaque: self.gpu.upload_packed(&mesh.packed_opaque.verts, &mesh.packed_opaque.idx),
             cutout: self.gpu.upload_packed(&mesh.packed_cutout.verts, &mesh.packed_cutout.idx),

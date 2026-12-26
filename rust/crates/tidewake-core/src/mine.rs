@@ -373,6 +373,14 @@ mod tests {
         let (secs, drops) = mine_time(3, 0);
         assert!((secs - 0.95).abs() < 1e-3, "{secs}");
         assert!(drops);
+        let (berry, berry_drops) = mine_time(3, 266);
+        assert!((berry - secs).abs() < 1e-6, "Duskberries mine turf like bare hands, got {berry}");
+        assert!(berry_drops);
+        let (wood, wood_drops) = mine_time(9, 266);
+        assert!((wood - 2.2).abs() < 1e-3, "{wood}");
+        assert!(wood_drops);
+        let (leaf, _) = mine_time(10, 0);
+        assert!((leaf - 0.35).abs() < 1e-3, "{leaf}");
         assert_eq!(drops_for(3, 0.5), vec![(2, 1)]);
         assert!(drops_for(3, 0.0).iter().any(|d| d.0 == 312));
         assert!(unbreakable(22));

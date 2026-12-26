@@ -223,6 +223,8 @@ pub struct UiModel {
     pub raining: bool,
     pub dusk_critters: bool,
     pub pos_next_is_2: bool,
+    /// 0..1 survival mining progress. Python draws a ring of 18 dots around the reticle.
+    pub mine_prog: f32,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -696,6 +698,9 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         }
         Screen::Play => {
             reticle(ui, fw * 0.5, fh * 0.5);
+            if model.mine_prog > 0.0 {
+                mining_ring(ui, fw * 0.5, fh * 0.5, model.mine_prog);
+            }
             if !model.hide_hud {
                 let tide_name = tide::atmosphere(model.time).name;
                 let size = 50.0;
@@ -1193,6 +1198,17 @@ fn draw_wayfinder(ui: &mut Writer, model: &UiModel, fw: f32) {
         "sleeping spires wait past the next island".to_string()
     };
     ui.text(1, &caption, fw * 0.5, wy + wh + 16.0, 12.0, [1.0, 1.0, 1.0, 0.9], true);
+}
+
+fn mining_ring(ui: &mut Writer, cx: f32, cy: f32, prog: f32) {
+    let f = prog.clamp(0.0, 1.0);
+    let n = 18;
+    for k in 0..n {
+        let a = std::f32::consts::FRAC_PI_2 - (k as f32) / (n as f32) * std::f32::consts::TAU;
+        let on = (k as f32) / (n as f32) < f;
+        let col = if on { [1.0, 1.0, 1.0, 0.95] } else { [1.0, 1.0, 1.0, 0.25] };
+        ui.circle(cx + a.cos() * 16.0, cy + a.sin() * 16.0, 2.2, col);
+    }
 }
 
 fn reticle(ui: &mut Writer, cx: f32, cy: f32) {
