@@ -279,6 +279,7 @@ struct Vout {
     @location(6) @interpolate(flat) sky: u32,
     @location(7) @interpolate(flat) emit: u32,
     @location(8) @interpolate(flat) realm: u32,
+    @location(9) @interpolate(flat) core: u32,
 }
 
 fn face_n(i: u32) -> vec3<f32> {
@@ -349,6 +350,7 @@ fn vs(i: Vin) -> Vout {
     o.sky = i.light.x;
     o.emit = i.light.y;
     o.realm = i.mat.x >> 8u;
+    o.core = i.mat.y;
     return o;
 }
 
@@ -410,15 +412,37 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     } else if (mat == 8u) {
         let band = u32(abs(floor(i.world.y / 1.7))) % 5u;
         albedo = textureLoad(tints, vec2<i32>(40 + i32(band), 0), 0).rgb;
+    } else if (mat == 25u) {
+        // mesher.py PETAL_COLORS, hashed from the world cell so snow-island petals
+        // pick up the warm gold cap instead of one pale cream.
+        let cell = floor(i.world.xz * vec2<f32>(0.57735026919, 0.6666666667));
+        let pick = u32(abs(cell.x) * 7.0 + abs(cell.y) * 13.0) % 4u;
+        if (pick == 0u) { albedo = vec3<f32>(1.0, 0.96, 0.80); }
+        else if (pick == 1u) { albedo = vec3<f32>(1.0, 0.84, 0.40); }
+        else if (pick == 2u) { albedo = vec3<f32>(0.70, 0.78, 1.0); }
+        else { albedo = vec3<f32>(1.0, 0.70, 0.82); }
     }
-    if (abs(i.n.y) < 0.5 && mat != 3u) { albedo = albedo * mix(0.80, 1.0, i.uv.y); }
+    if (i.core == 1u) {
+        albedo = vec3<f32>(1.0, 0.90, 0.55);
+    }
+    if (abs(i.n.y) < 0.5 && mat != 3u) {
+        let bot = select(0.80, 0.95, mat == 11u);
+        albedo = albedo * mix(bot, 1.0, i.uv.y);
+    }
     albedo = albedo * (1.0 - 0.17 * f32(i.ao));
-    albedo = albedo * (0.94 + 0.10 * hash3(floor(i.world)));
+    // Water keeps a continuous world-space surface. Per-cell hash and hex-local
+    // atlas UV jumps read as a pale seam where two chunks meet.
+    if (mat != 11u) {
+        albedo = albedo * (0.94 + 0.10 * hash3(floor(i.world)));
+    }
     let drift = textureSample(noise_tex, noise_samp, i.world.xz / 53.0).r;
     let big = select(0.06, 0.16, mat == 3u || flag == 3u);
     albedo = albedo * (1.0 - big * 0.5 + big * drift);
     var uv = i.uv;
-    if (mat == 11u) { uv = fract(uv + vec2<f32>(u.sun.w * 0.05, u.sun.w * 0.031)); }
+    if (mat == 11u) {
+        // Animate water in world XZ so neighbouring chunks share the same UV field.
+        uv = fract(i.world.xz * 0.18 + vec2<f32>(u.sun.w * 0.05, u.sun.w * 0.031));
+    }
     let dist = length(i.rel);
     let fade = (1.0 - smoothstep(40.0, 120.0, dist)) * u.stage.z;
     var emit = f32(i.emit) / 15.0;
@@ -443,7 +467,16 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     }
     let n = normalize(i.n);
     let sky = f32(i.sky) / 15.0;
-    var c = shade(albedo, n, i.rel, emit, sky);
+    var emit_k = emit;
+    if (mat >= 36u && mat <= 39u) {
+        emit_k = max(emit, 0.22);
+    }
+    var c = shade(albedo, n, i.rel, emit_k, sky);
+    // Foreground canopy / overhead shade on turf sits about 12% deeper than the
+    // open-sky lighting, matching 1.4.6 Azure and fen reads.
+    if (mat == 3u && sky < 0.86) {
+        c = c * mix(0.86, 1.0, smoothstep(0.18, 0.86, sky));
+    }
     var alpha = 1.0;
     if (stage > 1.5) {
         let v = normalize(-i.rel);
