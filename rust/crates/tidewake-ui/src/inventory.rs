@@ -322,13 +322,7 @@ fn draw_cell(ui: &mut Writer, input: &UiInput, rect: Button, slot: &UiSlot, ghos
     }
     draw_stack(ui, rect.x, rect.y, rect.w, slot, false);
     if hover && slot.id != 0 && slot.count > 0 && !slot.label.is_empty() {
-        let extra = if slot.max_uses > 0 { format!("  ({}/{} uses left)", slot.uses.max(0), slot.max_uses) } else { String::new() };
-        let tip = format!("{}{extra}", slot.label);
-        let tw = ui.fonts.width(2, &tip, 12.0) + 16.0;
-        let tx = input.cursor[0] + 14.0;
-        let ty = (input.cursor[1] - 28.0).max(8.0);
-        ui.round_rect(tx, ty, tw, 24.0, 6.0, [0.24, 0.20, 0.34, 0.95]);
-        ui.text(2, &tip, tx + 8.0, ty + 17.0, 12.0, WHITE, false);
+        crate::screens::draw_role_tip(ui, input, slot);
     }
 }
 

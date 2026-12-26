@@ -190,6 +190,8 @@ pub(crate) struct Game {
     pub(crate) pos1: Option<(i64, i64, i32)>,
     pub(crate) pos2: Option<(i64, i64, i32)>,
     pub(crate) undo: Vec<Vec<(i64, i64, i32, u8)>>,
+    hotbar_label: f32,
+    last_hotbar: usize,
 }
 
 pub(crate) struct Loose {
@@ -358,6 +360,8 @@ impl Game {
             pos1: None,
             pos2: None,
             undo: Vec::new(),
+            hotbar_label: 2.4,
+            last_hotbar: 0,
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -684,6 +688,12 @@ impl Game {
                 }
             }
             self.save.stats.smelted += smelted;
+        }
+        if self.save.selected != self.last_hotbar {
+            self.last_hotbar = self.save.selected;
+            self.hotbar_label = 2.4;
+        } else if self.hotbar_label > 0.0 {
+            self.hotbar_label = (self.hotbar_label - dt).max(0.0);
         }
         if self.screen == Screen::Play && self.keys.mine {
             self.dig(dt);
@@ -1648,6 +1658,7 @@ impl Game {
             dusk_critters: self.prefs.dusk_critters,
             pos_next_is_2: self.pos1.is_some() && self.pos2.is_none(),
             mine_prog: self.mining.map(|(_, p)| p).unwrap_or(0.0),
+            hotbar_label: self.hotbar_label,
         }
     }
 

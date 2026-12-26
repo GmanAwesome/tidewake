@@ -225,6 +225,8 @@ pub struct UiModel {
     pub pos_next_is_2: bool,
     /// 0..1 survival mining progress. Python draws a ring of 18 dots around the reticle.
     pub mine_prog: f32,
+    /// Seconds left on the selected-item name above the hotbar.
+    pub hotbar_label: f32,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -719,18 +721,30 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                     }
                     if let Some(slot) = model.hotbar.get(k) {
                         if slot.count > 0 && slot.id != 0 {
-                            draw_item(ui, x + 6.0, y + 4.0, size - 12.0, slot.id, slot.count);
+                            let icon = size - 12.0;
+                            let scale = if sel { 1.06 } else { 1.0 };
+                            let s = icon * scale;
+                            draw_item(ui, x + (size - s) * 0.5, y + 4.0 - (s - icon) * 0.5, s, slot.id, slot.count);
                         }
                     }
                     ui.text(1, &format!("{}", k + 1), x + 6.0, y + 16.0, 10.0, [0.3, 0.25, 0.4, 0.7], false);
+                    let hover = Button { x, y, w: size, h: size }.hit(input.cursor[0], input.cursor[1]);
+                    if hover {
+                        if let Some(slot) = model.hotbar.get(k).filter(|s| s.count > 0 && s.id != 0) {
+                            draw_role_tip(ui, input, slot);
+                        }
+                    }
                 }
                 if let Some(slot) = model.hotbar.get(model.selected).filter(|s| s.count > 0) {
-                    let lab = if model.dev {
-                        format!("{}  ·  endless", slot.label)
-                    } else {
-                        slot.label.clone()
-                    };
-                    ui.text(2, &lab, fw * 0.5, hy - 18.0, 14.0, white, true);
+                    let fade = (model.hotbar_label / 0.55).clamp(0.0, 1.0);
+                    if fade > 0.02 {
+                        let lab = if model.dev {
+                            format!("{}  ·  endless", slot.label)
+                        } else {
+                            slot.label.clone()
+                        };
+                        ui.text(2, &lab, fw * 0.5, hy - 18.0, 14.0, [white[0], white[1], white[2], fade], true);
+                    }
                 }
                 let by = from_bottom(fh, 14.0 + size + 46.0, 0.0);
                 if model.dev {
@@ -1121,6 +1135,8 @@ pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, cou
     };
     let cx = x + size * 0.5;
     let cy = y + size * 0.42;
+    ui.round_rect(x + 1.5, y + 2.5, size - 1.0, size - 1.0, 5.0, [0.16, 0.10, 0.12, 0.28]);
+    ui.border(x, y, size, size, 1.0, [0.28, 0.18, 0.14, 0.55]);
     if id > 0 && ((id as usize) < materials::N || (craft::ITEM_LO..=craft::item_hi()).contains(&id)) {
         ui.spots.push(IconSpot { id: id as u32, x, y, w: size, h: size });
     } else if craft::food_of(id) > 0 {
@@ -1136,9 +1152,59 @@ pub(crate) fn draw_item(ui: &mut Writer, x: f32, y: f32, size: f32, id: u16, cou
     if count > 1 {
         let label = format!("{count}");
         let tw = ui.fonts.width(2, &label, 11.0);
-        ui.text_front(2, &label, x + size - tw, y + size - 2.0, 11.0, [0.1, 0.08, 0.16, 0.85], false);
-        ui.text_front(2, &label, x + size - tw - 1.0, y + size - 3.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
+        let bx = x + size - tw - 5.0;
+        let by = y + size - 14.0;
+        ui.rect_front(bx, by, tw + 6.0, 13.0, [0.12, 0.08, 0.14, 0.72]);
+        ui.text_front(2, &label, bx + 3.0, by + 11.0, 11.0, [1.0, 1.0, 1.0, 1.0], false);
     }
+}
+
+pub(crate) fn role_tag(id: u16) -> String {
+    use tidewake_core::craft;
+    use tidewake_core::materials::{self, id as bid};
+    let food = craft::food_of(id);
+    if food > 0 {
+        return format!("Food · +{food} hunger");
+    }
+    if let Some(fuel) = craft::fuel_of(id) {
+        let smelts = (fuel / craft::SMELT_TIME).round().max(1.0) as i32;
+        return format!("Fuel · smelts {smelts}");
+    }
+    if (id as usize) < materials::N {
+        let m = materials::get(id as u8);
+        if m.emit >= 0.45
+            || matches!(
+                id as u8,
+                bid::LANTERN | bid::GLOWSTICK | bid::LUMEN_LAMP | bid::EMBER_LAMP | bid::AETHER_LAMP | bid::VERDIGRIS_LAMP | bid::CRYSTAL | bid::LUMEN_SHARD
+            )
+        {
+            return "Light · wards Gloomlings".into();
+        }
+        if m.kind == materials::KIND_WATER {
+            return "Water · swim and fill".into();
+        }
+        return "Block · place".into();
+    }
+    match craft::kind_of(id).as_str() {
+        "tool" | "hoe" => "Tool · work the land".into(),
+        "rod" => "Tool · fish".into(),
+        "seed" => "Seed · plant".into(),
+        "pail" => "Pail · carry water".into(),
+        _ if craft::name_of(id).to_ascii_lowercase().ends_with("dye") => "Dye · tint a block".into(),
+        _ => "Item · craft".into(),
+    }
+}
+
+pub(crate) fn draw_role_tip(ui: &mut Writer, input: &UiInput, slot: &UiSlot) {
+    let extra = if slot.max_uses > 0 { format!("  ({}/{} uses left)", slot.uses.max(0), slot.max_uses) } else { String::new() };
+    let tag = role_tag(slot.id);
+    let line1 = format!("{}{extra}", slot.label);
+    let tw = ui.fonts.width(2, &line1, 12.0).max(ui.fonts.width(1, &tag, 11.0)) + 16.0;
+    let tx = input.cursor[0] + 14.0;
+    let ty = (input.cursor[1] - 42.0).max(8.0);
+    ui.round_rect(tx, ty, tw, 38.0, 6.0, [0.24, 0.20, 0.34, 0.95]);
+    ui.text(2, &line1, tx + 8.0, ty + 16.0, 12.0, [1.0, 1.0, 1.0, 1.0], false);
+    ui.text(1, &tag, tx + 8.0, ty + 32.0, 11.0, [0.92, 0.86, 0.78, 1.0], false);
 }
 
 fn draw_tide_dial(ui: &mut Writer, model: &UiModel, tide_name: &str) {
@@ -1570,6 +1636,8 @@ fn draw_admin(ui: &mut Writer, model: &UiModel, input: &UiInput, fw: f32, fh: f3
         draw_item(ui, x + 4.0, y + 4.0, size - 8.0, *id, 1);
         if hot {
             ui.text(1, name, area.x, area.y + area.h + 18.0, 12.0, ink, false);
+            let slot = UiSlot::of(*id, name.clone(), 1);
+            draw_role_tip(ui, input, &slot);
         }
     }
     pill(ui, admin_close(panel), "Close", true, input);
