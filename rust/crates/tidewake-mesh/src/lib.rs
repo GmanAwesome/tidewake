@@ -1,7 +1,9 @@
 //! Hex-prism meshes. Near chunks are one prism per cell. Far chunks are one
 //! prism per vertical run, so stacked islands stay separate in the fog.
 
+mod held;
 mod pack;
+pub use held::{held_item_mesh, HeldPose};
 
 use tidewake_core::chunk::Chunk;
 use tidewake_core::config::{CHUNK, LAYER};
@@ -416,13 +418,22 @@ pub fn snapshot_of(
     let mut realm = [0u8; 256];
     let n = realm.len().min(chunk.realm.len());
     realm[..n].copy_from_slice(&chunk.realm[..n]);
-    tidewake_core::stream::PaddedSnapshot {
+    let mut snap = tidewake_core::stream::PaddedSnapshot {
         key: tidewake_core::stream::SectionKey { cq: chunk.cq, cr: chunk.cr, sy, lod: u8::from(lod) },
         blocks,
         realm,
         version,
         edit,
-    }
+        sky_span: [0; 18 * 18],
+    };
+    pack::fill_sky_span(&mut snap, &|lq, y, lr| {
+        if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) && (0..tidewake_core::config::LAYERS).contains(&y) {
+            chunk.get(lq, y, lr)
+        } else {
+            neighbors(lq, y, lr)
+        }
+    });
+    snap
 }
 
 /// Mesh one padded section into packed passes. `opaque.idx` is a keep-flag for
@@ -433,6 +444,12 @@ pub fn material_lut() -> Vec<u8> {
 
 pub fn realm_tints() -> Vec<u8> {
     pack::realm_tints()
+}
+
+/// Record roofs and floors that sit outside this section's 18-layer window.
+/// Remesh snapshots from the game call this after filling `blocks`.
+pub fn stamp_sky_span(snap: &mut tidewake_core::stream::PaddedSnapshot, sample: &dyn Fn(i32, i32, i32) -> u8) {
+    pack::fill_sky_span(snap, sample);
 }
 
 pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {

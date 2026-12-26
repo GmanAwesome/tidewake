@@ -114,12 +114,22 @@ pub struct SectionKey {
 
 /// One section plus a one-cell border: 18×18×18. The worker meshes this, not a cloned column.
 /// `realm` is the column's 16×16 realm map, carried alongside the blocks.
+/// `sky_span` is one byte per padded column: bit 0 opaque roof above the 18-layer
+/// window, bit 1 leaf above that window, bit 2 opaque floor below it. Python
+/// `mesher.py` sees the whole 500-layer column, so a sky-tier island many
+/// sections up still darkens the land beneath it.
 pub struct PaddedSnapshot {
     pub key: SectionKey,
     pub blocks: Box<[u8; 18 * 18 * 18]>,
     pub realm: [u8; 256],
     pub version: u64,
     pub edit: u64,
+    pub sky_span: [u8; 18 * 18],
+}
+
+/// Index into `PaddedSnapshot::sky_span` for padded local `(lx, lz)` in `-1..17`.
+pub fn sky_span_index(lx: i32, lz: i32) -> usize {
+    ((lz + 1) * 18 + (lx + 1)) as usize
 }
 
 #[derive(Clone, Copy, Debug)]

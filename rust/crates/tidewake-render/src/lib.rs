@@ -438,7 +438,7 @@ impl Gpu {
         self.queue.write_buffer(&self.sky_buf, 0, bytemuck::bytes_of(&uni));
     }
 
-    pub(crate) fn write_clouds(&self, vp: [[f32; 4]; 4], cam: [f32; 3], sky: &crate::Atmosphere, lit: &atmo::Light) {
+    pub(crate) fn write_clouds(&self, vp: [[f32; 4]; 4], cam: [f32; 3], sky: &crate::Atmosphere, lit: &atmo::Light, fog_end: f32) {
         let step = 6.0f32;
         let snap_x = cam[0].rem_euclid(step);
         let snap_z = cam[2].rem_euclid(step);
@@ -446,7 +446,7 @@ impl Gpu {
         let uni = CloudUni {
             vp,
             snap: [snap_x, snap_z, sky.time % 10000.0, atmo::CLOUD_WORLD_Y - cam[1]],
-            cam_mod: [(cam[0] - snap_x).rem_euclid(period), (cam[2] - snap_z).rem_euclid(period), 260.0, lit.dusk],
+            cam_mod: [(cam[0] - snap_x).rem_euclid(period), (cam[2] - snap_z).rem_euclid(period), fog_end, lit.dusk],
             sun_col: [lit.sun_col[0], lit.sun_col[1], lit.sun_col[2], 1.0],
             cloud_col: [sky.cloud_top[0], sky.cloud_top[1], sky.cloud_top[2], 1.0],
             deep_col: [sky.cloud_deep[0], sky.cloud_deep[1], sky.cloud_deep[2], 1.0],
@@ -588,7 +588,7 @@ impl Gpu {
         front: &[UiVert],
     ) -> Result<(), String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, none, none, none, ui, front, false, false).map(|_| ())
+        self.render_inner(clear, draws, &[], none, none, none, ui, front, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -600,13 +600,14 @@ impl Gpu {
         front: &[UiVert],
     ) -> Result<Vec<u8>, String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, &[], none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
         &mut self,
         clear: wgpu::Color,
         entities: impl IntoIterator<Item = &'a GpuMesh>,
+        held: &[&'a GpuMesh],
         opaque: &[PackedDraw<'a>],
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
@@ -615,13 +616,14 @@ impl Gpu {
         clouds: bool,
         readback: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.render_inner(clear, entities, opaque, cutout, trans, ui, front, readback, clouds)
+        self.render_inner(clear, entities, held, opaque, cutout, trans, ui, front, readback, clouds)
     }
 
     fn render_inner<'a>(
         &mut self,
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
+        held: &[&'a GpuMesh],
         opaque: &[PackedDraw<'a>],
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
@@ -758,6 +760,33 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pack.trans);
             draw_packed(&mut pass, &self.pack_bind, self.sect_align, trans);
+        }
+        if held.iter().any(|m| m.n_idx > 0) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("held-item"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            for mesh in held {
+                if mesh.n_idx == 0 {
+                    continue;
+                }
+                pass.set_bind_group(0, &mesh.bind, &[]);
+                pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.n_idx, 0, 0..1);
+            }
         }
         if !ui.is_empty() {
             use wgpu::util::DeviceExt;
@@ -1554,6 +1583,7 @@ struct U {
     sun_dir: vec4<f32>,
     amb_top: vec4<f32>,
     amb_bot: vec4<f32>,
+    cam: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -1579,6 +1609,10 @@ fn vs(i: Vin) -> Vout {
     let p = i.pos + u.offset.xyz;
     var o: Vout;
     o.clip = u.vp * vec4<f32>(p, 1.0);
+    // Python CHUNK_VS u_hand: squash depth so the held item stays in front of the world.
+    if (u.cam.w > 0.5) {
+        o.clip.z = o.clip.z * 0.02;
+    }
     let n = normalize(i.nrm);
     let sun = normalize(u.sun_dir.xyz);
     let diff = max(dot(n, sun), 0.0);
@@ -1598,7 +1632,11 @@ fn vs(i: Vin) -> Vout {
 }
 
 fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    let f = smoothstep(u.offset.w, u.fog.w, length(pos));
+    // Python shaders.fogged, with a later start when the camera is high so a
+    // ledge vista keeps island contrast. Fog still reaches 1 at fog_end.
+    let high = smoothstep(24.0, 72.0, -u.cloud.w);
+    let start = mix(u.offset.w, u.fog.w * 0.58, high);
+    let f = smoothstep(start, u.fog.w, length(pos));
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     let lifted = mix(c, u.cloud.rgb, h * 0.85);
     return mix(lifted, u.fog.xyz, f);
