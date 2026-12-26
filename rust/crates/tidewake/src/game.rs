@@ -1647,6 +1647,7 @@ impl Game {
             raining: self.raining,
             dusk_critters: self.prefs.dusk_critters,
             pos_next_is_2: self.pos1.is_some() && self.pos2.is_none(),
+            mine_prog: self.mining.map(|(_, p)| p).unwrap_or(0.0),
         }
     }
 
@@ -2146,7 +2147,7 @@ impl Game {
         let q0 = key.0 as i64 * CHUNK as i64;
         let r0 = key.1 as i64 * CHUNK as i64;
         let (ox, oz) = center(q0, r0);
-        let offset = [ox as f32, 0.0, oz as f32];
+        let offset = tidewake_mesh::snap_section_origin(ox, 0.0, oz);
         for (sy, data) in parts {
             let empty = data.packed_opaque.idx.is_empty()
                 && data.packed_cutout.idx.is_empty()

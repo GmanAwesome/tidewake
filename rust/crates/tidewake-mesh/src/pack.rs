@@ -17,7 +17,9 @@ struct Mesh {
     cutout: PackedMesh,
     trans: PackedMesh,
     lights: Vec<PointLight>,
-    origin_y: f32,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
 }
 
 pub fn build(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
@@ -39,23 +41,23 @@ pub fn build(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshDat
         cutout: PackedMesh::empty(),
         trans: PackedMesh::empty(),
         lights: Vec::new(),
-        origin_y: y_base as f32 * LAYER_F,
+        origin_x: ox,
+        origin_y: y_base as f64 * LAYER,
+        origin_z: oz,
     };
     for lq in 0..CHUNK {
         for lr in 0..CHUNK {
             let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
-            let dx = (cx - ox) as f32;
-            let dz = (cz - oz) as f32;
             let realm = realm_of(snap, lq, lr);
             if lod {
-                lod_column(&mut mesh, &at, &sky, &torch, &corners, lq, lr, dx, dz, y_base, realm);
+                lod_column(&mut mesh, &at, &sky, &torch, &corners, lq, lr, cx, cz, y_base, realm);
             } else {
                 for ly in 0..16 {
                     let bid = at(lq, ly, lr);
                     if bid == 0 {
                         continue;
                     }
-                    cell(&mut mesh, &at, &sky, &torch, &corners, lq, ly, lr, dx, dz, y_base, realm, bid);
+                    cell(&mut mesh, &at, &sky, &torch, &corners, lq, ly, lr, cx, cz, y_base, realm, bid);
                 }
             }
         }
@@ -90,8 +92,8 @@ fn cell(
     lq: i32,
     ly: i32,
     lr: i32,
-    dx: f32,
-    dz: f32,
+    cx: f64,
+    cz: f64,
     y_base: i32,
     realm: u8,
     bid: u8,
@@ -102,13 +104,14 @@ fn cell(
     let sway = sway_of(bid);
     let emit = emit_byte(bid);
     if let Some((rgb, rad)) = light_of(bid) {
+        let local = local_from_world(mesh, cx, (yb + LAYER_F * 0.55) as f64, cz);
         mesh.lights.push(PointLight {
-            pos_rad: [dx, (yb + LAYER_F * 0.55) - mesh.origin_y, dz, rad],
+            pos_rad: [local[0], local[1], local[2], rad],
             rgb_emit: [rgb[0], rgb[1], rgb[2], 1.0],
         });
     }
     if mat.kind == materials::KIND_DECO {
-        deco_prisms(mesh, dx, dz, yb, bid, bits, sway, sample(sky, lq, ly, lr), emit, corners);
+        deco_prisms(mesh, cx, cz, yb, bid, bits, sway, sample(sky, lq, ly, lr), emit, corners);
         return;
     }
     let pass = if is_leaf(bid) {
@@ -129,12 +132,12 @@ fn cell(
         let (e, s) = face_light(emit, sky, torch, lq, ly + 1, lr);
         // Python water prisms pass ao=None, so pool tops stay even across chunk borders.
         let ao = if mat.kind == KIND_WATER { [0; 6] } else { top_ao(at, lq, ly, lr) };
-        cap(mesh, pass, corners, dx, dz, yt, true, bits, ao, s, e, sway);
+        cap(mesh, pass, corners, cx, cz, yt, true, bits, ao, s, e, sway);
     }
     if show_cap(bid, below, false) {
         let (e, s) = face_light(emit, sky, torch, lq, ly - 1, lr);
         let ao = if mat.kind == KIND_WATER { [0; 6] } else { [2; 6] };
-        cap(mesh, pass, corners, dx, dz, yb, false, bits, ao, s, e, sway);
+        cap(mesh, pass, corners, cx, cz, yb, false, bits, ao, s, e, sway);
     }
     for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
         let nid = at(lq + dq, ly, lr + dr);
@@ -142,7 +145,7 @@ fn cell(
             continue;
         }
         let (e, s) = face_light(emit, sky, torch, lq + dq, ly, lr + dr);
-        side(mesh, pass, corners, dx, dz, yb, yt, d, bits, s, e, sway);
+        side(mesh, pass, corners, cx, cz, yb, yt, d, bits, s, e, sway);
     }
 }
 
@@ -154,8 +157,8 @@ fn lod_column(
     corners: &[(f64, f64); 6],
     lq: i32,
     lr: i32,
-    dx: f32,
-    dz: f32,
+    cx: f64,
+    cz: f64,
     y_base: i32,
     realm: u8,
 ) {
@@ -185,11 +188,11 @@ fn lod_column(
         let below = at(lq, y0 - 1, lr);
         if !lod_covers(above, class) {
             let (e, s) = face_light(0, sky, torch, lq, y1 + 1, lr);
-            cap(mesh, pass, corners, dx, dz, yt, true, bits, [0; 6], s, e, sway);
+            cap(mesh, pass, corners, cx, cz, yt, true, bits, [0; 6], s, e, sway);
         }
         if !lod_covers(below, class) {
             let (e, s) = face_light(0, sky, torch, lq, y0 - 1, lr);
-            cap(mesh, pass, corners, dx, dz, yb, false, bits, [2; 6], s, e, sway);
+            cap(mesh, pass, corners, cx, cz, yb, false, bits, [2; 6], s, e, sway);
         }
         for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
             let mut run: Option<i32> = None;
@@ -199,7 +202,7 @@ fn lod_column(
                 if blocked {
                     if let Some(s0) = run.take() {
                         let (e, sk) = face_light(0, sky, torch, lq + dq, y, lr + dr);
-                        side(mesh, pass, corners, dx, dz, (y_base + s0) as f32 * LAYER_F, (y_base + y) as f32 * LAYER_F, d, bits, sk, e, sway);
+                        side(mesh, pass, corners, cx, cz, (y_base + s0) as f32 * LAYER_F, (y_base + y) as f32 * LAYER_F, d, bits, sk, e, sway);
                     }
                 } else if run.is_none() {
                     run = Some(y);
@@ -207,7 +210,14 @@ fn lod_column(
             }
             if let Some(s0) = run {
                 let (e, sk) = face_light(0, sky, torch, lq + dq, y1, lr + dr);
-                side(mesh, pass, corners, dx, dz, (y_base + s0) as f32 * LAYER_F, (y_base + y1 + 1) as f32 * LAYER_F, d, bits, sk, e, sway);
+                // Water tops sit at 0.82 of a layer. Keep LOD sides on that same
+                // plane so a far pool does not grow a lip along the chunk rim.
+                let y_top = if class == 2 && !is_water(at(lq, y1 + 1, lr)) {
+                    (y_base + y1) as f32 * LAYER_F + 0.82 * LAYER_F
+                } else {
+                    (y_base + y1 + 1) as f32 * LAYER_F
+                };
+                side(mesh, pass, corners, cx, cz, (y_base + s0) as f32 * LAYER_F, y_top, d, bits, sk, e, sway);
             }
         }
     }
@@ -257,14 +267,31 @@ fn buf<'a>(mesh: &'a mut Mesh, pass: Pass) -> &'a mut PackedMesh {
     }
 }
 
-fn push(mesh: &mut Mesh, pass: Pass, pos: [f32; 3], nidx: u8, ao: u8, sky: u8, emit: u8, uv: u8, sway: u8, mat: u16) {
+fn snapped_origin(mesh: &Mesh) -> [i32; 3] {
+    [
+        super::pack_coord(mesh.origin_x),
+        super::pack_coord(mesh.origin_y),
+        super::pack_coord(mesh.origin_z),
+    ]
+}
+
+fn local_from_world(mesh: &Mesh, x: f64, y: f64, z: f64) -> [f32; 3] {
+    let o = snapped_origin(mesh);
     let s = PACK_SCALE;
-    let origin_y = mesh.origin_y;
+    [
+        (super::pack_coord(x) - o[0]) as f32 / s,
+        (super::pack_coord(y) - o[1]) as f32 / s,
+        (super::pack_coord(z) - o[2]) as f32 / s,
+    ]
+}
+
+fn push(mesh: &mut Mesh, pass: Pass, pos: [f64; 3], nidx: u8, ao: u8, sky: u8, emit: u8, uv: u8, sway: u8, mat: u16) {
+    let o = snapped_origin(mesh);
     buf(mesh, pass).verts.push(PackVert {
         pos: [
-            (pos[0] * s).round() as i16,
-            ((pos[1] - origin_y) * s).round() as i16,
-            (pos[2] * s).round() as i16,
+            (super::pack_coord(pos[0]) - o[0]) as i16,
+            (super::pack_coord(pos[1]) - o[1]) as i16,
+            (super::pack_coord(pos[2]) - o[2]) as i16,
         ],
         normal_idx: nidx,
         ao,
@@ -277,12 +304,12 @@ fn push(mesh: &mut Mesh, pass: Pass, pos: [f32; 3], nidx: u8, ao: u8, sky: u8, e
     });
 }
 
-fn cap(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32, y: f32, up: bool, mat: u16, ao: [u8; 6], sky: u8, emit: u8, sway: u8) {
+fn cap(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], cx: f64, cz: f64, y: f32, up: bool, mat: u16, ao: [u8; 6], sky: u8, emit: u8, sway: u8) {
     let nidx = if up { 6 } else { 7 };
     let order = if up { [0usize, 5, 4, 3, 2, 1] } else { [0, 1, 2, 3, 4, 5] };
     let b = buf(mesh, pass).verts.len() as u32;
     for i in order {
-        let p = [dx + corners[i].0 as f32, y, dz + corners[i].1 as f32];
+        let p = [cx + corners[i].0, y as f64, cz + corners[i].1];
         push(mesh, pass, p, nidx, ao[i], sky, emit, i as u8, sway, mat);
     }
     let dst = buf(mesh, pass);
@@ -291,13 +318,13 @@ fn cap(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32,
     }
 }
 
-fn side(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32, yb: f32, yt: f32, d: usize, mat: u16, sky: u8, emit: u8, sway: u8) {
+fn side(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], cx: f64, cz: f64, yb: f32, yt: f32, d: usize, mat: u16, sky: u8, emit: u8, sway: u8) {
     let i0 = (d + 5) % 6;
     let i1 = d;
-    let a = [dx + corners[i0].0 as f32, yb, dz + corners[i0].1 as f32];
-    let e = [dx + corners[i0].0 as f32, yt, dz + corners[i0].1 as f32];
-    let c = [dx + corners[i1].0 as f32, yt, dz + corners[i1].1 as f32];
-    let b = [dx + corners[i1].0 as f32, yb, dz + corners[i1].1 as f32];
+    let a = [cx + corners[i0].0, yb as f64, cz + corners[i0].1];
+    let e = [cx + corners[i0].0, yt as f64, cz + corners[i0].1];
+    let c = [cx + corners[i1].0, yt as f64, cz + corners[i1].1];
+    let b = [cx + corners[i1].0, yb as f64, cz + corners[i1].1];
     let base = buf(mesh, pass).verts.len() as u32;
     for (p, uv) in [(a, 0u8), (e, 1), (c, 2), (b, 3)] {
         push(mesh, pass, p, d as u8, 0, sky, emit, uv, sway, mat);
@@ -305,7 +332,7 @@ fn side(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32
     buf(mesh, pass).idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-fn deco_prisms(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, bid: u8, mat: u16, sway: u8, sky: u8, emit: u8, corners: &[(f64, f64); 6]) {
+fn deco_prisms(mesh: &mut Mesh, cx: f64, cz: f64, yb: f32, bid: u8, mat: u16, sway: u8, sky: u8, emit: u8, corners: &[(f64, f64); 6]) {
     let parts = parts_of(bid);
     // Python draws these little prisms with the opaque chunk mesh, not crossed quads.
     let pass = Pass::Opaque;
@@ -318,10 +345,10 @@ fn deco_prisms(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, bid: u8, mat: u16, sw
         }
         let part_emit = if *top == 2 { emit.max(4) } else { emit };
         let start = mesh.opaque.verts.len();
-        cap(mesh, pass, &scaled, dx, dz, y1, true, mat, [0; 6], sky, part_emit, sway);
-        cap(mesh, pass, &scaled, dx, dz, y0, false, mat, [1; 6], sky, part_emit, sway);
+        cap(mesh, pass, &scaled, cx, cz, y1, true, mat, [0; 6], sky, part_emit, sway);
+        cap(mesh, pass, &scaled, cx, cz, y0, false, mat, [1; 6], sky, part_emit, sway);
         for d in 0..6 {
-            side(mesh, pass, &scaled, dx, dz, y0, y1, d, mat, sky, part_emit, sway);
+            side(mesh, pass, &scaled, cx, cz, y0, y1, d, mat, sky, part_emit, sway);
         }
         // `top == 2` is Python's gold flower core. The packed shader reads this flag.
         if *top == 2 {
@@ -943,6 +970,147 @@ mod tests {
         let lamp = build(&snap(&[((4, 2, 4), id::LANTERN)]), false);
         assert_eq!(lamp.lights.len(), 1);
         assert!((lamp.lights[0].pos_rad[3] - 11.0).abs() < 1e-3);
+    }
+
+    fn fill_fen_pool(chunk: &mut tidewake_core::chunk::Chunk) {
+        for lr in 0..CHUNK {
+            for lq in 0..CHUNK {
+                chunk.set(lq, 5, lr, id::TURF);
+                chunk.set(lq, 6, lr, id::WATER);
+            }
+        }
+    }
+
+    fn lookup_chunk(home: &tidewake_core::chunk::Chunk, other: &tidewake_core::chunk::Chunk, lq: i32, y: i32, lr: i32) -> u8 {
+        if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) {
+            return home.get(lq, y, lr);
+        }
+        let q = home.cq as i64 * CHUNK as i64 + lq as i64;
+        let r = home.cr as i64 * CHUNK as i64 + lr as i64;
+        let cq = q.div_euclid(CHUNK as i64) as i32;
+        let cr = r.div_euclid(CHUNK as i64) as i32;
+        if cq == other.cq && cr == other.cr {
+            other.get(q.rem_euclid(CHUNK as i64) as i32, y, r.rem_euclid(CHUNK as i64) as i32)
+        } else {
+            0
+        }
+    }
+
+    fn mesh_pool_chunk(home: &tidewake_core::chunk::Chunk, other: &tidewake_core::chunk::Chunk) -> crate::MeshData {
+        let neighbors = |lq, y, lr| lookup_chunk(home, other, lq, y, lr);
+        let snap = crate::snapshot_of(home, &neighbors, 0, false, 0, 0);
+        crate::mesh_snapshot(&snap, false)
+    }
+
+    fn world_of(cq: i32, cr: i32, v: &crate::PackVert) -> [f32; 3] {
+        let (ox, oz) = center(cq as i64 * CHUNK as i64, cr as i64 * CHUNK as i64);
+        let origin = crate::snap_section_origin(ox, 0.0, oz);
+        [
+            origin[0] + v.pos[0] as f32 / PACK_SCALE,
+            origin[1] + v.pos[1] as f32 / PACK_SCALE,
+            origin[2] + v.pos[2] as f32 / PACK_SCALE,
+        ]
+    }
+
+    fn assert_joined_fen_pool(cq: i32, cr: i32, nq: i32, nr: i32) {
+        let mut home = tidewake_core::chunk::Chunk::blank(cq, cr);
+        let mut other = tidewake_core::chunk::Chunk::blank(nq, nr);
+        fill_fen_pool(&mut home);
+        fill_fen_pool(&mut other);
+        let a = mesh_pool_chunk(&home, &other);
+        let b = mesh_pool_chunk(&other, &home);
+
+        let mut world_cells = std::collections::HashMap::new();
+        for chunk in [&home, &other] {
+            for lr in 0..CHUNK {
+                for lq in 0..CHUNK {
+                    let q = chunk.cq as i64 * CHUNK as i64 + lq as i64;
+                    let r = chunk.cr as i64 * CHUNK as i64 + lr as i64;
+                    world_cells.insert((q, r), chunk.get(lq, 6, lr));
+                }
+            }
+        }
+        let internal_sides = |cq: i32, cr: i32, data: &crate::MeshData| {
+            let mut n = 0;
+            let verts = &data.packed_translucent.verts;
+            let mut i = 0;
+            while i < verts.len() {
+                if verts[i].normal_idx >= 6 {
+                    i += 1;
+                    continue;
+                }
+                if i + 3 >= verts.len() {
+                    break;
+                }
+                let face = &verts[i..i + 4];
+                i += 4;
+                let mut mx = 0.0;
+                let mut mz = 0.0;
+                for v in face {
+                    let w = world_of(cq, cr, v);
+                    mx += w[0];
+                    mz += w[2];
+                }
+                mx /= 4.0;
+                mz /= 4.0;
+                let (q, r) = tidewake_core::hex::cell_at(mx as f64, mz as f64);
+                let dir = face[0].normal_idx as usize;
+                let (dq, dr) = hex::DIRS[dir];
+                let here = world_cells.get(&(q, r)).copied().unwrap_or(0);
+                let next = world_cells.get(&(q + dq as i64, r + dr as i64)).copied().unwrap_or(0);
+                if here == id::WATER && next == id::WATER {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(internal_sides(cq, cr, &a), 0, "chunk ({cq},{cr}) kept an internal water side");
+        assert_eq!(internal_sides(nq, nr, &b), 0, "chunk ({nq},{nr}) kept an internal water side");
+
+        let tops = |cq: i32, cr: i32, data: &crate::MeshData| {
+            data.packed_translucent
+                .verts
+                .iter()
+                .filter(|v| v.normal_idx == 6)
+                .map(|v| (world_of(cq, cr, v), v.sky, v.ao, v.emit, v.uv_corner))
+                .collect::<Vec<_>>()
+        };
+        let tops_a = tops(cq, cr, &a);
+        let tops_b = tops(nq, nr, &b);
+        let mut shared = 0;
+        for (pa, sky_a, ao_a, emit_a, _) in &tops_a {
+            if let Some((_, sky_b, ao_b, emit_b, _)) = tops_b.iter().find(|(pb, _, _, _, _)| pb == pa) {
+                shared += 1;
+                assert_eq!(sky_a, sky_b, "shared water vertex sky");
+                assert_eq!(ao_a, ao_b, "shared water vertex ao");
+                assert_eq!(emit_a, emit_b, "shared water vertex emit");
+            }
+        }
+        assert!(shared >= 2, "fen-pool chunks ({cq},{cr})-({nq},{nr}) share too few top verts: {shared}");
+        for (pa, _, _, _, _) in &tops_a {
+            let nearest = tops_b
+                .iter()
+                .map(|(pb, _, _, _, _)| {
+                    let dx = pa[0] - pb[0];
+                    let dy = pa[1] - pb[1];
+                    let dz = pa[2] - pb[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .fold(f32::MAX, f32::min);
+            if nearest < 0.05 {
+                assert_eq!(nearest, 0.0, "shared water corner left a gap of {nearest}");
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_fen_pool_chunks_share_water_corners_with_no_gap() {
+        assert_joined_fen_pool(0, 0, 1, 0);
+        assert_joined_fen_pool(0, 0, 0, 1);
+        assert_joined_fen_pool(0, 0, 1, -1);
+        assert_joined_fen_pool(-1, 0, 0, 0);
+        assert_joined_fen_pool(-2, -3, -1, -3);
+        assert_joined_fen_pool(-1, -1, -1, 0);
     }
 
     #[test]

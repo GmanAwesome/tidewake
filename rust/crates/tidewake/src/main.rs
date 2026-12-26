@@ -128,10 +128,13 @@ impl ApplicationHandler for App {
                     }
                     if game.screen == Screen::Play {
                         if !game.grabbed && state == ElementState::Pressed {
-                            let _ = window.set_cursor_grab(CursorGrabMode::Locked);
-                            window.set_cursor_visible(false);
-                            game.grabbed = true;
-                        } else if button == MouseButton::Left {
+                            game.grabbed = grab_play_cursor(&window);
+                        }
+                        // A click that locks the cursor still starts mining or placing.
+                        // Python 1.4.6 captures on entering the sky, so hold-to-mine
+                        // is already live; eating that first press made survival
+                        // mining look broken, especially when Windows refuses Locked.
+                        if button == MouseButton::Left {
                             game.keys.mine = state == ElementState::Pressed;
                         } else if button == MouseButton::Right && state == ElementState::Pressed {
                             game.keys.place = true;
@@ -311,6 +314,11 @@ impl ApplicationHandler for App {
                     if let Some(game) = self.game.as_mut() {
                         game.grabbed = false;
                         game.wants_cursor = false;
+                    }
+                } else if let Some(game) = self.game.as_mut() {
+                    // Python `set_screen(None)` captures as soon as the sky is walkable.
+                    if game.screen == Screen::Play && !game.grabbed && game.command.is_none() {
+                        game.grabbed = grab_play_cursor(&window);
                     }
                 }
                 let vsync = self.game.as_ref().map(|g| g.prefs.vsync);
@@ -570,6 +578,17 @@ const FRAME_SPIN: std::time::Duration = std::time::Duration::from_micros(1500);
 
 /// How long to wait before the next redraw. Menus stay at 60 when VSync and the limit are both off.
 /// `None` means uncapped: VSync (when on) paces the present, and the loop polls.
+/// Lock the cursor for play. Windows often rejects `Locked`; `Confined` still
+/// keeps look and hold-to-mine working.
+fn grab_play_cursor(window: &Window) -> bool {
+    let grabbed = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+        || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+    if grabbed {
+        window.set_cursor_visible(false);
+    }
+    grabbed
+}
+
 fn frame_pace(game: &Game) -> Option<std::time::Duration> {
     let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.screen.is_world() {
         60
