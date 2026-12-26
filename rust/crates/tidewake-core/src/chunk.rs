@@ -509,6 +509,11 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
 
     decorate_v2(gen, &mut chunk, &cols, &bottom, q0, r0, side);
 
+    // Python `generate` plants trees after caves. Carving first keeps cave
+    // `top` on the terrain, so a later trunk is never eaten into a floating canopy.
+    place_ores(gen, &mut chunk, q0, r0);
+    carve_caves(gen, &mut chunk, q0, r0);
+
     // Trees may be rooted in the padded margin and spill into this chunk.
     // Nothing grows within 14 axial steps of a spire (`abs dq+dr+d(q+r) < 14`).
     let spires = chunk_spires(gen, cq, cr);
@@ -542,8 +547,6 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
         }
     }
 
-    place_ores(gen, &mut chunk, q0, r0);
-    carve_caves(gen, &mut chunk, q0, r0);
     stamp_spires(gen, &mut chunk);
     tiers::stamp(gen, cq, cr, &mut chunk);
     crate::trees::stamp(gen, &mut chunk);
@@ -1504,6 +1507,199 @@ mod tests {
         assert!((s.yaw.to_degrees() - -64.12781030451268).abs() < 0.05, "yaw {}", s.yaw.to_degrees());
         assert!((s.pitch.to_degrees() - 4.0).abs() < 1e-4);
         assert!((crate::config::LAYER - 0.85).abs() < 1e-12);
+    }
+
+    #[test]
+    fn several_seeds_match_python_v6_find_spawn() {
+        // Recorded from `session.find_spawn(Generator(seed, GS.normalize({}, new=True)))`.
+        let cases = [
+            (1, -421, 203, 132, 15),
+            (2, 85, -54, 139, 17),
+            (3, -314, 133, 102, 6),
+            (7, 341, -247, 98, 17),
+            (8, -302, -327, 166, 6),
+            (11, -353, 129, 86, 3),
+            (42, 27, 30, 101, 11),
+            (99, 265, 70, 125, 3),
+            (123, 28, 295, 102, 10),
+        ];
+        for (seed, q, r, top, realm) in cases {
+            let g = Generator::new(seed, Settings::default());
+            let s = find_spawn(&g);
+            assert_eq!((s.q, s.r, s.top, s.realm), (q, r, top, realm), "seed {seed} spawn {:?}", (s.q, s.r, s.top, s.realm));
+            assert!((s.y - ((top as f64 + 1.0) * crate::config::LAYER + 0.001)).abs() < 1e-9);
+        }
+    }
+
+    fn is_wood(id: u8) -> bool {
+        matches!(id, id::HEARTWOOD | id::CEDAR_HEARTWOOD | id::PALE_HEARTWOOD | id::DARK_HEARTWOOD)
+    }
+
+    fn is_leaf(id: u8) -> bool {
+        matches!(
+            id,
+            id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY | id::VIOLET_CANOPY | id::GOLDEN_CANOPY
+        )
+    }
+
+    fn assert_trunks_intact(chunk: &Chunk) {
+        let mut trunks = 0;
+        for lq in 0..CHUNK {
+            for lr in 0..CHUNK {
+                let mut y = 1;
+                while y < LAYERS {
+                    if !is_wood(chunk.get(lq, y, lr)) {
+                        y += 1;
+                        continue;
+                    }
+                    let lo = y;
+                    while y < LAYERS && is_wood(chunk.get(lq, y, lr)) {
+                        y += 1;
+                    }
+                    let hi = y - 1;
+                    if hi - lo < 2 {
+                        continue;
+                    }
+                    trunks += 1;
+                    let below = chunk.get(lq, lo - 1, lr);
+                    if lo > 1 {
+                        assert!(below != 0, "trunk at {},{} {lq},{lr} y={lo} is floating", chunk.cq, chunk.cr);
+                    }
+                }
+            }
+        }
+        assert!(trunks > 0, "chunk {},{} grew no trunks", chunk.cq, chunk.cr);
+
+        let mut seen = vec![false; (CHUNK * LAYERS * CHUNK) as usize];
+        let idx = |lq: i32, y: i32, lr: i32| ((lq * LAYERS + y) * CHUNK + lr) as usize;
+        for lq in 0..CHUNK {
+            for lr in 0..CHUNK {
+                for y in 1..LAYERS {
+                    if !is_leaf(chunk.get(lq, y, lr)) || seen[idx(lq, y, lr)] {
+                        continue;
+                    }
+                    let mut stack = vec![(lq, y, lr)];
+                    seen[idx(lq, y, lr)] = true;
+                    let mut wood = 0;
+                    let mut leaves = 0;
+                    let mut touches_edge = lq == 0 || lr == 0 || lq == CHUNK - 1 || lr == CHUNK - 1;
+                    while let Some((q, yy, r)) = stack.pop() {
+                        let id = chunk.get(q, yy, r);
+                        if is_wood(id) {
+                            wood += 1;
+                        } else if is_leaf(id) {
+                            leaves += 1;
+                        } else {
+                            continue;
+                        }
+                        if q == 0 || r == 0 || q == CHUNK - 1 || r == CHUNK - 1 {
+                            touches_edge = true;
+                        }
+                        for (dq, dy, dr) in [
+                            (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (1, 0, -1), (-1, 0, 1),
+                            (0, 1, 0), (0, -1, 0),
+                        ] {
+                            let nq = q + dq;
+                            let ny = yy + dy;
+                            let nr = r + dr;
+                            if !(0..CHUNK).contains(&nq) || !(0..CHUNK).contains(&nr) || !(1..LAYERS).contains(&ny) {
+                                continue;
+                            }
+                            let nid = chunk.get(nq, ny, nr);
+                            if (is_wood(nid) || is_leaf(nid)) && !seen[idx(nq, ny, nr)] {
+                                seen[idx(nq, ny, nr)] = true;
+                                stack.push((nq, ny, nr));
+                            }
+                        }
+                    }
+                    if leaves > 0 && wood == 0 && !touches_edge {
+                        panic!("floating canopy with no trunk in chunk {},{} near {lq},{y},{lr}", chunk.cq, chunk.cr);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_tree_trunks_stay_solid_across_chunk_edges_and_sky_tiers() {
+        let g = Generator::new(7, Settings::default());
+        let mut checked = 0;
+        for cq in -2..=2 {
+            for cr in -2..=2 {
+                let chunk = generate(&g, cq, cr);
+                let mut has_tree = false;
+                'scan: for lq in 0..CHUNK {
+                    for lr in 0..CHUNK {
+                        for y in 1..LAYERS {
+                            if is_wood(chunk.get(lq, y, lr)) {
+                                has_tree = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if has_tree {
+                    assert_trunks_intact(&chunk);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 3, "expected wooded chunks around seed 7, checked {checked}");
+
+        let mut found_edge = false;
+        for gi in -8..8 {
+            for gj in -8..8 {
+                let Some(tree) = crate::trees::tree_at(&g, gi, gj) else { continue };
+                let cq = tree.q.div_euclid(CHUNK as i64) as i32;
+                let cr = tree.r.div_euclid(CHUNK as i64) as i32;
+                let lq = tree.q.rem_euclid(CHUNK as i64);
+                if lq != 0 && lq != (CHUNK as i64 - 1) {
+                    continue;
+                }
+                let a = generate(&g, cq, cr);
+                let b = generate(&g, cq + if lq == 0 { -1 } else { 1 }, cr);
+                assert_trunks_intact(&a);
+                let mut neighbor_wood = false;
+                for lq2 in 0..CHUNK {
+                    for lr2 in 0..CHUNK {
+                        for y in 1..LAYERS {
+                            if is_wood(b.get(lq2, y, lr2)) {
+                                neighbor_wood = true;
+                            }
+                        }
+                    }
+                }
+                assert!(neighbor_wood, "huge tree at {},{} lost wood across the chunk edge", tree.q, tree.r);
+                found_edge = true;
+                break;
+            }
+            if found_edge {
+                break;
+            }
+        }
+        assert!(found_edge, "no huge tree sat on a chunk edge for seed 7");
+
+        let mut sky_checked = 0;
+        for cq in -4..=4 {
+            for cr in -4..=4 {
+                let chunk = generate(&g, cq, cr);
+                let mut sky_wood = false;
+                for lq in 0..CHUNK {
+                    for lr in 0..CHUNK {
+                        for y in 180..LAYERS {
+                            if is_wood(chunk.get(lq, y, lr)) {
+                                sky_wood = true;
+                            }
+                        }
+                    }
+                }
+                if sky_wood {
+                    assert_trunks_intact(&chunk);
+                    sky_checked += 1;
+                }
+            }
+        }
+        assert!(sky_checked >= 1, "no sky-tier trunks found for seed 7");
     }
 
     #[test]

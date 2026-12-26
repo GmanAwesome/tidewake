@@ -211,8 +211,9 @@ fn lod_column(
 }
 
 /// 0 skip, 1 leaf, 2 water, 3 glass, 4 solid terrain.
+/// Wood is solid terrain here so far trees keep a visible trunk under the canopy.
 fn lod_class(bid: u8) -> u8 {
-    if bid == 0 || is_wood(bid) || materials::get(bid).kind == materials::KIND_DECO {
+    if bid == 0 || materials::get(bid).kind == materials::KIND_DECO {
         0
     } else if is_leaf(bid) {
         1
@@ -220,26 +221,26 @@ fn lod_class(bid: u8) -> u8 {
         2
     } else if materials::get(bid).kind == KIND_GLASS {
         3
-    } else if materials::get(bid).kind == KIND_FULL || materials::get(bid).kind == KIND_SLAB {
+    } else if is_wood(bid) || materials::get(bid).kind == KIND_FULL || materials::get(bid).kind == KIND_SLAB {
         4
     } else {
         0
     }
 }
 
-/// Wood and leaves do not count as covers, so a trunk does not punch a hole in
-/// the ground and does not become a far pillar.
+/// Leaves still do not hide terrain. Wood covers wood so a far trunk stays a
+/// single prism instead of a stack of internal faces.
 fn lod_covers(bid: u8, class: u8) -> bool {
     if class == 2 {
-        return is_water(bid) || (occludes(bid) && !is_wood(bid) && !is_leaf(bid));
+        return is_water(bid) || (occludes(bid) && !is_leaf(bid));
     }
     if class == 3 {
-        return materials::get(bid).kind == KIND_GLASS || (occludes(bid) && !is_wood(bid) && !is_leaf(bid));
+        return materials::get(bid).kind == KIND_GLASS || (occludes(bid) && !is_leaf(bid));
     }
     if class == 1 {
-        return is_leaf(bid) || (occludes(bid) && !is_wood(bid));
+        return is_leaf(bid) || occludes(bid) || is_wood(bid);
     }
-    occludes(bid) && !is_wood(bid) && !is_leaf(bid)
+    (occludes(bid) || is_wood(bid)) && !is_leaf(bid)
 }
 
 #[derive(Clone, Copy)]
@@ -762,9 +763,28 @@ mod tests {
     }
 
     #[test]
-    fn lod_skips_wood_pillars_and_keeps_the_island_bottom() {
+    fn lod_draws_trunks_under_canopy_and_keeps_the_island_bottom() {
         let wood = build(&snap(&[((0, 4, 0), id::HEARTWOOD), ((0, 5, 0), id::HEARTWOOD)]), true);
-        assert!(wood.packed_opaque.idx.is_empty(), "trunks are not far pillars");
+        assert!(!wood.packed_opaque.idx.is_empty(), "far trunks stay visible under the canopy");
+        let tree = build(
+            &snap(&[
+                ((2, 3, 2), id::HEARTWOOD),
+                ((2, 4, 2), id::HEARTWOOD),
+                ((2, 5, 2), id::CANOPY),
+            ]),
+            true,
+        );
+        assert!(!tree.packed_opaque.idx.is_empty(), "LOD tree lost its trunk");
+        assert!(!tree.packed_cutout.idx.is_empty(), "LOD tree lost its canopy");
+        let near = build(
+            &snap(&[
+                ((2, 3, 2), id::HEARTWOOD),
+                ((2, 4, 2), id::HEARTWOOD),
+                ((2, 5, 2), id::CANOPY),
+            ]),
+            false,
+        );
+        assert!(!near.packed_opaque.idx.is_empty(), "near mesh lost the trunk");
         let island = build(&snap(&[((1, 2, 1), id::STONE), ((1, 3, 1), id::TURF)]), true);
         assert!(island.packed_opaque.verts.iter().any(|v| v.normal_idx == 7));
         assert!(island.packed_opaque.verts.iter().any(|v| v.normal_idx == 6));
