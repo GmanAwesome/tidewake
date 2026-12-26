@@ -39,7 +39,7 @@ fn append_column(mesh: &mut CpuMesh, col: UpdraftColumn, cam: [f64; 3], time: f3
         let rise = (time * (3.4 + h * 1.6) + h * height).rem_euclid(height);
         let rad = 0.18 + h * 0.85;
         let x = (cx + spin.cos() as f64 * rad as f64 - cam[0]) as f32;
-        let y = (y0 + rise - cam[1] as f32);
+        let y = y0 + rise - cam[1] as f32;
         let z = (cz + spin.sin() as f64 * rad as f64 - cam[2]) as f32;
         let fade = 1.0 - (rise / height) * 0.35;
         append_mote(mesh, [x, y, z], 0.045 + h * 0.03, tint, 0.28 + 0.34 * fade);

@@ -932,8 +932,10 @@ mod tests {
             cell_coverage(&img, id::UPDRAFT_BEACON as u32) > 800,
             "Updraft Beacon needs a filled 128×128 icon"
         );
-        let beacon = sample(&img, id::UPDRAFT_BEACON as u32);
-        assert!(beacon.2 > beacon.0, "beacon crystal should read cooler than stone, {beacon:?}");
+        assert!(
+            cell_cool_pixels(&img, id::UPDRAFT_BEACON as u32) > 80,
+            "beacon crystal should show cyan wind-crystal pixels"
+        );
         let module = naga::front::wgsl::parse_str(ICON_SHADER).expect("icon shader");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
             .validate(&module)
@@ -964,6 +966,21 @@ mod tests {
         let row = (id / 16) * CELL + CELL / 2;
         let i = ((row * ATLAS_W + col) * 4) as usize;
         (img[i], img[i + 1], img[i + 2])
+    }
+
+    fn cell_cool_pixels(img: &[u8], id: u32) -> usize {
+        let col0 = (id % 16) * CELL;
+        let row0 = (id / 16) * CELL;
+        let mut n = 0;
+        for y in 0..CELL {
+            for x in 0..CELL {
+                let i = (((row0 + y) * ATLAS_W + col0 + x) * 4) as usize;
+                if img[i + 3] > 40 && img[i + 2] as u16 > img[i] as u16 + 8 && img[i + 2] > 140 {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     fn cell_alpha(img: &[u8], id: u32) -> Vec<u8> {
