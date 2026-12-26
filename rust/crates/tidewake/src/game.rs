@@ -646,10 +646,17 @@ impl Game {
             self.sync_cam();
             let dusk = tide::atmosphere(self.time).dusk;
             let (px, py, pz) = (self.player.x, self.player.y, self.player.z);
+            let sense = tidewake_core::mobs::MobSense {
+                px, py, pz,
+                player_speed: self.player.vx.hypot(self.player.vz) as f32,
+                crouching: self.player.crouching,
+                sprinting: self.keys.fast,
+                held: self.held_id(),
+                dusk,
+                peaceful: self.tutorial,
+            };
             let mut mobs = std::mem::take(&mut self.mobs);
-            for mob in mobs.iter_mut() {
-                mob.update(dt, self, px, py, pz, dusk, self.tutorial);
-            }
+            mobs.update_all(dt, self, &sense);
             self.mobs = mobs;
             self.despawn_mobs();
             self.tick_gloom(dt);
@@ -2209,6 +2216,10 @@ impl Game {
 
     pub(crate) fn mob_draw_pos(&self, id: u64) -> (f64, f64, f64) {
         self.mobs.draw_pos(id)
+    }
+
+    pub(crate) fn mob_draw_pose(&self, id: u64) -> tidewake_core::mobs::MobPose {
+        self.mobs.draw_pose(id)
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {

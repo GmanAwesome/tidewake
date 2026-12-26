@@ -379,9 +379,9 @@ impl ApplicationHandler for App {
                                 if !tidewake_core::mobs::in_view(dx, dz, fx, fz, range) {
                                     continue;
                                 }
-                                let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
-                                let body = figure::mob_mesh(mob.kind, mob.name, mob.t, walking);
-                                let placed = figure::place(&body, mob.yaw, [mx, my, mz], [cx, cy, cz]);
+                                let pose = game.mob_draw_pose(mob.id);
+                                let body = figure::mob_mesh_pose(mob.kind, mob.name, &pose);
+                                let placed = figure::place_posed(&body, pose.yaw, pose.bank_roll, pose.head_yaw_offset, [mx, my, mz], [cx, cy, cz]);
                                 let base = mobs.verts.len() as u32;
                                 mobs.verts.extend(placed.verts);
                                 mobs.idx.extend(placed.idx.into_iter().map(|i| i + base));

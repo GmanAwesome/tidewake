@@ -12,7 +12,10 @@ use std::ops::{Deref, DerefMut};
 use crate::config::{CLOUD_SEA, LAYER, LAYERS};
 use crate::hex::{cell_at, center, chunk_of};
 use crate::materials::{self, id};
+use crate::mob_ai::{self, BehaviorState, Drive, HerdMate, Species, Vertical};
 use crate::player::Cells;
+
+pub use crate::mob_ai::{damage_scale, MobSense};
 
 pub const FLYING: &[&str] = &["skywhale", "fairy", "skyjelly", "cloudray"];
 /// Local cap of grounded passive animals around the wanderer.
@@ -26,6 +29,7 @@ pub struct Mob {
     pub id: u64,
     pub chunk: (i32, i32),
     pub kind: &'static str,
+    pub species: Species,
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -53,6 +57,77 @@ pub struct Mob {
     pub alive: bool,
     pub name: Option<&'static str>,
     pub line: Option<&'static str>,
+    pub behavior_state: BehaviorState,
+    pub state_timer: f32,
+    pub bank_roll: f32,
+    pub squash: f32,
+    pub head_yaw_offset: f32,
+    pub wing_phase: f32,
+    pub tuck_amount: f32,
+    pub pulse_phase: f32,
+    pub tick: u32,
+    pub stuck_timer: f32,
+}
+
+/// Interpolated pose the renderer reads. Animation phases travel with xyz so
+/// hops and pulses never jitter against `prev_mobs → render_mobs`.
+#[derive(Clone, Copy, Debug)]
+pub struct MobPose {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub t: f32,
+    pub squash: f32,
+    pub bank_roll: f32,
+    pub head_yaw_offset: f32,
+    pub wing_phase: f32,
+    pub tuck_amount: f32,
+    pub pulse_phase: f32,
+    pub state_timer: f32,
+    pub behavior_state: BehaviorState,
+    pub walking: bool,
+}
+
+impl MobPose {
+    fn from_mob(mob: &Mob) -> Self {
+        Self {
+            x: mob.x, y: mob.y, z: mob.z, yaw: mob.yaw, t: mob.t,
+            squash: mob.squash, bank_roll: mob.bank_roll, head_yaw_offset: mob.head_yaw_offset,
+            wing_phase: mob.wing_phase, tuck_amount: mob.tuck_amount, pulse_phase: mob.pulse_phase,
+            state_timer: mob.state_timer, behavior_state: mob.behavior_state, walking: mob.walking,
+        }
+    }
+
+    fn lerp(a: Self, b: Self, alpha: f64) -> Self {
+        let t = alpha as f32;
+        Self {
+            x: a.x + (b.x - a.x) * alpha,
+            y: a.y + (b.y - a.y) * alpha,
+            z: a.z + (b.z - a.z) * alpha,
+            yaw: a.yaw + mob_ai::ang_delta(a.yaw, b.yaw) * t,
+            t: a.t + (b.t - a.t) * t,
+            squash: a.squash + (b.squash - a.squash) * t,
+            bank_roll: a.bank_roll + (b.bank_roll - a.bank_roll) * t,
+            head_yaw_offset: a.head_yaw_offset + (b.head_yaw_offset - a.head_yaw_offset) * t,
+            wing_phase: a.wing_phase + (b.wing_phase - a.wing_phase) * t,
+            tuck_amount: a.tuck_amount + (b.tuck_amount - a.tuck_amount) * t,
+            pulse_phase: lerp_phase(a.pulse_phase, b.pulse_phase, t),
+            state_timer: a.state_timer + (b.state_timer - a.state_timer) * t,
+            behavior_state: b.behavior_state,
+            walking: b.walking,
+        }
+    }
+}
+
+fn lerp_phase(a: f32, b: f32, t: f32) -> f32 {
+    let mut d = b - a;
+    if d > 0.5 {
+        d -= 1.0;
+    } else if d < -0.5 {
+        d += 1.0;
+    }
+    (a + d * t).rem_euclid(1.0)
 }
 
 pub fn kind_stats(kind: &str) -> (f32, f32, f32, f32, bool) {
@@ -74,15 +149,6 @@ pub fn kind_stats(kind: &str) -> (f32, f32, f32, f32, bool) {
     }
 }
 
-fn shy_radius(kind: &str) -> Option<f32> {
-    match kind {
-        "islekit" => Some(8.0),
-        "crystalbeetle" => Some(4.5),
-        "mossturtle" => Some(5.5),
-        _ => None,
-    }
-}
-
 fn scale_of(kind: &str) -> f32 {
     match kind {
         "brute" => 1.7,
@@ -98,13 +164,17 @@ impl Mob {
     pub fn new(kind: &'static str, x: f64, y: f64, z: f64, yaw: f32) -> Self {
         let (hp, speed, radius, height, hostile) = kind_stats(kind);
         let (q, r) = cell_at(x, z);
+        let species = Species::from_kind(kind);
         Self {
             id: 0,
             chunk: chunk_of(q, r),
-            kind, x, y, z, yaw, vx: 0.0, vy: 0.0, vz: 0.0, hp, speed, radius, height,
+            kind, species, x, y, z, yaw, vx: 0.0, vy: 0.0, vz: 0.0, hp, speed, radius, height,
             scale: scale_of(kind), hostile, think: 0.4, walking: false, on_ground: true,
             t: 0.0, fade: 1.0, panic: 0.0, seed: 0.37, home: (x, y, z), cruise_y: y,
             tether: None, tut_id: None, alive: true, name: None, line: None,
+            behavior_state: BehaviorState::Idle, state_timer: 0.4,
+            bank_roll: 0.0, squash: 1.0, head_yaw_offset: 0.0, wing_phase: 0.0,
+            tuck_amount: 0.0, pulse_phase: 0.0, tick: 0, stuck_timer: 0.0,
         }
     }
 
@@ -115,6 +185,10 @@ impl Mob {
 
     pub fn is_flying(&self) -> bool {
         FLYING.contains(&self.kind)
+    }
+
+    pub fn damage_scale(&self) -> f32 {
+        mob_ai::damage_scale(self)
     }
 
     pub fn despawn_range(&self) -> f64 {
@@ -128,16 +202,14 @@ impl Mob {
         mob
     }
 
-    fn roll(&mut self) -> f32 {
-        self.seed = (self.seed * 1.37 + 0.13).fract();
-        self.seed
+    pub fn update<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, px: f64, py: f64, pz: f64, dusk: f32, peaceful: bool) {
+        self.update_with(dt, world, &MobSense::at(px, py, pz, dusk, peaceful), &[]);
     }
 
-    pub fn update<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, px: f64, py: f64, pz: f64, dusk: f32, peaceful: bool) {
+    pub fn update_with<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, sense: &MobSense, herd: &[HerdMate]) {
         if !self.alive {
             return;
         }
-        let _ = py;
         self.refresh_chunk();
         if !neighbors_loaded(world, self.chunk) {
             // Unloaded columns read as air. Freeze until the 3×3 is in memory.
@@ -146,70 +218,17 @@ impl Mob {
         self.t += dt;
         self.think -= dt;
         self.panic = (self.panic - dt).max(0.0);
-        if FLYING.contains(&self.kind) {
-            self.fly(dt, world, dusk);
+        let drive = mob_ai::think(self, dt, world, sense, herd);
+        if !self.alive {
+            return;
+        }
+        if self.species.flying() {
+            self.apply_fly(dt, world, drive);
             self.unstuck(world);
             self.refresh_chunk();
             return;
         }
-        let dx = px - self.x;
-        let dz = pz - self.z;
-        let dist = dx.hypot(dz);
-        let mut want = 0.0;
-        if self.hostile {
-            if dusk < 0.25 || peaceful {
-                self.fade -= dt * 0.6;
-                if self.fade <= 0.0 {
-                    self.alive = false;
-                    return;
-                }
-            }
-            if dist < 18.0 && !peaceful {
-                self.yaw = dx.atan2(-dz) as f32;
-                want = if dist > 0.9 { self.speed } else { 0.0 };
-            } else if self.think <= 0.0 {
-                self.think = 2.0 + self.roll() * 3.0;
-                self.yaw = self.roll() * std::f32::consts::TAU;
-                self.walking = self.roll() < 0.5;
-            }
-            if dist >= 18.0 && self.walking {
-                want = self.speed * 0.4;
-            }
-        } else if let Some(shy) = shy_radius(self.kind) {
-            if dist < shy as f64 {
-                self.yaw = (-dx).atan2(dz) as f32 + (self.t * 4.0).sin() * 18.0_f32.to_radians();
-                want = self.speed * if self.kind == "islekit" { 1.8 } else { 1.35 };
-            } else {
-                self.wander_into(&mut want);
-            }
-        } else if self.panic > 0.0 {
-            self.yaw = (-dx).atan2(dz) as f32 + (self.t * 3.0).sin() * 25.0_f32.to_radians();
-            want = self.speed * 2.0;
-        } else {
-            self.wander_into(&mut want);
-        }
-        let (fx, fz) = (self.yaw.sin() as f64, -self.yaw.cos() as f64);
-        let k = (8.0 * dt as f64).min(1.0);
-        self.vx += (fx * want as f64 - self.vx) * k;
-        self.vz += (fz * want as f64 - self.vz) * k;
-        self.walking = want > 0.05;
-        if self.walking && self.on_ground {
-            let ax = self.x + fx * (self.radius as f64 + 0.6);
-            let az = self.z + fz * (self.radius as f64 + 0.6);
-            let supported = (1..=3).any(|k| solid_at(world, ax, self.y - LAYER * k as f64 - 0.01, az));
-            if !supported {
-                self.vx = 0.0;
-                self.vz = 0.0;
-                self.yaw = (self.yaw + 150.0_f32.to_radians()).rem_euclid(std::f32::consts::TAU);
-                self.think = 1.0;
-            }
-        }
-        if !self.on_ground {
-            self.vy = (self.vy - 24.0 * dt as f64).max(-30.0);
-        } else {
-            self.vy = self.vy.min(0.0);
-        }
-        self.step(world, dt);
+        self.apply_ground(dt, world, drive);
         self.unstuck(world);
         self.refresh_chunk();
         if self.y < CLOUD_SEA as f64 * LAYER - 4.0 {
@@ -231,74 +250,82 @@ impl Mob {
         }
     }
 
-    fn wander_into(&mut self, want: &mut f32) {
-        if self.think <= 0.0 {
-            self.think = 1.5 + self.roll() * 3.5;
-            self.walking = self.roll() < 0.55;
-            let turn = (self.roll() - 0.5) * 240.0_f32.to_radians();
-            self.yaw = (self.yaw + turn).rem_euclid(std::f32::consts::TAU);
-            if let Some(tether) = self.tether {
-                let (hx, _, hz) = self.home;
-                if (self.x - hx).hypot(self.z - hz) > tether {
-                    self.yaw = (hx - self.x).atan2(-(hz - self.z)) as f32;
-                    self.walking = true;
+    fn apply_ground<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, drive: Drive) {
+        if drive.freeze {
+            self.vx = 0.0;
+            self.vz = 0.0;
+            self.vy = 0.0;
+            self.walking = false;
+            self.yaw = drive.yaw;
+            self.step(world, dt);
+            return;
+        }
+        self.yaw = drive.yaw;
+        let (fx, fz) = mob_ai::facing(self.yaw);
+        let want = drive.speed;
+        let k = (8.0 * dt as f64).min(1.0);
+        self.vx += (fx * want as f64 - self.vx) * k;
+        self.vz += (fz * want as f64 - self.vz) * k;
+        self.walking = want > 0.05;
+        match drive.vertical {
+            Vertical::Launch(vy) if self.on_ground => {
+                self.vy = vy;
+                self.on_ground = false;
+            }
+            Vertical::Glide { vy } => {
+                self.vy = vy;
+                self.on_ground = false;
+            }
+            Vertical::Hold => {
+                self.vy = 0.0;
+            }
+            _ => {
+                if !self.on_ground {
+                    self.vy = (self.vy - 24.0 * dt as f64).max(-30.0);
+                } else {
+                    self.vy = self.vy.min(0.0);
                 }
             }
         }
-        *want = if self.walking { self.speed } else { 0.0 };
+        if matches!(drive.vertical, Vertical::Glide { .. }) {
+            self.x += self.vx * dt as f64;
+            self.y += self.vy * dt as f64;
+            self.z += self.vz * dt as f64;
+            if let Some(top) = support_top(world, cell_at(self.x, self.z).0, cell_at(self.x, self.z).1, self.y + 0.2) {
+                if self.y <= top + 0.02 && self.vy <= 0.0 {
+                    self.y = top + 0.001;
+                    self.vy = 0.0;
+                    self.on_ground = true;
+                }
+            }
+        } else {
+            self.step(world, dt);
+        }
     }
 
-    fn fly<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, dusk: f32) {
-        let (fx, fz) = (self.yaw.sin() as f64, -self.yaw.cos() as f64);
-        let (hx, hy, hz) = self.home;
-        if self.kind == "skywhale" || self.kind == "cloudray" {
-            if self.think <= 0.0 {
-                self.think = if self.kind == "skywhale" { 8.0 + self.roll() * 12.0 } else { 4.0 + self.roll() * 6.0 };
-                self.yaw = (self.yaw + (self.roll() - 0.5) * 1.6).rem_euclid(std::f32::consts::TAU);
-                self.cruise_y = (CLOUD_SEA as f64 * LAYER + 8.0).max(self.cruise_y + (self.roll() as f64 - 0.5) * 5.0);
+    fn apply_fly<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, drive: Drive) {
+        self.yaw = drive.yaw;
+        let (fx, fz) = mob_ai::facing(self.yaw);
+        let want = drive.speed as f64;
+        let steer = match drive.vertical {
+            Vertical::Fly { steer, .. } => steer,
+            Vertical::Pulse { .. } => 2.0,
+            _ => 2.4,
+        };
+        let k = (steer * dt as f64).min(1.0);
+        self.vx += (fx * want - self.vx) * k;
+        self.vz += (fz * want - self.vz) * k;
+        match drive.vertical {
+            Vertical::Fly { target_y, gain, steer } => {
+                self.vy += ((target_y - self.y) * gain - self.vy) * (steer.max(1.6) * dt as f64).min(1.0);
             }
-            let want = self.speed as f64;
-            let k = (if self.kind == "skywhale" { 1.1 } else { 2.2 } * dt as f64).min(1.0);
-            self.vx += (fx * want - self.vx) * k;
-            self.vz += (fz * want - self.vz) * k;
-            let bob = if self.kind == "skywhale" { (self.t * 0.18).sin() as f64 * 1.4 } else { (self.t * 0.55).sin() as f64 * 1.1 };
-            let tgt = self.cruise_y + bob;
-            let gain = if self.kind == "skywhale" { 0.25 } else { 0.45 };
-            self.vy += ((tgt - self.y) * gain - self.vy) * (if self.kind == "skywhale" { 1.8 } else { 2.4 } * dt as f64).min(1.0);
-        } else if self.kind == "skyjelly" {
-            if self.think <= 0.0 {
-                self.think = 2.0 + self.roll() * 3.0;
-                self.yaw = (self.yaw + (self.roll() - 0.5) * 3.4).rem_euclid(std::f32::consts::TAU);
-                if (self.x - hx).hypot(self.z - hz) > 14.0 {
-                    self.yaw = (hx - self.x).atan2(-(hz - self.z)) as f32;
-                }
+            Vertical::Pulse { vy } => {
+                self.vy += (vy - self.vy) * (6.0 * dt as f64).min(1.0);
             }
-            let k = (2.0 * dt as f64).min(1.0);
-            self.vx += (fx * self.speed as f64 - self.vx) * k;
-            self.vz += (fz * self.speed as f64 - self.vz) * k;
-            let bob = hy + (self.t * 0.7 + self.seed * 6.0).sin() as f64 * 1.6;
-            self.vy += ((bob - self.y) * 0.8 - self.vy) * (2.0 * dt as f64).min(1.0);
-        } else {
-            if self.think <= 0.0 {
-                self.think = 0.7 + self.roll() * 1.7;
-                self.yaw = (self.yaw + (self.roll() - 0.5) * 4.8).rem_euclid(std::f32::consts::TAU);
-                if (self.x - hx).hypot(self.z - hz) > 4.5 {
-                    self.yaw = (hx - self.x).atan2(-(hz - self.z)) as f32;
-                }
+            Vertical::Hold => {
+                self.vy *= 0.8;
             }
-            let mut dart = 1.35 + if dusk > 0.35 { 0.7 } else { 0.0 };
-            if self.think < 0.35 {
-                dart *= 1.0;
-            }
-            let want = self.speed as f64 * dart as f64 * (0.55 + 0.45 * if self.think < 0.35 { 1.0 } else { 0.0 });
-            let k = (6.0 * dt as f64).min(1.0);
-            self.vx += (fx * want - self.vx) * k;
-            self.vz += (fz * want - self.vz) * k;
-            let mut bob = hy + 0.55 + (self.t * 2.6 + self.seed * 8.0).sin() as f64 * 0.28;
-            if dusk > 0.35 {
-                bob += 0.15;
-            }
-            self.vy += ((bob - self.y) * 2.4 - self.vy) * k;
+            _ => {}
         }
         self.x += self.vx * dt as f64;
         self.y += self.vy * dt as f64;
@@ -519,8 +546,8 @@ pub fn in_view(dx: f64, dz: f64, fx: f64, fz: f64, range: f64) -> bool {
 pub struct MobStore {
     mobs: Vec<Mob>,
     next_id: u64,
-    prev: HashMap<u64, (f64, f64, f64)>,
-    render: HashMap<u64, (f64, f64, f64)>,
+    prev: HashMap<u64, MobPose>,
+    render: HashMap<u64, MobPose>,
 }
 
 impl Deref for MobStore {
@@ -576,30 +603,53 @@ impl MobStore {
     pub fn snapshot_prev(&mut self) {
         self.prev.clear();
         for mob in &self.mobs {
-            self.prev.insert(mob.id, (mob.x, mob.y, mob.z));
+            self.prev.insert(mob.id, MobPose::from_mob(mob));
         }
     }
 
     pub fn interpolate(&mut self, alpha: f64) {
         self.render.clear();
         for mob in &self.mobs {
+            let now = MobPose::from_mob(mob);
             let pose = if let Some(prev) = self.prev.get(&mob.id) {
-                (
-                    prev.0 + (mob.x - prev.0) * alpha,
-                    prev.1 + (mob.y - prev.1) * alpha,
-                    prev.2 + (mob.z - prev.2) * alpha,
-                )
+                MobPose::lerp(*prev, now, alpha)
             } else {
-                (mob.x, mob.y, mob.z)
+                now
             };
             self.render.insert(mob.id, pose);
         }
     }
 
     pub fn draw_pos(&self, id: u64) -> (f64, f64, f64) {
-        self.render.get(&id).copied().or_else(|| {
+        self.render.get(&id).map(|p| (p.x, p.y, p.z)).or_else(|| {
             self.mobs.iter().find(|m| m.id == id).map(|m| (m.x, m.y, m.z))
         }).unwrap_or((0.0, 0.0, 0.0))
+    }
+
+    pub fn draw_pose(&self, id: u64) -> MobPose {
+        self.render.get(&id).copied().or_else(|| {
+            self.mobs.iter().find(|m| m.id == id).map(MobPose::from_mob)
+        }).unwrap_or(MobPose {
+            x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, t: 0.0, squash: 1.0, bank_roll: 0.0,
+            head_yaw_offset: 0.0, wing_phase: 0.0, tuck_amount: 0.0, pulse_phase: 0.0,
+            state_timer: 0.0, behavior_state: BehaviorState::Idle, walking: false,
+        })
+    }
+
+    /// Tick every living body with herd snapshots so woolhops and skyjellies
+    /// can cohere without mixing interpolation ids.
+    pub fn update_all<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, sense: &MobSense) {
+        let herd: Vec<HerdMate> = self.mobs.iter().filter(|m| m.alive).map(|m| HerdMate {
+            id: m.id,
+            species: m.species,
+            x: m.x,
+            y: m.y,
+            z: m.z,
+            fleeing: m.behavior_state == BehaviorState::Flee || m.panic > 0.0,
+        }).collect();
+        for mob in &mut self.mobs {
+            mob.update_with(dt, world, sense, &herd);
+        }
     }
 
     pub fn ground_passive_count(&self) -> usize {
@@ -633,6 +683,184 @@ mod tests {
         assert!(hop.walking, "an islekit bolts when you stand inside its shy radius");
     }
 
+    #[test]
+    fn woolhop_hop_draws_an_arc() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::new("woolhop", 0.0, surface + 0.001, 0.0, 0.0);
+        m.id = 11;
+        m.on_ground = true;
+        m.behavior_state = BehaviorState::Hop;
+        m.state_timer = 0.55;
+        let mut peak: f64 = m.y;
+        let mut left = false;
+        for _ in 0..40 {
+            m.update(1.0 / 60.0, &world, 80.0, surface, 80.0, 0.0, true);
+            peak = peak.max(m.y);
+            if !m.on_ground {
+                left = true;
+            }
+        }
+        assert!(left, "woolhop never left the turf");
+        assert!(peak > surface + 0.25, "hop apex {peak} vs surface {surface}");
+    }
+
+    #[test]
+    fn mossturtle_shell_hides_when_you_rush_close() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::new("mossturtle", 0.0, surface + 0.001, 0.0, 0.0);
+        m.id = 4;
+        m.on_ground = true;
+        let sense = MobSense {
+            px: 1.4, py: surface, pz: 0.0, player_speed: 4.6, crouching: false,
+            sprinting: false, held: 0, dusk: 0.0, peaceful: true,
+        };
+        for _ in 0..20 {
+            m.update_with(1.0 / 60.0, &world, &sense, &[]);
+        }
+        assert_eq!(m.behavior_state, BehaviorState::ShellHide);
+        assert!(m.tuck_amount > 0.5, "tuck {}", m.tuck_amount);
+        assert!(m.vx.hypot(m.vz) < 0.05);
+        assert!((m.damage_scale() - 0.25).abs() < 1e-5);
+        let x0 = m.x;
+        for _ in 0..30 {
+            m.update_with(1.0 / 60.0, &world, &sense, &[]);
+        }
+        assert!((m.x - x0).abs() < 1e-6, "shell-hide turtle moved");
+    }
+
+    #[test]
+    fn brute_telegraphs_windup_then_charge_then_recover() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::new("brute", 0.0, surface + 0.001, 0.0, 0.0);
+        m.id = 9;
+        m.on_ground = true;
+        m.yaw = 0.0;
+        let mut seen_windup = false;
+        let mut seen_charge = false;
+        let mut seen_recover = false;
+        for _ in 0..240 {
+            m.update(1.0 / 60.0, &world, 0.0, surface, -3.2, 0.8, false);
+            match m.behavior_state {
+                BehaviorState::Windup => seen_windup = true,
+                BehaviorState::Charge => {
+                    assert!(seen_windup, "charge started before the windup telegraph");
+                    seen_charge = true;
+                }
+                BehaviorState::Recover => {
+                    assert!(seen_charge, "recover started before the charge");
+                    seen_recover = true;
+                }
+                _ => {}
+            }
+            if seen_recover {
+                break;
+            }
+        }
+        assert!(seen_windup && seen_charge && seen_recover, "brute states windup={seen_windup} charge={seen_charge} recover={seen_recover}");
+    }
+
+    #[test]
+    fn skyjelly_pulse_rises_then_sinks() {
+        let world = Floor;
+        let mut m = Mob::new("skyjelly", 0.0, 52.0, 0.0, 0.0);
+        m.id = 5;
+        m.on_ground = false;
+        m.cruise_y = 52.0;
+        m.home = (0.0, 52.0, 0.0);
+        let mut max_y = m.y;
+        let mut min_after_peak = m.y;
+        let mut peaked = false;
+        for i in 0..90 {
+            let before = m.y;
+            m.update(1.0 / 60.0, &world, 80.0, 48.0 * LAYER, 80.0, 0.6, true);
+            if m.y > max_y {
+                max_y = m.y;
+            }
+            if m.y + 1e-4 < before && max_y > 52.15 {
+                peaked = true;
+            }
+            if peaked {
+                min_after_peak = min_after_peak.min(m.y);
+            }
+            let _ = i;
+        }
+        assert!(max_y > 52.2, "jelly never surged, peak {max_y}");
+        assert!(peaked && min_after_peak < max_y - 0.08, "jelly never drifted down from {max_y} to {min_after_peak}");
+    }
+
+    #[test]
+    fn cloudray_banks_into_a_figure_eight() {
+        let world = Floor;
+        let mut m = Mob::new("cloudray", 0.0, 56.0, 0.0, 0.0);
+        m.id = 6;
+        m.on_ground = false;
+        m.home = (0.0, 56.0, 0.0);
+        m.cruise_y = 56.0;
+        let mut max_bank: f32 = 0.0;
+        for _ in 0..180 {
+            m.update(1.0 / 60.0, &world, 80.0, 50.0, 80.0, 0.0, true);
+            max_bank = max_bank.max(m.bank_roll.abs());
+        }
+        assert!(max_bank > 0.04, "cloudray never rolled into a turn, bank {max_bank}");
+    }
+
+    #[test]
+    fn guide_faces_the_player_within_six_metres() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::guide("Willow", "Hello", 0.0, surface + 0.001, 0.0);
+        m.id = 2;
+        m.yaw = 0.0;
+        for _ in 0..45 {
+            m.update(1.0 / 30.0, &world, 3.0, surface, 0.0, 0.0, true);
+        }
+        let want = (3.0f64).atan2(-0.0) as f32;
+        let err = mob_ai::ang_delta(m.yaw, want).abs();
+        assert!(err < 0.25, "guide yaw {} wanted {want} err {err}", m.yaw);
+        let x0 = m.x;
+        assert!((m.x - x0).abs() < 1e-9);
+        assert!((m.speed - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cliff_probe_keeps_ground_mobs_on_the_island() {
+        let world = Cliff;
+        let surface = 46.0 * LAYER;
+        let mut m = Mob::new("mossback", 0.0, surface + 0.001, 0.0, std::f32::consts::FRAC_PI_2);
+        m.id = 8;
+        m.on_ground = true;
+        m.yaw = std::f32::consts::FRAC_PI_2;
+        for _ in 0..360 {
+            m.update(1.0 / 60.0, &world, 40.0, surface, 40.0, 0.0, true);
+            assert!(m.alive, "mossback fell into the cloud sea at y {}", m.y);
+            assert!(m.y > surface - 1.0, "mossback dropped off the 5-layer cliff to {}", m.y);
+            let (q, _) = cell_at(m.x, m.z);
+            assert!(q <= 1, "mossback walked off the island to q={q} x={}", m.x);
+        }
+    }
+
+    #[test]
+    fn same_id_and_tick_replay_the_same_states() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut a = Mob::new("pebblebeak", 0.0, surface + 0.001, 0.0, 0.3);
+        let mut b = Mob::new("pebblebeak", 0.0, surface + 0.001, 0.0, 0.3);
+        a.id = 21;
+        b.id = 21;
+        a.on_ground = true;
+        b.on_ground = true;
+        for _ in 0..90 {
+            a.update(1.0 / 60.0, &world, 12.0, surface, 4.0, 0.2, true);
+            b.update(1.0 / 60.0, &world, 12.0, surface, 4.0, 0.2, true);
+            assert_eq!(a.tick, b.tick);
+            assert_eq!(a.behavior_state, b.behavior_state);
+            assert!((a.x - b.x).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12 && (a.yaw - b.yaw).abs() < 1e-6);
+        }
+    }
+
     struct Floor;
     impl Cells for Floor {
         fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
@@ -651,9 +879,12 @@ mod tests {
     fn grounded_mob_holds_a_steady_height() {
         let world = Floor;
         let surface = 48.0 * LAYER;
-        let mut m = Mob::new("woolhop", 0.0, surface + 0.02, 0.0, 0.0);
+        let mut m = Mob::new("mossback", 0.0, surface + 0.02, 0.0, 0.0);
+        m.id = 3;
         m.on_ground = true;
         m.vy = 0.0;
+        m.behavior_state = BehaviorState::Perch;
+        m.state_timer = 8.0;
         for _ in 0..20 {
             m.update(1.0 / 30.0, &world, 80.0, surface, 80.0, 0.0, true);
         }
@@ -670,7 +901,9 @@ mod tests {
     fn grounded_mob_rests_on_a_slab() {
         let world = SlabFloor;
         let slab_top = 48.0 * LAYER + 0.5 * LAYER;
-        let mut m = Mob::new("woolhop", 0.0, slab_top + 0.4, 0.0, 0.0);
+        let mut m = Mob::new("mossback", 0.0, slab_top + 0.4, 0.0, 0.0);
+        m.behavior_state = BehaviorState::Perch;
+        m.state_timer = 8.0;
         m.on_ground = false;
         m.vy = -2.0;
         for _ in 0..40 {
@@ -761,6 +994,20 @@ mod tests {
     impl Cells for LandAlways {
         fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
             if y == 40 { id::TURF } else { 0 }
+        }
+    }
+
+    /// Island top at layer 45 (surface 46), then a 5-layer drop for q > 1.
+    struct Cliff;
+    impl Cells for Cliff {
+        fn get(&self, q: i64, _r: i64, y: i32) -> u8 {
+            if q <= 1 {
+                if y == 45 { id::TURF } else { 0 }
+            } else if y == 40 {
+                id::TURF
+            } else {
+                0
+            }
         }
     }
 }
