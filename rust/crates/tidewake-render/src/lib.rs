@@ -205,6 +205,7 @@ pub struct Gpu {
     blit_pipeline: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
+    fx_pipeline: wgpu::RenderPipeline,
 }
 
 impl Gpu {
@@ -390,6 +391,7 @@ impl Gpu {
         );
         let (icon_pipeline, icon_bind, icon_tex) = icons::pipeline(&device, &queue, format);
         let (blit_pipeline, blit_layout, blit_sampler) = blit_pipeline(&device, format);
+        let fx_pipeline = fx_pipeline(&device, &layout, format);
 
         Ok(Self {
             surface,
@@ -431,6 +433,7 @@ impl Gpu {
             blit_pipeline,
             blit_layout,
             blit_sampler,
+            fx_pipeline,
         })
     }
 
@@ -615,7 +618,7 @@ impl Gpu {
         front: &[UiVert],
     ) -> Result<(), String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, &[], none, none, none, ui, front, false, false).map(|_| ())
+        self.render_inner(clear, draws, &[], &[], none, none, none, ui, front, false, false).map(|_| ())
     }
 
     /// Draw one frame and, when `readback` is set, return tightly packed RGBA8.
@@ -627,7 +630,7 @@ impl Gpu {
         front: &[UiVert],
     ) -> Result<Vec<u8>, String> {
         let none: &[PackedDraw] = &[];
-        self.render_inner(clear, draws, &[], none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
+        self.render_inner(clear, draws, &[], &[], none, none, none, ui, front, true, true)?.ok_or_else(|| "no pixels".into())
     }
 
     pub(crate) fn render_world<'a>(
@@ -635,6 +638,7 @@ impl Gpu {
         clear: wgpu::Color,
         entities: impl IntoIterator<Item = &'a GpuMesh>,
         held: &[&'a GpuMesh],
+        fx: &[&'a GpuMesh],
         opaque: &[PackedDraw<'a>],
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
@@ -643,7 +647,7 @@ impl Gpu {
         clouds: bool,
         readback: bool,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.render_inner(clear, entities, held, opaque, cutout, trans, ui, front, readback, clouds)
+        self.render_inner(clear, entities, held, fx, opaque, cutout, trans, ui, front, readback, clouds)
     }
 
     fn render_inner<'a>(
@@ -651,6 +655,7 @@ impl Gpu {
         clear: wgpu::Color,
         draws: impl IntoIterator<Item = &'a GpuMesh>,
         held: &[&'a GpuMesh],
+        fx: &[&'a GpuMesh],
         opaque: &[PackedDraw<'a>],
         cutout: &[PackedDraw<'a>],
         trans: &[PackedDraw<'a>],
@@ -789,6 +794,33 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pack.trans);
             draw_packed(&mut pass, &self.pack_bind, self.sect_align, trans);
+        }
+        if fx.iter().any(|m| m.n_idx > 0) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world-fx"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.fx_pipeline);
+            for mesh in fx {
+                if mesh.n_idx == 0 {
+                    continue;
+                }
+                pass.set_bind_group(0, &mesh.bind, &[]);
+                pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.n_idx, 0, 0..1);
+            }
         }
         if held.iter().any(|m| m.n_idx > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1545,6 +1577,106 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
 }
 "#;
 
+fn fx_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("world-fx"),
+        source: wgpu::ShaderSource::Wgsl(FX_SHADER.into()),
+    });
+    let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("world-fx"),
+        bind_group_layouts: &[layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("world-fx"),
+        layout: Some(&pipe_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vert>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x2],
+            }],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: DEPTH_COMPARE,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+const FX_SHADER: &str = r#"
+struct U {
+    vp: mat4x4<f32>,
+    offset: vec4<f32>,
+    fog: vec4<f32>,
+    sun: vec4<f32>,
+    cloud: vec4<f32>,
+    sun_dir: vec4<f32>,
+    amb_top: vec4<f32>,
+    amb_bot: vec4<f32>,
+    cam: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+
+struct Vin {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) tex: vec2<f32>,
+}
+struct Vout {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) col: vec3<f32>,
+    @location(1) alpha: f32,
+    @location(2) rel: vec3<f32>,
+}
+
+@vertex
+fn vs(i: Vin) -> Vout {
+    let p = i.pos + u.offset.xyz;
+    var o: Vout;
+    o.clip = u.vp * vec4<f32>(p, 1.0);
+    o.col = i.col;
+    o.alpha = clamp(i.tex.y, 0.0, 1.0);
+    o.rel = p;
+    return o;
+}
+
+@fragment
+fn fs(i: Vout) -> @location(0) vec4<f32> {
+    if (i.alpha < 0.02) { discard; }
+    let dist = length(i.rel);
+    let fade = 1.0 - smoothstep(u.fog.w * 0.55, u.fog.w, dist);
+    return vec4<f32>(i.col, i.alpha * fade);
+}
+"#;
+
 fn ui_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
@@ -1886,6 +2018,7 @@ mod wgsl {
         check(super::SKY_SHADER);
         check(super::CLOUD_SHADER);
         check(super::SHADER);
+        check(super::FX_SHADER);
         check(super::BLIT_SHADER);
     }
 

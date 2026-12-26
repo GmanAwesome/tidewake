@@ -35,7 +35,7 @@ pub struct DroppedItem {
 
 impl DroppedItem {
     pub fn bob(&self) -> f64 {
-        (self.age as f64 * 2.4).sin() * 0.06
+        (self.age as f64 * 2.4).sin() * 0.08
     }
 
     pub fn stack_count(&self) -> u16 {

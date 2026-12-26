@@ -1,5 +1,5 @@
 //! Footstep / break material from materials.py SOUND, indexed by cell id.
-pub static MAT_SOUND: [&str; 252] = [
+pub static MAT_SOUND: [&str; 253] = [
     "",
     "stone",
     "soft",
@@ -252,4 +252,5 @@ pub static MAT_SOUND: [&str; 252] = [
     "leaf",
     "leaf",
     "leaf",
+    "stone",
 ];

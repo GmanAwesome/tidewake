@@ -125,8 +125,25 @@ pub fn lift_at<W: Cells + ?Sized>(
 /// Active geyser columns around a world position, plus placed beacons.
 pub fn active_columns(gen: &Generator, x: f64, z: f64, beacons: &[UpdraftColumn]) -> Vec<UpdraftColumn> {
     let (q, r) = cell_at(x, z);
-    let mut out = geysers_near(gen, q, r);
+    let mut out = geysers_in_view(gen, q, r, 3);
     out.extend_from_slice(beacons);
+    out
+}
+
+/// Geysers in a coarse neighbourhood. `rings` 1 matches `geysers_near`; larger rings
+/// let Wave 2 draw skyways from farther away.
+pub fn geysers_in_view(gen: &Generator, q: i64, r: i64, rings: i64) -> Vec<UpdraftColumn> {
+    let gq0 = q.div_euclid(GEYSER_PERIOD);
+    let gr0 = r.div_euclid(GEYSER_PERIOD);
+    let span = rings.max(1);
+    let mut out = Vec::new();
+    for a in (gq0 - span)..=(gq0 + span) {
+        for b in (gr0 - span)..=(gr0 + span) {
+            if let Some(g) = geyser_at(gen, a, b) {
+                out.push(g);
+            }
+        }
+    }
     out
 }
 

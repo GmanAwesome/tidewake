@@ -407,6 +407,26 @@ impl ApplicationHandler for App {
                     dynamic.verts.extend(cpu.verts);
                     dynamic.idx.extend(cpu.idx.into_iter().map(|i| i + base));
                 }
+                let mut fx_cpu = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
+                {
+                    let game = self.game.as_ref().unwrap();
+                    if game.screen.is_world() && game.screen != Screen::Loading {
+                        let (cx, cy, cz, _, _) = game.view_cam();
+                        let cam = [cx, cy, cz];
+                        let player = (game.player.x, game.player.y, game.player.z);
+                        let (drops, drop_fx) = tidewake_mesh::dropped_item_meshes(&game.drops.items, cam, player, game.time);
+                        let base = dynamic.verts.len() as u32;
+                        dynamic.verts.extend(drops.verts);
+                        dynamic.idx.extend(drops.idx.into_iter().map(|i| i + base));
+                        fx_cpu.verts.extend(drop_fx.verts);
+                        fx_cpu.idx.extend(drop_fx.idx);
+                        let columns = tidewake_core::updraft::active_columns(&game.gen, game.player.x, game.player.z, &game.beacons);
+                        let wind = tidewake_mesh::wind_column_mesh(&columns, cam, game.time);
+                        let base = fx_cpu.verts.len() as u32;
+                        fx_cpu.verts.extend(wind.verts);
+                        fx_cpu.idx.extend(wind.idx.into_iter().map(|i| i + base));
+                    }
+                }
                 let (lw, lh) = game::logical_size(&window);
                 let (ui, front, icons) = self.game.as_mut().unwrap().ui(lw, lh);
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
@@ -442,8 +462,10 @@ impl ApplicationHandler for App {
                 }
                 if playing {
                     world.set_entities(&dynamic.verts, &dynamic.idx);
+                    world.set_fx(&fx_cpu.verts, &fx_cpu.idx);
                 } else {
                     world.set_entities(&[], &[]);
+                    world.set_fx(&[], &[]);
                 }
                 let tris = if playing { world.triangle_count() } else { 0 };
                 let ui_quads = ui.len() / 6;

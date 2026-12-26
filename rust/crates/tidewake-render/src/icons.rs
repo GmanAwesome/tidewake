@@ -339,6 +339,9 @@ fn raster_block_hi(id: u8) -> Vec<u8> {
     for i in 0..6 {
         fill_face(&mut color, &mut depth, crown, top[i], top[(i + 1) % 6], id, [0.0, 1.0, 0.0], true);
     }
+    if id == materials::id::UPDRAFT_BEACON {
+        draw_beacon_crystal(&mut color, &mut depth, y_top);
+    }
     if id == materials::id::TURF || id == materials::id::HEATHER {
         // Turf cap overhang: a slightly wider, thinner lip under the top.
         let lip = rad * 1.08;
@@ -475,7 +478,47 @@ fn grain(albedo: [f32; 3], x: f32, y: f32, z: f32, id: u8, top: bool) -> [f32; 3
         c[0] = (c[0] - rings * 0.4).max(0.0);
         c[1] = (c[1] - rings * 0.3).max(0.0);
     }
+    if id == materials::id::UPDRAFT_BEACON && !top {
+        // Carved stone: vertical flutes and a darker mortar band.
+        let flute = ((x * 22.0 + z * 18.0).sin() * 0.5 + 0.5) * 0.16;
+        let band = if (y * 9.0).sin().abs() > 0.82 { 0.10 } else { 0.0 };
+        c[0] = (c[0] * 0.72 - flute - band).max(0.08);
+        c[1] = (c[1] * 0.74 - flute * 0.8 - band).max(0.10);
+        c[2] = (c[2] * 0.78 - flute * 0.5 - band * 0.6).max(0.14);
+    }
+    if id == materials::id::UPDRAFT_BEACON && top {
+        let swirl = ((x * 11.0 + z * 7.0 + y * 5.0).sin() * 0.5 + 0.5) * 0.12;
+        c[0] = (c[0] + 0.08 + swirl).min(1.0);
+        c[1] = (c[1] + 0.12 + swirl).min(1.0);
+        c[2] = (c[2] + 0.16).min(1.0);
+    }
     c
+}
+
+fn draw_beacon_crystal(color: &mut [u8], depth: &mut [f32], y_top: f32) {
+    let tip = [0.0, y_top + 0.34, 0.0];
+    let waist_y = y_top + 0.10;
+    let rad = 0.16f32;
+    let mut waist = [[0.0f32; 3]; 6];
+    let corners = hex::corners();
+    for i in 0..6 {
+        waist[i] = [corners[i].0 as f32 * rad, waist_y, corners[i].1 as f32 * rad];
+    }
+    let glow = materials::id::CRYSTAL;
+    for i in 0..6 {
+        let n = side_n(waist[i], waist[(i + 1) % 6]);
+        fill_face(color, depth, tip, waist[i], waist[(i + 1) % 6], glow, n, false);
+        fill_face(
+            color,
+            depth,
+            [0.0, y_top + 0.01, 0.0],
+            waist[(i + 1) % 6],
+            waist[i],
+            glow,
+            [-n[0], -0.2, -n[2]],
+            false,
+        );
+    }
 }
 
 fn studio(albedo: [f32; 3], n: [f32; 3], emit: f32) -> [f32; 3] {
@@ -885,6 +928,12 @@ mod tests {
         assert!(cell_coverage(&img, id::SNOW as u32) > 800, "snow icon needs visible coverage");
         assert!(cell_coverage(&img, id::SAND as u32) > 800, "sand icon needs visible coverage");
         assert!(cell_coverage(&img, 266) > 400, "duskberries need visible coverage");
+        assert!(
+            cell_coverage(&img, id::UPDRAFT_BEACON as u32) > 800,
+            "Updraft Beacon needs a filled 128×128 icon"
+        );
+        let beacon = sample(&img, id::UPDRAFT_BEACON as u32);
+        assert!(beacon.2 > beacon.0, "beacon crystal should read cooler than stone, {beacon:?}");
         let module = naga::front::wgsl::parse_str(ICON_SHADER).expect("icon shader");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
             .validate(&module)

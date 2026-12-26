@@ -194,6 +194,26 @@ pub fn below_cloud_sea(y: f64) -> bool {
     y < CLOUD_SEA as f64 * LAYER - 2.0
 }
 
+/// Clamp a cloud-surge veil into 0..1. Values outside that range never reach the HUD.
+pub fn veil_alpha(raw: f32) -> f32 {
+    raw.clamp(0.0, 1.0)
+}
+
+/// How strongly the plunge veil should swell as the wanderer drops through the cloud sea.
+/// 0 above the swell band, 1 at and below the rescue plane.
+pub fn plunge_veil(y: f64) -> f32 {
+    let sea = CLOUD_SEA as f64 * LAYER;
+    let top = sea + 8.0;
+    let bot = sea - 2.0;
+    if y >= top {
+        0.0
+    } else if y <= bot {
+        1.0
+    } else {
+        ((top - y) / (top - bot)) as f32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +273,18 @@ mod tests {
         assert!(pose.1.is_finite());
         assert!(below_cloud_sea(1.0));
         assert!(!below_cloud_sea(40.0));
+    }
+
+    #[test]
+    fn void_rescue_veil_alpha_clamps_to_unit_range() {
+        assert_eq!(veil_alpha(-0.4), 0.0);
+        assert_eq!(veil_alpha(0.0), 0.0);
+        assert!((veil_alpha(0.37) - 0.37).abs() < 1e-6);
+        assert_eq!(veil_alpha(1.0), 1.0);
+        assert_eq!(veil_alpha(1.8), 1.0);
+        assert_eq!(plunge_veil(40.0), 0.0);
+        assert!(plunge_veil(CLOUD_SEA as f64 * LAYER + 3.0) > 0.2);
+        assert_eq!(plunge_veil(1.0), 1.0);
     }
 
     #[test]
