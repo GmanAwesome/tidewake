@@ -18,7 +18,6 @@ use tidewake_mesh::Vert;
 use tidewake_ui::{UiVert, ATLAS};
 
 /// Warm Lighttide clear: horizon pulled a little toward the zenith, as `renderer.py` does.
-#[allow(dead_code)]
 pub const SKY_CLEAR: wgpu::Color = wgpu::Color {
     r: 0.91,
     g: 0.87,
@@ -26,11 +25,9 @@ pub const SKY_CLEAR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-#[allow(dead_code)]
 pub const FOG: [f32; 3] = [0.91, 0.87, 0.87];
 
 /// Lighttide through Dusktide. Colours are the `tide.py` keys, not a flat blue.
-#[allow(dead_code)]
 pub fn tide_colors(time: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let d = atmo::dusk_amount(time);
     let lit = atmo::light(time);
@@ -173,10 +170,8 @@ pub struct Gpu {
     cloud_vbuf: wgpu::Buffer,
     cloud_ibuf: wgpu::Buffer,
     cloud_n: u32,
-    #[allow(dead_code)]
-    noise_view: wgpu::TextureView,
-    #[allow(dead_code)]
-    noise_sampler: wgpu::Sampler,
+    _noise_view: wgpu::TextureView,
+    _noise_sampler: wgpu::Sampler,
     _noise: wgpu::Texture,
     pack: packed::PackPipes,
     pack_bind: wgpu::BindGroup,
@@ -398,8 +393,8 @@ impl Gpu {
             cloud_vbuf,
             cloud_ibuf,
             cloud_n,
-            noise_view,
-            noise_sampler,
+            _noise_view: noise_view,
+            _noise_sampler: noise_sampler,
             _noise: noise,
             pack,
             pack_bind,

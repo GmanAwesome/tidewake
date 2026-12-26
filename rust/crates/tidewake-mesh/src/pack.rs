@@ -758,6 +758,126 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_water_chunks_cull_internal_faces_and_match_border_shading() {
+        use tidewake_core::chunk::Chunk;
+        use tidewake_core::materials::id;
+
+        let mut left = Chunk::blank(0, 0);
+        let mut right = Chunk::blank(1, 0);
+        // A fen-pool strip that crosses the q chunk border, plus one interior water hex.
+        for lr in 3..8 {
+            left.set(14, 6, lr, id::WATER);
+            left.set(15, 6, lr, id::WATER);
+            right.set(0, 6, lr, id::WATER);
+            right.set(1, 6, lr, id::WATER);
+        }
+
+        let lookup = |home: &Chunk, other: &Chunk, other_cq: i32, lq: i32, y: i32, lr: i32| -> u8 {
+            if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) {
+                home.get(lq, y, lr)
+            } else {
+                let q = home.cq as i64 * CHUNK as i64 + lq as i64;
+                let r = home.cr as i64 * CHUNK as i64 + lr as i64;
+                let cq = q.div_euclid(CHUNK as i64) as i32;
+                let cr = r.div_euclid(CHUNK as i64) as i32;
+                let nlq = q.rem_euclid(CHUNK as i64) as i32;
+                let nlr = r.rem_euclid(CHUNK as i64) as i32;
+                if cq == other_cq && cr == other.cr {
+                    other.get(nlq, y, nlr)
+                } else {
+                    0
+                }
+            }
+        };
+
+        let mesh_chunk = |home: &Chunk, other: &Chunk| {
+            let neighbors = |lq: i32, y: i32, lr: i32| lookup(home, other, other.cq, lq, y, lr);
+            let snap = crate::snapshot_of(home, &neighbors, 0, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+
+        let left_mesh = mesh_chunk(&left, &right);
+        let right_mesh = mesh_chunk(&right, &left);
+        let side_faces = |data: &crate::MeshData| {
+            data.packed_translucent.verts.iter().filter(|v| v.normal_idx < 6).count()
+        };
+        // Each isolated water hex has 6 sides. Shared interior and chunk-border sides must vanish.
+        let left_sides = side_faces(&left_mesh);
+        let right_sides = side_faces(&right_mesh);
+        assert!(
+            left_sides < 10 * 24 && right_sides < 10 * 24,
+            "joined water kept too many side faces: left {left_sides} right {right_sides}"
+        );
+
+        let open_left = {
+            let neighbors = |_lq: i32, _y: i32, _lr: i32| 0u8;
+            let snap = crate::snapshot_of(&left, &neighbors, 0, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+        assert!(
+            side_faces(&left_mesh) < side_faces(&open_left),
+            "cross-chunk water neighbour must hide the shared border: joined {} open {}",
+            side_faces(&left_mesh),
+            side_faces(&open_left)
+        );
+
+        let top_keys = |data: &crate::MeshData| {
+            let mut keys: Vec<(u8, u8, u8)> = data
+                .packed_translucent
+                .verts
+                .iter()
+                .filter(|v| v.normal_idx == 6)
+                .map(|v| (v.ao, v.sky, v.emit))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        };
+        assert_eq!(
+            top_keys(&left_mesh),
+            top_keys(&right_mesh),
+            "border water tops must share AO/sky/emit with the neighbouring chunk"
+        );
+        assert!(
+            left_mesh.packed_translucent.verts.iter().filter(|v| v.normal_idx == 6).all(|v| v.ao == 0),
+            "water tops carry no corner AO"
+        );
+
+        // Hex diagonal seam: local (15, 0) looks at neighbour (1, -1) in chunk (1, -1).
+        let mut diag_home = Chunk::blank(0, 0);
+        let mut diag_other = Chunk::blank(1, -1);
+        diag_home.set(15, 6, 0, id::WATER);
+        diag_other.set(0, 6, 15, id::WATER);
+        let diag_neighbors = |lq: i32, y: i32, lr: i32| {
+            if (0..CHUNK).contains(&lq) && (0..CHUNK).contains(&lr) {
+                diag_home.get(lq, y, lr)
+            } else {
+                let q = lq as i64;
+                let r = lr as i64;
+                let cq = q.div_euclid(CHUNK as i64) as i32;
+                let cr = r.div_euclid(CHUNK as i64) as i32;
+                if cq == 1 && cr == -1 {
+                    diag_other.get(q.rem_euclid(CHUNK as i64) as i32, y, r.rem_euclid(CHUNK as i64) as i32)
+                } else {
+                    0
+                }
+            }
+        };
+        let diag_open = {
+            let snap = crate::snapshot_of(&diag_home, &|_, _, _| 0, 0, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+        let diag_joined = {
+            let snap = crate::snapshot_of(&diag_home, &diag_neighbors, 0, false, 0, 0);
+            crate::mesh_snapshot(&snap, false)
+        };
+        assert!(
+            side_faces(&diag_joined) < side_faces(&diag_open),
+            "hex diagonal water across a chunk corner must hide the shared side"
+        );
+    }
+
+    #[test]
     fn water_across_a_chunk_border_culls_the_shared_side() {
         let open = build(&snap(&[((15, 1, 4), id::WATER)]), false);
         let joined = build(&snap(&[((15, 1, 4), id::WATER), ((16, 1, 4), id::WATER)]), false);

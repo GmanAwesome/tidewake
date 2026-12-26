@@ -27,6 +27,7 @@ struct Book {
     food: HashMap<u16, i32>,
     stack: HashMap<u16, u16>,
     tool: HashMap<u16, bool>,
+    kind: HashMap<u16, String>,
     smelt: HashMap<u16, u16>,
     fuel: HashMap<u16, f32>,
 }
@@ -103,10 +104,11 @@ fn book() -> &'static Book {
         let food = raw.items.iter().filter(|i| i.food > 0).map(|i| (i.id, i.food)).collect();
         let stack = raw.items.iter().map(|i| (i.id, i.stack.max(1))).collect();
         let tool = raw.items.iter().map(|i| (i.id, i.kind == "tool")).collect();
+        let kind = raw.items.iter().map(|i| (i.id, i.kind.clone())).collect();
         let smelt = raw.smelt.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let fuel = raw.fuel.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let _ = raw.named;
-        Book { recipes, groups: raw.groups, names, food, stack, tool, smelt, fuel }
+        Book { recipes, groups: raw.groups, names, food, stack, tool, kind, smelt, fuel }
     })
 }
 
@@ -126,6 +128,46 @@ pub fn stack_of(id: u16) -> u16 {
 /// Tools never merge, matching `click_slot`.
 pub fn is_tool(id: u16) -> bool {
     book().tool.get(&id).copied().unwrap_or(false)
+}
+
+pub fn kind_of(id: u16) -> String {
+    book().kind.get(&id).cloned().unwrap_or_default()
+}
+
+/// Admin "Every item" order from `items.sort_key`: tools, food, dyes, materials, then blocks.
+pub fn admin_items() -> Vec<(u16, String)> {
+    let mut ids: Vec<u16> = book().names.keys().copied().collect();
+    ids.sort_by_key(|id| admin_sort_key(*id));
+    ids.into_iter().map(|id| (id, name_of(id))).collect()
+}
+
+fn admin_sort_key(id: u16) -> (u8, String, String, u16) {
+    let name = name_of(id);
+    let lower = name.to_ascii_lowercase();
+    let kind = kind_of(id);
+    let group = if matches!(kind.as_str(), "tool" | "rod" | "hoe" | "pail") {
+        0
+    } else if matches!(kind.as_str(), "food" | "seed") {
+        1
+    } else if lower.ends_with("dye") {
+        2
+    } else if kind != "block" {
+        3
+    } else if ["jelly", "checker", "stripe", "shimmer cloud", "cosmic star"].iter().any(|s| lower.contains(s)) {
+        7
+    } else if ["patterned tile", "terrazzo", "woven panel", "stained glass", "crystal lamp", "banner"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        6
+    } else if id < 129 {
+        4
+    } else {
+        5
+    };
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    let stem = if parts.len() >= 2 { parts[parts.len() - 2..].join(" ") } else { lower.clone() };
+    (group, stem, lower, id)
 }
 
 /// Durability a fresh tool, rod or hoe is born with. `0` means the item does not wear.
