@@ -298,18 +298,25 @@ impl Player {
                 }
                 let mut top = None;
                 for (q, r) in self.columns(self.x, self.z) {
-                    let ly = ((ny + LAYER * 0.55) / LAYER).floor() as i32;
-                    for k in (ly - 2)..=ly {
-                        if materials::is_solid(world.get(q, r, k)) {
-                            let surface = (k + 1) as f64 * LAYER;
-                            if surface <= self.y + 0.05 {
-                                top = Some(top.map(|t: f64| t.max(surface)).unwrap_or(surface));
-                            }
-                        }
+                    if let Some(ttop) = support_top(world, q, r, ny + LAYER * 0.55) {
+                        top = Some(top.map(|t: f64| t.max(ttop)).unwrap_or(ttop));
                     }
                 }
                 if let Some(t) = top {
-                    self.y = t + 0.001;
+                    self.y = t + 0.002;
+                } else {
+                    self.y = ((ny + 0.002) / LAYER).floor() * LAYER + LAYER;
+                }
+                if self.collides(world, self.x, self.y, self.z) {
+                    let mut bumped = None;
+                    for (q, r) in self.columns(self.x, self.z) {
+                        if let Some(ttop) = support_top(world, q, r, self.y + LAYER * 0.55) {
+                            bumped = Some(bumped.map(|t: f64| t.max(ttop)).unwrap_or(ttop));
+                        }
+                    }
+                    if let Some(t) = bumped {
+                        self.y = t + 0.002;
+                    }
                 }
                 self.vy = 0.0;
                 self.on_ground = true;
@@ -317,7 +324,40 @@ impl Player {
                 self.vy = 0.0;
             }
         }
+        if !self.on_ground && !self.drifting && self.vy <= 0.0
+            && (was_ground || self.collides(world, self.x, self.y - 0.01, self.z))
+            && self.collides(world, self.x, self.y - 0.01, self.z)
+        {
+            self.on_ground = true;
+        }
     }
+}
+
+fn support_top<W: Cells + ?Sized>(world: &W, q: i64, r: i64, y: f64) -> Option<f64> {
+    let ly = ((y - 1e-6) / LAYER).floor() as i32;
+    let lo = (ly - 3).max(-1);
+    for k in (lo + 1..=ly).rev() {
+        let id = world.get(q, r, k);
+        if id == materials::id::DOOR && world.meta(q, r, k) & 8 != 0 {
+            continue;
+        }
+        if id == materials::id::LADDER {
+            continue;
+        }
+        if !materials::is_solid(id) {
+            continue;
+        }
+        let bottom = k as f64 * LAYER;
+        let top = if materials::get(id).kind == materials::KIND_SLAB {
+            bottom + LAYER * 0.5
+        } else {
+            bottom + LAYER
+        };
+        if top <= y + 0.02 || (bottom < y && y <= top + 0.001) {
+            return Some(top);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -361,5 +401,42 @@ mod tests {
         p.update(&world, 0.2, 0.0, 0.0, false, false, false, false, true);
         assert!(p.crouching);
         assert!(p.eye < EYE);
+    }
+
+    #[test]
+    fn walking_stays_grounded_across_multi_substep_frames() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut p = Player::at_feet(0.0, surface + 0.02, 0.0);
+        for _ in 0..20 {
+            p.update(&world, 0.05, 0.0, 0.0, false, false, false, false, false);
+        }
+        assert!(p.on_ground);
+        let rest = p.y;
+        for _ in 0..60 {
+            p.update(&world, 0.05, 1.0, 0.0, false, false, false, true, false);
+            assert!(p.on_ground, "on_ground flickered at y {}", p.y);
+            assert!((p.y - rest).abs() < 1e-6, "vertical jitter {} vs {}", p.y, rest);
+        }
+    }
+
+    struct SlabFloor;
+    impl Cells for SlabFloor {
+        fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
+            if y == 47 { id::STONE } else if y == 48 { id::STONE_SLAB } else { 0 }
+        }
+    }
+
+    #[test]
+    fn landing_on_a_slab_snaps_to_half_layer() {
+        let world = SlabFloor;
+        let slab_top = 48.0 * LAYER + 0.5 * LAYER;
+        let mut p = Player::at_feet(0.0, slab_top + 1.2, 0.0);
+        for _ in 0..40 {
+            p.update(&world, 1.0 / 30.0, 0.0, 0.0, false, false, false, false, false);
+        }
+        assert!(p.on_ground, "y {}", p.y);
+        assert!((p.y - (slab_top + 0.002)).abs() < 0.02, "slab y {}", p.y);
+        assert!(p.y < 49.0 * LAYER - 0.1, "slab snapped to a full layer: {}", p.y);
     }
 }

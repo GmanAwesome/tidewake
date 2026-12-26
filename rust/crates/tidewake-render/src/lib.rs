@@ -345,7 +345,7 @@ impl Gpu {
         });
         let pack = packed::make(&device, &queue, format);
         let sect_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
-        let sect_slots = 4096u32;
+        let sect_slots = 16384u32;
         let pack_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pack-frame"),
             size: std::mem::size_of::<PackedFrame>() as u64,

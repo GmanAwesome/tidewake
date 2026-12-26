@@ -296,7 +296,22 @@ impl RenderWorld {
         self.sections_total = self.sections.len();
         let mut slot = 0u32;
         let slots = gpu.sect_slots();
-        let keys: Vec<SectionKey> = self.sections.keys().copied().collect();
+        let mut keys: Vec<SectionKey> = self.sections.keys().copied().collect();
+        keys.sort_by(|a, b| {
+            let da = self.sections.get(a).map(|s| {
+                let dx = s.origin[0] - cam[0];
+                let dy = s.origin[1] - cam[1];
+                let dz = s.origin[2] - cam[2];
+                dx * dx + dy * dy + dz * dz
+            }).unwrap_or(f32::MAX);
+            let db = self.sections.get(b).map(|s| {
+                let dx = s.origin[0] - cam[0];
+                let dy = s.origin[1] - cam[1];
+                let dz = s.origin[2] - cam[2];
+                dx * dx + dy * dy + dz * dz
+            }).unwrap_or(f32::MAX);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut drawn_sections = 0usize;
         for key in keys {
             let Some(section) = self.sections.get(&key) else { continue };
@@ -377,7 +392,8 @@ fn packed_frame(
 /// Section AABB against the camera-relative view-projection. Extent covers one 16×16×16 hex section.
 pub fn section_visible(origin: [f32; 3], cam: [f32; 3], vp: [[f32; 4]; 4]) -> bool {
     let min = [origin[0] - cam[0] - 1.0, origin[1] - cam[1] - 1.0, origin[2] - cam[2] - 1.0];
-    let max = [min[0] + 30.0, min[1] + 16.0 * 0.85 + 2.0, min[2] + 26.0];
+    // 16×16 pointy-top hexes span ~40 m in X and ~24 m in Z from the (q0, r0) origin.
+    let max = [min[0] + 41.0, min[1] + 16.0 * 0.85 + 2.0, min[2] + 41.0];
     aabb_in_frustum(min, max, vp)
 }
 

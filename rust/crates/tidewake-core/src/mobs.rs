@@ -275,24 +275,31 @@ impl Mob {
             self.think = 0.0;
         }
         let ny = self.y + self.vy * dt as f64;
+        let (q, r) = cell_at(self.x, self.z);
+        // Probe just under the feet so a body already sitting on a floor stays there.
+        let under = support_top(world, q, r, self.y + 0.08);
         if self.vy <= 0.0 && blocked(world, self, self.x, ny, self.z) {
-            let (q, r) = cell_at(self.x, self.z);
-            let ly = (self.y / LAYER).floor() as i32;
-            let mut top = None;
-            for k in (ly - 3..=ly).rev() {
-                if materials::is_solid(world.get(q, r, k)) {
-                    let surface = (k + 1) as f64 * LAYER;
-                    if surface <= self.y + 0.2 {
-                        top = Some(surface);
-                        break;
-                    }
-                }
+            let mut top = support_top(world, q, r, self.y.max(ny) + 0.2);
+            if top.is_none() {
+                top = Some((ny / LAYER).floor() * LAYER + LAYER);
             }
-            if let Some(top) = top {
-                self.y = top + 0.001;
+            if let Some(t) = top {
+                self.y = t + 0.001;
+            }
+            if blocked(world, self, self.x, self.y, self.z) {
+                if let Some(t2) = support_top(world, q, r, self.y + LAYER * 1.5) {
+                    self.y = t2 + 0.001;
+                }
             }
             self.vy = 0.0;
             self.on_ground = true;
+        } else if self.vy <= 0.0 && under.is_some_and(|u| (self.y - u) <= 0.10 && (ny - u) <= 0.10) {
+            self.y = under.unwrap() + 0.001;
+            self.vy = 0.0;
+            self.on_ground = true;
+        } else if self.vy > 0.0 && blocked(world, self, self.x, ny + 0.05, self.z) {
+            self.vy = 0.0;
+            self.on_ground = false;
         } else {
             self.y = ny;
             self.on_ground = false;
@@ -300,11 +307,44 @@ impl Mob {
     }
 }
 
+fn cell_span(idn: u8, ly: i32) -> Option<(f64, f64)> {
+    if idn == 0 || idn == id::WATER || !materials::is_solid(idn) {
+        return None;
+    }
+    let y0 = ly as f64 * LAYER;
+    let h = if materials::get(idn).kind == materials::KIND_SLAB { 0.5 } else { 1.0 };
+    Some((y0, y0 + h * LAYER))
+}
+
+fn support_top<W: Cells + ?Sized>(world: &W, q: i64, r: i64, y: f64) -> Option<f64> {
+    let ly = ((y - 1e-6) / LAYER).floor() as i32;
+    let lo = (ly - 3).max(-1);
+    for k in (lo + 1..=ly).rev() {
+        let Some((_, top)) = cell_span(world.get(q, r, k), k) else { continue };
+        let bottom = k as f64 * LAYER;
+        if top <= y + 0.02 || (bottom < y && y <= top + 0.001) {
+            return Some(top);
+        }
+    }
+    None
+}
+
 fn solid_at<W: Cells + ?Sized>(world: &W, x: f64, y: f64, z: f64) -> bool {
     let (q, r) = cell_at(x, z);
-    let ly = (y / LAYER).floor() as i32;
-    let idn = world.get(q, r, ly);
-    idn != 0 && materials::is_solid(idn) && idn != id::WATER
+    overlaps_solid(world, q, r, y, y + 0.02)
+}
+
+fn overlaps_solid<W: Cells + ?Sized>(world: &W, q: i64, r: i64, y0: f64, y1: f64) -> bool {
+    let ly0 = (y0 / LAYER).floor() as i32;
+    let ly1 = ((y1 - 1e-9) / LAYER).floor() as i32;
+    for ly in ly0..=ly1 {
+        if let Some((bottom, top)) = cell_span(world.get(q, r, ly), ly) {
+            if bottom < y1 && top > y0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn blocked<W: Cells + ?Sized>(world: &W, mob: &Mob, x: f64, y: f64, z: f64) -> bool {
@@ -341,5 +381,52 @@ mod tests {
         let mut hop = Mob::new("islekit", 0.0, 40.0, 0.0, 0.0);
         hop.update(0.2, &Empty, 1.0, 40.0, 0.0, 0.0, false);
         assert!(hop.walking, "an islekit bolts when you stand inside its shy radius");
+    }
+
+    struct Floor;
+    impl Cells for Floor {
+        fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
+            if (40..48).contains(&y) { id::STONE } else { 0 }
+        }
+    }
+
+    struct SlabFloor;
+    impl Cells for SlabFloor {
+        fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
+            if y == 47 { id::STONE } else if y == 48 { id::STONE_SLAB } else { 0 }
+        }
+    }
+
+    #[test]
+    fn grounded_mob_holds_a_steady_height() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::new("woolhop", 0.0, surface + 0.02, 0.0, 0.0);
+        m.on_ground = true;
+        m.vy = 0.0;
+        for _ in 0..20 {
+            m.update(1.0 / 30.0, &world, 80.0, surface, 80.0, 0.0, true);
+        }
+        let rest = m.y;
+        for _ in 0..60 {
+            m.update(1.0 / 30.0, &world, 80.0, surface, 80.0, 0.0, true);
+            assert!(m.on_ground, "mob left the ground at y {}", m.y);
+            assert!((m.y - rest).abs() < 1e-6, "vertical jitter {} vs {}", m.y, rest);
+        }
+        assert!((m.y - (surface + 0.001)).abs() < 0.01, "rest y {}", m.y);
+    }
+
+    #[test]
+    fn grounded_mob_rests_on_a_slab() {
+        let world = SlabFloor;
+        let slab_top = 48.0 * LAYER + 0.5 * LAYER;
+        let mut m = Mob::new("woolhop", 0.0, slab_top + 0.4, 0.0, 0.0);
+        m.on_ground = false;
+        m.vy = -2.0;
+        for _ in 0..40 {
+            m.update(1.0 / 30.0, &world, 80.0, slab_top, 80.0, 0.0, true);
+        }
+        assert!(m.on_ground, "y {}", m.y);
+        assert!((m.y - (slab_top + 0.001)).abs() < 0.02, "slab rest y {}", m.y);
     }
 }
