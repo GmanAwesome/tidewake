@@ -6,7 +6,7 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 use tidewake_core::chunk::{self, Chunk};
 use tidewake_core::columns::Generator;
-use tidewake_core::config::{CHUNK, LAYER, REACH, VERSION};
+use tidewake_core::config::{CHUNK, EYE, LAYER, REACH, VERSION};
 use tidewake_core::hex::{center, cell_at, chunk_of};
 use tidewake_core::lesson;
 use tidewake_core::mobs::Mob;
@@ -28,6 +28,8 @@ use tidewake_ui::{present, Bearing, Fonts, PlayPrefs, Screen, UiAction, UiInput,
 use crate::music::{self, PlayCtx};
 use crate::pool;
 use crate::sfx::{self, Cue};
+
+const EYE_FALLBACK: f64 = EYE;
 
 const GEN_PER_FRAME: usize = 2;
 const UPLOAD_PER_FRAME: usize = 3;
@@ -156,6 +158,10 @@ pub(crate) struct Game {
     pub(crate) acc: f32,
     pub(crate) prev_feet: (f64, f64, f64),
     pub(crate) render_feet: (f64, f64, f64),
+    prev_eye: f64,
+    render_eye: f64,
+    prev_mobs: Vec<(f64, f64, f64)>,
+    pub(crate) render_mobs: Vec<(f64, f64, f64)>,
     pub(crate) craft_n: u8,
     pub(crate) grid: Vec<tidewake_core::save::Slot>,
     pub(crate) cursor_item: Option<tidewake_core::save::Slot>,
@@ -315,6 +321,10 @@ impl Game {
             acc: 0.0,
             prev_feet: (0.0, 40.0, 0.0),
             render_feet: (0.0, 40.0, 0.0),
+            prev_eye: EYE_FALLBACK,
+            render_eye: EYE_FALLBACK,
+            prev_mobs: Vec::new(),
+            render_mobs: Vec::new(),
             craft_n: 2,
             grid: vec![tidewake_core::save::Slot::empty(); 4],
             cursor_item: None,
@@ -402,6 +412,11 @@ impl Game {
         self.spawn = (self.player.x, self.player.y, self.player.z);
         self.prev_feet = (self.player.x, self.player.y, self.player.z);
         self.render_feet = self.prev_feet;
+        self.prev_eye = self.player.eye_height();
+        self.render_eye = self.prev_eye;
+        self.crops.clear();
+        self.prev_mobs.clear();
+        self.render_mobs.clear();
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
         self.save.yaw = self.player.yaw;
@@ -434,6 +449,16 @@ impl Game {
         self.player.can_glide = self.save.stats.spires >= 1;
         self.player.can_updraft = self.save.stats.spires >= 2;
         self.apply_save_to_player();
+        self.restore_crops();
+    }
+
+    fn restore_crops(&mut self) {
+        self.crops.clear();
+        for edit in &self.save.edits {
+            if farm::is_crop(edit.mat) {
+                self.crops.push((edit.q, edit.r, edit.y, 0.0));
+            }
+        }
     }
 
     pub(crate) fn write_save(&mut self) {
@@ -459,6 +484,8 @@ impl Game {
         self.player.on_ground = false;
         self.prev_feet = (self.player.x, self.player.y, self.player.z);
         self.render_feet = self.prev_feet;
+        self.prev_eye = self.player.eye_height();
+        self.render_eye = self.prev_eye;
     }
 
     pub(crate) fn sync_cam(&mut self) {
@@ -524,6 +551,8 @@ impl Game {
             self.pin_camera();
         } else if self.screen == Screen::Play && self.load_err.is_none() {
             self.prev_feet = (self.player.x, self.player.y, self.player.z);
+            self.prev_eye = self.player.eye_height();
+            self.prev_mobs = self.mobs.iter().map(|m| (m.x, m.y, m.z)).collect();
             let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
             let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
             let jump_pressed = self.jump_edge;
@@ -578,6 +607,10 @@ impl Game {
                 }
             }
             self.save.stats.play += dt;
+            let walk_spd = self.player.vx.hypot(self.player.vz);
+            if self.player.on_ground && walk_spd > 0.5 && !self.player.drifting {
+                self.walk_phase += walk_spd as f32 * dt;
+            }
             let moving = self.player.on_ground && (self.player.vx.abs() + self.player.vz.abs() > 0.4);
             if moving {
                 self.step_t -= dt;
@@ -682,6 +715,23 @@ impl Game {
             self.prev_feet.1 + (self.player.y - self.prev_feet.1) * alpha,
             self.prev_feet.2 + (self.player.z - self.prev_feet.2) * alpha,
         );
+        self.render_eye = self.prev_eye + (self.player.eye_height() - self.prev_eye) * alpha;
+        self.render_mobs = self
+            .mobs
+            .iter()
+            .enumerate()
+            .map(|(i, mob)| {
+                if let Some(prev) = self.prev_mobs.get(i) {
+                    (
+                        prev.0 + (mob.x - prev.0) * alpha,
+                        prev.1 + (mob.y - prev.1) * alpha,
+                        prev.2 + (mob.z - prev.2) * alpha,
+                    )
+                } else {
+                    (mob.x, mob.y, mob.z)
+                }
+            })
+            .collect();
 
         if self.drop_sections {
             world.clear_sections();
@@ -757,6 +807,11 @@ impl Game {
                         }
                     } else {
                         self.upload_sections(world, key, lod, &ready, replace);
+                        if replace {
+                            if let Some(slot) = self.chunks.get_mut(&key) {
+                                slot.dirty = true;
+                            }
+                        }
                         uploaded += 1;
                     }
                 }
@@ -998,10 +1053,6 @@ impl Game {
         self.swing = (self.swing - dt * 3.5).max(0.0);
         if self.mining.is_some() {
             self.swing = 1.0;
-        }
-        let moving = self.player.vx.abs() + self.player.vz.abs() > 0.15;
-        if moving {
-            self.walk_phase += dt;
         }
         let show = self.screen == Screen::Play && self.cam_view == 0 && !self.hide_hud && self.load_err.is_none();
         if !show {
@@ -1897,7 +1948,9 @@ impl Game {
                     self.insert_ready(job.key, chunk);
                     if let Some(slot) = self.chunks.get_mut(&job.key) {
                         slot.ready = Some((job.edit, sections, true));
-                        slot.dirty = false;
+                        // The worker meshed this column against air. Keep it dirty
+                        // so the next remesh sees real neighbour columns.
+                        slot.dirty = true;
                         slot.pending.clear();
                     }
                 }
@@ -1935,7 +1988,7 @@ impl Game {
         let real = self.player.eye_pos();
         let (ex, ey, ez) = if self.screen == Screen::Play {
             let (x, y, z) = self.render_feet;
-            (x, y + (real.1 - self.player.y), z)
+            (x, y + self.render_eye, z)
         } else {
             real
         };
@@ -1948,7 +2001,7 @@ impl Game {
         if self.prefs.head_bob && self.player.on_ground && self.cam_view == 0 {
             let spd = self.player.vx.hypot(self.player.vz);
             if spd > 0.2 {
-                ey += (self.time * spd as f32 * 2.2).sin() as f64 * 0.04;
+                ey += (self.walk_phase * 2.2).sin() as f64 * 0.04;
             }
         }
         if self.cam_view == 0 || self.screen != Screen::Play {
@@ -2046,6 +2099,12 @@ impl Game {
         let (ncq, nlq) = shift(cq, lq);
         let (ncr, nlr) = shift(cr, lr);
         self.chunks.get(&(ncq, ncr)).map(|slot| slot.cpu.get(nlq, y, nlr)).unwrap_or(0)
+    }
+
+    pub(crate) fn mob_draw_pos(&self, index: usize) -> (f64, f64, f64) {
+        self.render_mobs.get(index).copied().unwrap_or_else(|| {
+            self.mobs.get(index).map(|m| (m.x, m.y, m.z)).unwrap_or((0.0, 0.0, 0.0))
+        })
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
@@ -2209,6 +2268,23 @@ mod music_world {
         assert!(!Screen::Skies.is_world());
         assert!(!Screen::NewSky.is_world());
         assert!(!Screen::Settings.is_world());
+    }
+
+    fn head_bob(phase: f32) -> f64 {
+        (phase * 2.2).sin() as f64 * 0.04
+    }
+
+    #[test]
+    fn head_bob_phase_follows_speed_without_jumping_when_pace_changes() {
+        let mut phase = 0.0f32;
+        let mut last = head_bob(phase);
+        // Walk, then hurry, then ease off. Absolute time * speed would jump here.
+        for (dt, spd) in [(1.0 / 60.0, 4.6f32), (1.0 / 60.0, 4.6), (1.0 / 60.0, 7.4), (1.0 / 60.0, 3.0)] {
+            phase += dt * spd;
+            let now = head_bob(phase);
+            assert!((now - last).abs() < 0.02, "bob jumped {last} -> {now}");
+            last = now;
+        }
     }
 }
 

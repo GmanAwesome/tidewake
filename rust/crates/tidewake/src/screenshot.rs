@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Folder that holds F2 shots. Sibling of `skies/`, same place as `settings.json`.
+/// When `TIDEWAKE_DATA` is set, shots live in `TIDEWAKE_DATA/snapshots`.
 pub fn snapshots_dir() -> PathBuf {
-    tidewake_core::save::skies_dir()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("snapshots")
+    snapshots_dir_for(std::env::var_os("TIDEWAKE_DATA"))
+}
+
+fn snapshots_dir_for(data: Option<std::ffi::OsString>) -> PathBuf {
+    match data {
+        Some(root) => PathBuf::from(root).join("snapshots"),
+        None => PathBuf::from("snapshots"),
+    }
 }
 
 /// `tidewake-YYYYMMDD-HHMMSS.png` in local time, as Python `strftime` writes it.
@@ -243,5 +248,12 @@ mod tests {
         assert!(name.starts_with("tidewake-"));
         assert!(name.ends_with(".png"));
         assert_eq!(name.len(), "tidewake-YYYYMMDD-HHMMSS.png".len());
+    }
+
+    #[test]
+    fn snapshots_follow_tidewake_data_without_climbing_out() {
+        let nested = snapshots_dir_for(Some(std::ffi::OsString::from("/tmp/tidewake-data")));
+        assert_eq!(nested, PathBuf::from("/tmp/tidewake-data/snapshots"));
+        assert_eq!(snapshots_dir_for(None), PathBuf::from("snapshots"));
     }
 }

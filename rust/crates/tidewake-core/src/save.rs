@@ -246,8 +246,35 @@ pub fn skies_dir() -> PathBuf {
 pub fn write(dir: &Path, save: &SkySave) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.json", save.name));
+    let tmp = dir.join(format!("{}.json.tmp", save.name));
     let text = serde_json::to_string_pretty(save).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    replace_file(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Write beside the sky, then rename over it so a crash cannot leave a half file.
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if !dest.exists() {
+                return Err(err);
+            }
+            let bak = dest.with_extension("json.bak");
+            let _ = fs::remove_file(&bak);
+            fs::rename(dest, &bak)?;
+            match fs::rename(tmp, dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&bak);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = fs::rename(&bak, dest);
+                    Err(e)
+                }
+            }
+        }
+    }
 }
 
 pub fn read(dir: &Path, name: &str) -> Result<SkySave, String> {
@@ -330,6 +357,46 @@ mod tests {
         let back = read(&dir, "round").unwrap();
         assert!((back.food - s.food).abs() < 1e-3);
         assert!(!list(&dir).iter().any(|n| n == "round") || list(&dir).contains(&"round".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chests_kilns_crops_path_and_spires_survive_a_reload() {
+        let mut s = SkySave::fresh("persist", 7, false, 4.0, 50.0, -3.0);
+        let mut chest = crate::stations::Chest::at(2, 3, 40);
+        chest.slots[0] = Slot { id: crate::craft::HEARTWOOD, count: 12, uses: 0 };
+        s.chests.push(chest);
+        let mut kiln = crate::stations::Kiln::at(4, 5, 40);
+        kiln.input = Slot { id: 1, count: 2, uses: 0 };
+        kiln.fuel = Slot { id: crate::craft::HEARTWOOD, count: 3, uses: 0 };
+        kiln.output = Slot { id: crate::craft::smelt(1).unwrap_or(1), count: 1, uses: 0 };
+        kiln.prog = 0.4;
+        s.kilns.push(kiln);
+        s.record_edit(8, 9, 41, crate::materials::id::FARMLAND, 0);
+        s.record_edit(8, 9, 42, crate::materials::id::SKYWHEAT, 2);
+        s.stats.mined = 24;
+        s.stats.tilled = 1;
+        s.stats.farmed = 1;
+        s.stats.spires = 3;
+        s.stats.achieved = vec!["first".into(), "spire".into(), "harvest".into()];
+        let dir = std::env::temp_dir().join(format!("tidewake-persist-{}", std::process::id()));
+        write(&dir, &s).unwrap();
+        write(&dir, &s).unwrap();
+        let back = read(&dir, "persist").unwrap();
+        assert_eq!(back.chests.len(), 1);
+        assert_eq!(back.chests[0].slots[0].count, 12);
+        assert_eq!(back.kilns.len(), 1);
+        assert_eq!(back.kilns[0].input.count, 2);
+        assert_eq!(back.kilns[0].fuel.count, 3);
+        assert_eq!(back.kilns[0].output.count, 1);
+        assert!((back.kilns[0].prog - 0.4).abs() < 1e-5);
+        assert!(back.edits.iter().any(|e| e.mat == crate::materials::id::SKYWHEAT && e.meta == 2));
+        assert_eq!(back.stats.mined, 24);
+        assert_eq!(back.stats.farmed, 1);
+        assert_eq!(back.stats.spires, 3, "Glide, Updraft and Tidecall stay awake");
+        assert!(back.stats.achieved.iter().any(|n| n == "harvest"));
+        assert!(dir.join("persist.json").exists());
+        assert!(!dir.join("persist.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
