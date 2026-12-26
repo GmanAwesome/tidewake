@@ -737,11 +737,15 @@ mod tests {
         let lit = build(&open, false);
         let open_sky = lit.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
         assert_eq!(open_sky, 15, "open turf keeps full sky");
-        open.sky_span[tidewake_core::stream::sky_span_index(2, 2)] = 1;
+        open.sky_span = [1; 18 * 18];
         let shaded = build(&open, false);
+        // Top faces sample the air above the turf. That air has the turf below it
+        // and the overhead island above it, so Python stores cave sky 0.22.
         let shade_sky = shaded.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
-        assert_eq!(shade_sky, 9, "a roof in a higher section drops sky to 0.62");
-        open.sky_span[tidewake_core::stream::sky_span_index(2, 2)] = 1 | 4;
+        assert_eq!(shade_sky, 3, "a roof in a higher section darkens the turf top");
+        let side_sky = shaded.packed_opaque.verts.iter().filter(|v| v.normal_idx < 6).map(|v| v.sky).min().unwrap();
+        assert_eq!(side_sky, 9, "open sides under a higher island use sky 0.62");
+        open.sky_span = [1 | 4; 18 * 18];
         let cave = build(&open, false);
         let cave_sky = cave.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
         assert_eq!(cave_sky, 3, "roofed and floored cells use cave sky 0.22");
