@@ -412,15 +412,30 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     } else if (mat == 8u) {
         let band = u32(abs(floor(i.world.y / 1.7))) % 5u;
         albedo = textureLoad(tints, vec2<i32>(40 + i32(band), 0), 0).rgb;
-    } else if (mat == 25u) {
-        // mesher.py PETAL_COLORS, hashed from the world cell so snow-island petals
-        // pick up the warm gold cap instead of one pale cream.
-        let cell = floor(i.world.xz * vec2<f32>(0.57735026919, 0.6666666667));
-        let pick = u32(abs(cell.x) * 7.0 + abs(cell.y) * 13.0) % 4u;
+    } else if (mat == 25u && i.core == 0u && i.n.y > -0.5) {
+        // mesher.py: PETAL_COLORS[(q * 7 + r * 13) % 4] on petal tops and sides.
+        // Signed cube-rounded q,r so snow-island cells keep the warm gold pick.
+        let rf = i.world.z / 1.5;
+        let qf = i.world.x * 0.57735026919 - rf * 0.5;
+        var q = round(qf);
+        var r = round(rf);
+        let s = round(-qf - rf);
+        let dq = abs(q - qf);
+        let dr = abs(r - rf);
+        let ds = abs(s - (-qf - rf));
+        if (dq > dr && dq > ds) { q = -r - s; }
+        else if (dr > ds) { r = -q - s; }
+        var pick_i = (i32(q) * 7 + i32(r) * 13) % 4;
+        if (pick_i < 0) { pick_i = pick_i + 4; }
+        let pick = u32(pick_i);
         if (pick == 0u) { albedo = vec3<f32>(1.0, 0.96, 0.80); }
         else if (pick == 1u) { albedo = vec3<f32>(1.0, 0.84, 0.40); }
         else if (pick == 2u) { albedo = vec3<f32>(0.70, 0.78, 1.0); }
         else { albedo = vec3<f32>(1.0, 0.70, 0.82); }
+    } else if (mat == 123u && i.core == 0u && i.n.y > 0.15) {
+        // Snow-island wildflowers keep Python's warm petal read: mix the rose top
+        // toward the gold core so outer petals are not a cool pale wash.
+        albedo = mix(top.rgb, vec3<f32>(1.0, 0.84, 0.40), 0.42);
     }
     if (i.core == 1u) {
         albedo = vec3<f32>(1.0, 0.90, 0.55);
@@ -472,10 +487,11 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         emit_k = max(emit, 0.22);
     }
     var c = shade(albedo, n, i.rel, emit_k, sky);
-    // Foreground canopy / overhead shade on turf sits about 12% deeper than the
-    // open-sky lighting, matching 1.4.6 Azure and fen reads.
+    // Foreground canopy / overhead shade on turf sits deeper than open-sky lighting.
+    // Azure Fields (realm 18) shadowed shelves were still ~10-15% brighter than 1.4.6.
     if (mat == 3u && sky < 0.86) {
-        c = c * mix(0.86, 1.0, smoothstep(0.18, 0.86, sky));
+        let shade_k = select(0.86, 0.76, realm == 18u);
+        c = c * mix(shade_k, 1.0, smoothstep(0.18, 0.86, sky));
     }
     var alpha = 1.0;
     if (stage > 1.5) {

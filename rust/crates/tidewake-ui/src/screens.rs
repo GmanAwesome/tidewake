@@ -220,6 +220,9 @@ pub struct UiModel {
     pub biome: String,
     pub admin_items: Vec<(u16, String)>,
     pub admin_scroll: i32,
+    pub raining: bool,
+    pub dusk_critters: bool,
+    pub pos_next_is_2: bool,
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -726,7 +729,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                 }
                 let by = from_bottom(fh, 14.0 + size + 46.0, 0.0);
                 if model.dev {
-                    draw_dev_overlay(ui, model, fw, by);
+                    draw_dev_overlay(ui, model, fw, by - 4.0);
                 } else {
                     for k in 0..10 {
                         let x = hx + k as f32 * 20.0 + 8.0;
@@ -1438,12 +1441,20 @@ fn admin_buttons(panel: Button) -> Vec<(Button, String, String)> {
         ("noclip", "Noclip"),
         ("speed-", "Speed -"),
         ("speed+", "Speed +"),
-        ("speed", "Reset speed"),
         ("tide-light", "Lighttide"),
         ("tide-dusk", "Dusktide"),
+        ("weather", "Rain"),
         ("heal", "Heal + feed"),
+        ("killmobs", "Clear creatures"),
+        ("mobs", "Gloomlings"),
+        ("spawn-woolhop", "Spawn woolhop"),
+        ("spawn-pebblebeak", "Spawn pebblebeak"),
+        ("spawn-mossback", "Spawn mossback"),
+        ("spawn-gloomling", "Spawn gloomling"),
         ("tp-spire", "Go to spire"),
-        ("tp-spawn", "Go to spawn"),
+        ("pos", "Set pos1 / pos2"),
+        ("undo", "Undo last fill"),
+        ("clearinv", "Empty backpack"),
     ];
     let bw = 150.0;
     let bh = 32.0;
@@ -1510,6 +1521,13 @@ fn draw_admin(ui: &mut Writer, model: &UiModel, input: &UiInput, fw: f32, fh: f3
             "fly" => format!("Flying: {}", if model.drifting { "on" } else { "off" }),
             "noclip" => format!("Noclip: {}", if model.noclip { "on" } else { "off" }),
             "speed-" | "speed+" => format!("{label} ({:.0})", model.fly_speed),
+            "weather" => {
+                if model.raining { "Clear skies".into() } else { "Rain".into() }
+            }
+            "mobs" => format!("Gloomlings: {}", if model.dusk_critters { "on" } else { "off" }),
+            "pos" => {
+                if model.pos_next_is_2 { "Set pos2".into() } else { "Set pos1".into() }
+            }
             _ => label,
         };
         pill(ui, b, &shown, false, input);

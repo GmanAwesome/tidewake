@@ -917,6 +917,25 @@ impl Game {
             }
             "tp-spire" => self.teleport_spire(),
             "tp-spawn" => self.teleport_spawn(),
+            "weather" => {
+                self.raining = !self.raining;
+                self.toast(if self.raining { "Weather: rain" } else { "Weather: clear" }, "", 2.0);
+            }
+            "killmobs" => self.clear_creatures(),
+            "mobs" => self.toggle_gloomlings(),
+            "spawn-woolhop" => self.spawn_creature("woolhop"),
+            "spawn-pebblebeak" => self.spawn_creature("pebblebeak"),
+            "spawn-mossback" => self.spawn_creature("mossback"),
+            "spawn-gloomling" => self.spawn_creature("gloomling"),
+            "pos" => {
+                if self.pos1.is_none() || self.pos2.is_some() {
+                    self.mark_pos(true);
+                } else {
+                    self.mark_pos(false);
+                }
+            }
+            "undo" => self.undo_fill(),
+            "clearinv" => self.empty_backpack(),
             _ => {}
         }
     }
@@ -961,7 +980,28 @@ impl Game {
             "weather" => {
                 let arg = args.first().copied().unwrap_or("");
                 self.raining = arg.starts_with('r');
+                self.toast(if self.raining { "Weather: rain" } else { "Weather: clear" }, "", 2.0);
             }
+            "killmobs" | "kill" | "butcher" => self.clear_creatures(),
+            "mobs" => {
+                let on = args.first().map(|a| matches!(*a, "on" | "1" | "true")).unwrap_or(!self.prefs.dusk_critters);
+                if on != self.prefs.dusk_critters {
+                    self.toggle_gloomlings();
+                }
+            }
+            "spawn" => {
+                if let Some(kind) = args.first() {
+                    self.spawn_creature(kind);
+                } else {
+                    self.toast("Use /spawn woolhop", "woolhop, pebblebeak, mossback, gloomling", 3.0);
+                }
+            }
+            "pos1" => self.mark_pos(true),
+            "pos2" => self.mark_pos(false),
+            "undo" => self.undo_fill(),
+            "clearinv" => self.empty_backpack(),
+            "fill" => self.fill_marked(args.first().copied()),
+            "clear" => self.fill_marked(Some("air")),
             "give" => self.give_named(&args),
             "heal" => {
                 self.save.health = 20.0;
@@ -1100,6 +1140,137 @@ impl Game {
         } else {
             self.toast("No sleeping spire nearby", "", 3.0);
         }
+    }
+
+    fn clear_creatures(&mut self) {
+        let n = self.mobs.len();
+        self.mobs.clear();
+        self.toast(format!("Cleared {n} creatures"), "", 2.0);
+    }
+
+    fn toggle_gloomlings(&mut self) {
+        self.prefs.dusk_critters = !self.prefs.dusk_critters;
+        if !self.prefs.dusk_critters {
+            self.mobs.retain(|m| m.kind != "gloomling" && m.kind != "brute");
+        }
+        self.toast(
+            if self.prefs.dusk_critters { "Dusk gloomlings on" } else { "Dusk gloomlings off" },
+            "",
+            2.0,
+        );
+    }
+
+    fn spawn_creature(&mut self, kind: &str) {
+        let kind = match kind {
+            "woolhop" => "woolhop",
+            "pebblebeak" => "pebblebeak",
+            "mossback" => "mossback",
+            "gloomling" => "gloomling",
+            "islekit" => "islekit",
+            "fairy" => "fairy",
+            "skywhale" => "skywhale",
+            "brute" => "brute",
+            _ => {
+                self.toast("No such creature", "woolhop, pebblebeak, mossback, gloomling", 3.0);
+                return;
+            }
+        };
+        let x = self.player.x + 3.0;
+        let z = self.player.z;
+        let y = if matches!(kind, "fairy" | "skywhale") { self.player.y + 2.0 } else { self.player.y };
+        self.mobs.push(tidewake_core::mobs::Mob::new(kind, x, y, z, 0.4));
+        self.toast(format!("Spawned {kind}"), "", 2.0);
+    }
+
+    fn look_cell(&self) -> (i64, i64, i32) {
+        let ((ex, ey, ez), (dx, dy, dz)) = self.aim();
+        let (hit, _) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
+        hit.unwrap_or_else(|| {
+            let (q, r) = cell_at(self.player.x, self.player.z);
+            (q, r, (self.player.y / tidewake_core::config::LAYER).floor() as i32 - 1)
+        })
+    }
+
+    fn mark_pos(&mut self, first: bool) {
+        let cell = self.look_cell();
+        if first {
+            self.pos1 = Some(cell);
+            self.pos2 = None;
+            self.toast("pos1 set", format!("q {}  r {}  layer {}", cell.0, cell.1, cell.2), 2.5);
+        } else {
+            self.pos2 = Some(cell);
+            self.toast("pos2 set", format!("q {}  r {}  layer {}", cell.0, cell.1, cell.2), 2.5);
+        }
+    }
+
+    fn empty_backpack(&mut self) {
+        self.save.ensure_inv();
+        for slot in self.save.hotbar.iter_mut().chain(self.save.bag.iter_mut()) {
+            *slot = Slot::empty();
+        }
+        self.toast("Backpack emptied", "", 2.0);
+    }
+
+    fn fill_marked(&mut self, name: Option<&str>) {
+        let Some(name) = name else {
+            self.toast("Use /fill stone", "Mark a box with /pos1 and /pos2 first.", 3.0);
+            return;
+        };
+        let mat = if matches!(name, "air" | "nothing" | "empty") {
+            0
+        } else if let Some(id) = tidewake_core::materials::id_named(name) {
+            id
+        } else {
+            self.toast(format!("Not a block: {name}"), "e.g. stone, glass, planks", 3.0);
+            return;
+        };
+        let (Some(a), Some(b)) = (self.pos1, self.pos2) else {
+            self.toast("Mark a box first", "Look at a cell and type /pos1, then another and /pos2.", 4.0);
+            return;
+        };
+        let (qa, qb) = (a.0.min(b.0), a.0.max(b.0));
+        let (ra, rb) = (a.1.min(b.1), a.1.max(b.1));
+        let (ya, yb) = (a.2.min(b.2), a.2.max(b.2));
+        let vol = (qb - qa + 1) * (rb - ra + 1) * (yb - ya + 1) as i64;
+        if vol > 200_000 {
+            self.toast("That box is too big", format!("{vol} cells; the limit is 200,000."), 3.0);
+            return;
+        }
+        let mut backup = Vec::new();
+        let mut n = 0usize;
+        for q in qa..=qb {
+            for r in ra..=rb {
+                for y in ya.max(0)..=yb.min(tidewake_core::config::LAYERS - 1) {
+                    let old = self.get(q, r, y);
+                    if old == mat {
+                        continue;
+                    }
+                    if old == id::DORMANT_SPIRE || old == id::AWAKE_SPIRE {
+                        continue;
+                    }
+                    backup.push((q, r, y, old));
+                    self.set_cell(q, r, y, mat, 0);
+                    n += 1;
+                }
+            }
+        }
+        self.undo.push(backup);
+        if self.undo.len() > 5 {
+            self.undo.remove(0);
+        }
+        self.toast(format!("Changed {n} cells"), "Type /undo to take it back.", 3.0);
+    }
+
+    fn undo_fill(&mut self) {
+        let Some(last) = self.undo.pop() else {
+            self.toast("Nothing to undo", "", 2.0);
+            return;
+        };
+        let n = last.len();
+        for (q, r, y, mat) in last {
+            self.set_cell(q, r, y, mat, 0);
+        }
+        self.toast(format!("Undid {n} cells"), "", 2.0);
     }
 
     fn place_feet(&mut self, x: f64, y: f64, z: f64) {

@@ -66,6 +66,15 @@ pub fn hex_sdf(px: f64, pz: f64) -> f64 {
     (x * x + y * y).sqrt() * if y > 0.0 { 1.0 } else { -1.0 }
 }
 
+/// Every cell from the centre out through `radius`, matching `hexgrid.spiral`.
+pub fn spiral(q: i64, r: i64, radius: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for k in 0..=radius.max(0) {
+        out.extend(ring(q, r, k));
+    }
+    out
+}
+
 pub fn ring(q: i64, r: i64, radius: i64) -> Vec<(i64, i64)> {
     if radius == 0 {
         return vec![(q, r)];

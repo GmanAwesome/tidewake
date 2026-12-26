@@ -35,9 +35,7 @@ pub struct CpuMesh {
 
 /// What a section mesh carries.
 ///
-/// `opaque.idx` is non-empty when the section should be uploaded (the worker
-/// drops a section whose opaque index list is empty). The GPU draws
-/// `packed_opaque`, `packed_cutout`, and `packed_translucent`.
+/// The GPU draws `packed_opaque`, `packed_cutout`, and `packed_translucent`.
 pub struct MeshData {
     pub opaque: CpuMesh,
     pub cutout: CpuMesh,

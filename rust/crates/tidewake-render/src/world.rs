@@ -60,8 +60,6 @@ struct Section {
     trans: Option<PackedBufs>,
     lights: Vec<tidewake_mesh::PointLight>,
     origin: [f32; 3],
-    #[allow(dead_code)]
-    lod: u8,
 }
 
 struct DrawSlot {
@@ -165,7 +163,6 @@ impl RenderWorld {
             trans: self.gpu.upload_packed(&mesh.packed_translucent.verts, &mesh.packed_translucent.idx),
             lights: mesh.lights.clone(),
             origin,
-            lod: key.lod,
         };
         if section.opaque.is_none() && section.cutout.is_none() && section.trans.is_none() {
             self.sections.remove(&key);

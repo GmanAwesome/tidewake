@@ -268,6 +268,8 @@ pub struct Spawn {
     pub yaw: f32,
     pub pitch: f32,
     pub realm: u8,
+    /// Spire the site was picked from, if any. Used to face the wanderer after settling.
+    pub spire: Option<(i64, i64)>,
 }
 
 pub fn find_spawn(gen: &Generator) -> Spawn {
@@ -356,6 +358,7 @@ pub fn find_spawn(gen: &Generator) -> Spawn {
         yaw: 0.0,
         pitch: 4.0f32.to_radians(),
         realm: 0,
+        spire: None,
     }
 }
 
@@ -383,7 +386,111 @@ fn spawn_at(gen: &Generator, q: i64, r: i64, sp: Option<&SpireSite>) -> Spawn {
         yaw,
         pitch: 4.0f32.to_radians(),
         realm: col.realm,
+        spire: sp.map(|s| (s.q, s.r)),
     }
+}
+
+fn chunk_local(q: i64, r: i64) -> ((i32, i32), i32, i32) {
+    let cq = q.div_euclid(CHUNK as i64) as i32;
+    let cr = r.div_euclid(CHUNK as i64) as i32;
+    let lq = q.rem_euclid(CHUNK as i64) as i32;
+    let lr = r.rem_euclid(CHUNK as i64) as i32;
+    ((cq, cr), lq, lr)
+}
+
+fn world_get(chunks: &std::collections::HashMap<(i32, i32), Chunk>, q: i64, r: i64, y: i32) -> Option<u8> {
+    let (key, lq, lr) = chunk_local(q, r);
+    chunks.get(&key).map(|c| c.get(lq, y, lr))
+}
+
+fn world_column_top(chunks: &std::collections::HashMap<(i32, i32), Chunk>, q: i64, r: i64) -> Option<i32> {
+    let (key, lq, lr) = chunk_local(q, r);
+    let chunk = chunks.get(&key)?;
+    for y in (0..LAYERS).rev() {
+        if crate::materials::is_solid(chunk.get(lq, y, lr)) {
+            return Some(y);
+        }
+    }
+    Some(-1)
+}
+
+fn world_realm(chunks: &std::collections::HashMap<(i32, i32), Chunk>, q: i64, r: i64) -> Option<u8> {
+    let (key, lq, lr) = chunk_local(q, r);
+    let chunk = chunks.get(&key)?;
+    chunk.realm.get((lq * CHUNK + lr) as usize).copied()
+}
+
+/// After a new sky loads, stand on an open generated clearing.
+///
+/// `find_spawn` uses the generator column top, which is the main island. Sky-tier
+/// islands sit above that, so Python `session.finish_loading` searches nearby
+/// using `world.column_top` (the highest solid) and moves the wanderer there.
+pub fn settle_spawn(chunks: &std::collections::HashMap<(i32, i32), Chunk>, site: Spawn) -> Spawn {
+    use crate::hex::{center, spiral};
+    use crate::materials::id;
+    let ground = [id::TURF, id::SAND, id::SNOW, id::STONE, id::BASALT, id::ROSESTONE, id::LOAM];
+
+    let good = |a: i64, b: i64, open_r: i64, picky: bool| -> Option<i32> {
+        let top = world_column_top(chunks, a, b)?;
+        if top < 0 {
+            return None;
+        }
+        let surface = world_get(chunks, a, b, top)?;
+        if !ground.contains(&surface) {
+            return None;
+        }
+        if picky {
+            let realm = world_realm(chunks, a, b)?;
+            if matches!(realm, 1 | 5 | 7) {
+                return None;
+            }
+        }
+        let above1 = world_get(chunks, a, b, top + 1)?;
+        let above2 = world_get(chunks, a, b, top + 2)?;
+        if above1 != 0 && above1 != id::PETALS {
+            return None;
+        }
+        if above2 != 0 {
+            return None;
+        }
+        for (c, d) in spiral(a, b, open_r) {
+            let t = world_column_top(chunks, c, d)?;
+            if t > top + 1 {
+                return None;
+            }
+        }
+        Some(top)
+    };
+
+    let mut spot = None;
+    for (open_r, picky, reach) in [(4, true, 22), (2, false, 20)] {
+        for (a, b) in spiral(site.q, site.r, reach) {
+            if let Some(top) = good(a, b, open_r, picky) {
+                spot = Some((a, b, top));
+                break;
+            }
+        }
+        if spot.is_some() {
+            break;
+        }
+    }
+
+    let mut out = site;
+    if let Some((a, b, top)) = spot {
+        let (x, z) = center(a, b);
+        out.q = a;
+        out.r = b;
+        out.top = top;
+        out.x = x;
+        out.z = z;
+        out.y = (top as f64 + 1.0) * crate::config::LAYER + 0.001;
+        out.realm = world_realm(chunks, a, b).unwrap_or(site.realm);
+        if let Some((sq, sr)) = site.spire {
+            let (sx, sz) = center(sq, sr);
+            out.yaw = (sx - x).atan2(-(sz - z)) as f32;
+        }
+    }
+    out
 }
 
 pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
@@ -1408,7 +1515,7 @@ mod tests {
     use super::*;
     use crate::columns::{size_class, MainScale, SizeClass};
     use crate::settings::Settings;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn caves_sit_under_a_solid_roof() {
@@ -1507,6 +1614,31 @@ mod tests {
         assert!((s.yaw.to_degrees() - -64.12781030451268).abs() < 0.05, "yaw {}", s.yaw.to_degrees());
         assert!((s.pitch.to_degrees() - 4.0).abs() < 1e-4);
         assert!((crate::config::LAYER - 0.85).abs() < 1e-12);
+    }
+
+    #[test]
+    fn seed_7_settled_spawn_stands_on_the_upper_clearing() {
+        let g = Generator::new(7, Settings::default());
+        let site = find_spawn(&g);
+        assert_eq!((site.q, site.r, site.top), (341, -247, 98));
+        let (cq, cr) = crate::hex::chunk_of(site.q, site.r);
+        let mut chunks = HashMap::new();
+        for dq in -2..=2 {
+            for dr in -2..=2 {
+                chunks.insert((cq + dq, cr + dr), generate(&g, cq + dq, cr + dr));
+            }
+        }
+        let settled = settle_spawn(&chunks, site);
+        assert!(
+            settled.y > 170.0,
+            "seed 7 should settle on the upper island clearing, got y={} top={} at {},{}",
+            settled.y,
+            settled.top,
+            settled.q,
+            settled.r
+        );
+        assert!((settled.y - 188.701).abs() < 0.01, "Python 1.4.6 seed 7 feet {}, got {}", 188.701, settled.y);
+        assert_eq!((settled.q, settled.r, settled.top), (342, -245, 221));
     }
 
     #[test]

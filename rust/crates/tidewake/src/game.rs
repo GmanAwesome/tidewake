@@ -70,6 +70,10 @@ pub(crate) struct Slot {
     pub(crate) dirty: bool,
     /// Section rows still waiting for a remesh snapshot.
     pub(crate) pending: Vec<i32>,
+    /// Bumped when a neighbouring column arrives or an edit lands.
+    pub(crate) mesh_stamp: u64,
+    /// `mesh_stamp` captured when the in-flight remesh snapshot was taken.
+    pub(crate) snap_stamp: u64,
 }
 
 pub(crate) struct Game {
@@ -183,6 +187,11 @@ pub(crate) struct Game {
     swing: f32,
     /// Python `session.walk`: advances while moving, drives the held-item bob.
     walk_phase: f32,
+    /// True for a newly dreamed sky, so loading can settle spawn like Python `finish_loading`.
+    fresh_sky: bool,
+    pub(crate) pos1: Option<(i64, i64, i32)>,
+    pub(crate) pos2: Option<(i64, i64, i32)>,
+    pub(crate) undo: Vec<Vec<(i64, i64, i32, u8)>>,
 }
 
 pub(crate) struct Loose {
@@ -344,6 +353,10 @@ impl Game {
             spawn_salt: 1,
             swing: 0.0,
             walk_phase: 0.0,
+            fresh_sky: false,
+            pos1: None,
+            pos2: None,
+            undo: Vec::new(),
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -390,6 +403,10 @@ impl Game {
         self.load_frac = 0.0;
         self.load_err = None;
         self.screen = Screen::Loading;
+        self.fresh_sky = !tutorial;
+        self.pos1 = None;
+        self.pos2 = None;
+        self.undo.clear();
         if tutorial {
             let (x, y, z) = lesson::spawn();
             self.player = Player::at_feet(x, y, z);
@@ -444,6 +461,7 @@ impl Game {
     pub(crate) fn load_named(&mut self, name: &str) {
         let Ok(saved) = save::read(&save::skies_dir(), name) else { return };
         self.begin(saved.tutorial, saved.seed);
+        self.fresh_sky = false;
         self.save = saved;
         self.save.ensure_inv();
         self.player.can_glide = self.save.stats.spires >= 1;
@@ -823,6 +841,9 @@ impl Game {
             if !slot.dirty {
                 continue;
             }
+            if !self.mesh_neighbors_ready(key) {
+                continue;
+            }
             if slot.pending.is_empty() {
                 let cam_sy = (self.cam.y / (16.0 * tidewake_core::config::LAYER)).floor() as i32;
                 let mut sys = slot.cpu.solid_sections();
@@ -841,6 +862,9 @@ impl Game {
             let batch: Vec<i32> = self.chunks.get_mut(&key).map(|s| s.pending.drain(..take).collect()).unwrap_or_default();
             snaps_left -= batch.len();
             let snaps = self.section_snaps(key, lod, &batch);
+            if let Some(slot) = self.chunks.get_mut(&key) {
+                slot.snap_stamp = slot.mesh_stamp;
+            }
             self.pool.push_remesh(dist, key, self.world_version, self.edit_version, lod, snaps);
             self.queued.insert(key);
             if let Some(slot) = self.chunks.get_mut(&key) {
@@ -857,9 +881,13 @@ impl Game {
             self.fps_n = 0;
         }
         if self.screen == Screen::Loading && self.load_err.is_none() {
-            let ready = self.chunks.keys().filter(|(a, b)| (a - cq).abs().max((b - cr).abs()) <= 1).count();
-            self.load_frac = (ready as f32 / 9.0).clamp(0.0, 1.0);
-            if ready >= 9 && std::env::var("TIDEWAKE_HOLD").ok().as_deref() != Some("loading") {
+            let ready = self.chunks.keys().filter(|(a, b)| (a - cq).abs().max((b - cr).abs()) <= 2).count();
+            self.load_frac = (ready as f32 / 25.0).clamp(0.0, 1.0);
+            if ready >= 25 && std::env::var("TIDEWAKE_HOLD").ok().as_deref() != Some("loading") {
+                if self.fresh_sky {
+                    self.settle_new_sky_spawn();
+                    self.fresh_sky = false;
+                }
                 self.load_frac = 1.0;
                 self.screen = Screen::Play;
                 log::info!("sky ready, walking");
@@ -910,10 +938,12 @@ impl Game {
             slot.cpu.set(lq, y, lr, mat);
             slot.cpu.set_meta(lq, y, lr, meta);
             slot.dirty = true;
+            slot.mesh_stamp = slot.mesh_stamp.wrapping_add(1);
         }
         for (ncq, ncr) in tidewake_core::stream::dirty_neighbors(cq, cr, lq, lr) {
             if let Some(n) = self.chunks.get_mut(&(ncq, ncr)) {
                 n.dirty = true;
+                n.mesh_stamp = n.mesh_stamp.wrapping_add(1);
             }
         }
         self.save.record_edit(q, r, y, mat, meta);
@@ -1609,16 +1639,14 @@ impl Game {
                 tidewake_core::biomes::REALM_NAMES.get(realm).copied().unwrap_or("?").to_string()
             },
             admin_items: if self.screen == Screen::Admin {
-                (1..400u16)
-                    .filter_map(|id| {
-                        let name = tidewake_core::craft::name_of(id);
-                        (!name.starts_with("item ")).then_some((id, name))
-                    })
-                    .collect()
+                tidewake_core::craft::admin_items()
             } else {
                 Vec::new()
             },
             admin_scroll: self.admin_scroll,
+            raining: self.raining,
+            dusk_critters: self.prefs.dusk_critters,
+            pos_next_is_2: self.pos1.is_some() && self.pos2.is_none(),
         }
     }
 
@@ -1976,12 +2004,81 @@ impl Game {
             self.cam.z,
             self.prefs.view_distance,
         );
-        self.chunks.insert(key, Slot { cpu, ready: None, lod, dirty: true, pending: Vec::new() });
+        self.chunks.insert(key, Slot {
+            cpu,
+            ready: None,
+            lod,
+            dirty: true,
+            pending: Vec::new(),
+            mesh_stamp: 1,
+            snap_stamp: 0,
+        });
+        // Hex-adjacent columns, including the diagonal seams `(1, -1)` and `(-1, 1)`.
         for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
             if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
                 n.dirty = true;
+                n.mesh_stamp = n.mesh_stamp.wrapping_add(1);
+                n.pending.clear();
             }
         }
+        // Square-diagonal columns fill the padded snapshot corners Python `pad_chunk` copies.
+        for (dq, dr) in [(1, 1), (-1, -1)] {
+            if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
+                n.dirty = true;
+                n.mesh_stamp = n.mesh_stamp.wrapping_add(1);
+                n.pending.clear();
+            }
+        }
+    }
+
+    fn mesh_neighbors_ready(&self, key: (i32, i32)) -> bool {
+        let far = self.prefs.far_distance.max(self.prefs.view_distance);
+        let limit = tidewake_core::stream::load_radius(far);
+        for a in -1..=1 {
+            for b in -1..=1 {
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                let n = (key.0 + a, key.1 + b);
+                if self.chunks.contains_key(&n) {
+                    continue;
+                }
+                if tidewake_core::stream::column_distance(n.0, n.1, self.cam.x, self.cam.z) <= limit {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn settle_new_sky_spawn(&mut self) {
+        let site = chunk::find_spawn(&self.gen);
+        let mut map = std::collections::HashMap::new();
+        for (key, slot) in &self.chunks {
+            map.insert(*key, slot.cpu.clone());
+        }
+        let settled = chunk::settle_spawn(&map, site);
+        self.player = tidewake_core::player::Player::at_feet(settled.x, settled.y, settled.z);
+        self.player.yaw = settled.yaw;
+        self.player.pitch = settled.pitch;
+        self.spawn = (settled.x, settled.y, settled.z);
+        self.prev_feet = self.spawn;
+        self.render_feet = self.spawn;
+        self.save.x = settled.x;
+        self.save.y = settled.y;
+        self.save.z = settled.z;
+        self.save.yaw = settled.yaw;
+        self.save.pitch = settled.pitch;
+        self.sync_cam();
+        log::info!(
+            "settled spawn at {:.1}, feet {:.1}, {:.1} q {} r {} top {}",
+            settled.x,
+            settled.y,
+            settled.z,
+            settled.q,
+            settled.r,
+            settled.top
+        );
     }
 
     pub(crate) fn view_cam(&self) -> (f64, f64, f64, f32, f32) {
@@ -2056,7 +2153,8 @@ impl Game {
         }
         if let Some(slot) = self.chunks.get_mut(&key) {
             slot.lod = lod;
-            slot.dirty = !slot.pending.is_empty();
+            let neighbors_changed = slot.mesh_stamp != slot.snap_stamp;
+            slot.dirty = !slot.pending.is_empty() || neighbors_changed;
         }
     }
 
