@@ -222,16 +222,20 @@ impl ApplicationHandler for App {
                         KeyCode::F1 if down && game.screen == Screen::Play => game.hide_hud = !game.hide_hud,
                         KeyCode::F2 if down => self.want_shot = true,
                         KeyCode::F3 if down && game.screen == Screen::Play => game.show_debug = !game.show_debug,
-                        KeyCode::F4 if down && game.screen == Screen::Play => game.dev = !game.dev,
-                        KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => {
-                            game.player.drifting = !game.player.drifting;
+                        KeyCode::F4 if down && matches!(game.screen, Screen::Play | Screen::Admin) => {
+                            game.set_dev(!game.dev);
                         }
+                        KeyCode::F7 if down && matches!(game.screen, Screen::Play | Screen::Admin) => game.toggle_admin(),
+                        KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => game.toggle_fly(),
+                        KeyCode::KeyN if down && game.screen == Screen::Play && game.dev => game.toggle_noclip(),
+                        KeyCode::BracketLeft if down && game.screen == Screen::Play && game.dev => game.nudge_fly_speed(false),
+                        KeyCode::BracketRight if down && game.screen == Screen::Play && game.dev => game.nudge_fly_speed(true),
                         KeyCode::F5 if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::KeyV if down && game.screen == Screen::Play && game.panel.is_some() => game.withdraw_panel(),
                         KeyCode::KeyV if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.screen == Screen::NewSky => game.ui_in.enter = true,
                         KeyCode::Backspace if down && game.screen == Screen::NewSky => game.ui_in.backspace = true,
-                        KeyCode::Slash if down && game.screen == Screen::Play => {
+                        KeyCode::Slash if down && matches!(game.screen, Screen::Play | Screen::Admin) => {
                             game.command = Some(String::new());
                             game.keys = game::Keys::idle();
                             game.jump_edge = false;
@@ -240,6 +244,10 @@ impl ApplicationHandler for App {
                         KeyCode::Escape if down => {
                             if game.command.is_some() {
                                 game.command = None;
+                                return;
+                            }
+                            if game.screen == Screen::Admin {
+                                game.close_admin();
                                 return;
                             }
                             if game.container_open() || game.screen == Screen::Journal || game.screen == Screen::Settings && game.menu_from == Screen::Pause {
@@ -483,13 +491,9 @@ impl ApplicationHandler for App {
                     ));
                 }
                 self.frames = self.frames.saturating_add(1);
-                if let Some(game) = self.game.as_ref() {
-                    if let Some(pace) = frame_pace(game) {
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_draw + pace));
-                    } else {
-                        event_loop.set_control_flow(ControlFlow::Poll);
-                    }
-                }
+                // Pacing lives in about_to_wait so a Windows 15.6 ms timer cannot
+                // stretch a capped frame. VSync with no FPS cap stays on Poll.
+                event_loop.set_control_flow(ControlFlow::Poll);
                 if self.frame_limit.is_some_and(|lim| self.frames >= lim) {
                     log::info!(
                         "drew {} frame(s) at {:.0} fps, {} chunks, {} tris, {} ui, last gen {:.1} ms, cam y {:.1} (layer {:.0})",
@@ -525,14 +529,35 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.as_ref() else { return };
+        let pace = self.game.as_ref().and_then(frame_pace);
+        if let Some(pace) = pace {
+            let target = self.last_draw + pace;
+            let now = Instant::now();
+            // Sleep on the OS timer until the last ~1.5 ms, then spin. Windows'
+            // default 15.6 ms granularity would otherwise alternate ~16 ms and
+            // ~31 ms presents when a 60 fps cap is set.
+            if now + FRAME_SPIN < target {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(target - FRAME_SPIN));
+                return;
+            }
+            while Instant::now() < target {
+                std::hint::spin_loop();
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
         }
+        window.request_redraw();
     }
 }
 
+/// Last slice of a capped frame. Short enough not to hog the CPU, long enough
+/// to hide Windows' ~15.6 ms wait granularity.
+const FRAME_SPIN: std::time::Duration = std::time::Duration::from_micros(1500);
+
 /// How long to wait before the next redraw. Menus stay at 60 when VSync and the limit are both off.
+/// `None` means uncapped: VSync (when on) paces the present, and the loop polls.
 fn frame_pace(game: &Game) -> Option<std::time::Duration> {
     let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.screen.is_world() {
         60
@@ -540,6 +565,21 @@ fn frame_pace(game: &Game) -> Option<std::time::Duration> {
         game.prefs.fps_limit
     };
     (lim > 0).then(|| std::time::Duration::from_secs_f32(1.0 / lim as f32))
+}
+
+/// Windows' default timer is ~15.6 ms. A 1 ms period makes WaitUntil usable
+/// for a 60 fps cap; the spin finish covers the rest.
+fn enable_high_res_timer() {
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    }
 }
 
 fn save_f2_shot(game: Option<&mut Game>, w: u32, h: u32, rgba: &[u8]) {
@@ -601,6 +641,7 @@ fn main() {
         prev(info);
     }));
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    enable_high_res_timer();
     log::info!("Tidewake {VERSION}");
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App::new();

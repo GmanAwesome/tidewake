@@ -167,6 +167,7 @@ pub(crate) struct Game {
     pub(crate) loose: Vec<Loose>,
     pub(crate) drag_from: Option<(u8, u16)>,
     pub(crate) look_hint: String,
+    pub(crate) admin_scroll: i32,
     pub(crate) right_clicked: bool,
     pub(crate) released: bool,
     pub(crate) wheel: f32,
@@ -325,6 +326,7 @@ impl Game {
             loose: Vec::new(),
             drag_from: None,
             look_hint: String::new(),
+            admin_scroll: 0,
             right_clicked: false,
             released: false,
             wheel: 0.0,
@@ -530,10 +532,16 @@ impl Game {
             let down = self.keys.down || (self.keys.crouch && self.player.drifting);
             player.update(self, dt, fwd, strafe, self.keys.up, jump_pressed, down, self.keys.fast, self.keys.crouch);
             self.player = player;
+            if self.dev {
+                self.save.health = 20.0;
+                self.save.food = 20.0;
+            }
             if !self.player.drifting {
                 let moving = self.player.vx.abs() + self.player.vz.abs() > 0.2;
                 let moving = moving || self.keys.w || self.keys.a || self.keys.s || self.keys.d;
-                self.save.tick(dt, moving, self.keys.fast);
+                if !self.dev {
+                    self.save.tick(dt, moving, self.keys.fast);
+                }
                 if self.save.health <= 0.0 {
                     self.player.x = self.spawn.0;
                     self.player.y = self.spawn.1;
@@ -548,7 +556,9 @@ impl Game {
                 }
                 if self.player.landed > 0.0 {
                     self.cue(Cue::Land);
-                    self.save.health = (self.save.health - self.player.landed).max(1.0);
+                    if !self.dev {
+                        self.save.health = (self.save.health - self.player.landed).max(1.0);
+                    }
                     self.player.landed = 0.0;
                 }
                 let cloud = tidewake_core::config::CLOUD_SEA as f64 * LAYER - 2.0;
@@ -562,7 +572,7 @@ impl Game {
                     self.player.vz = 0.0;
                     self.prev_feet = (self.player.x, self.player.y, self.player.z);
                     self.render_feet = self.prev_feet;
-                    if !self.save.dreamer {
+                    if !self.save.dreamer && !self.dev {
                         self.save.health = (self.save.health - 3.0).max(1.0);
                     }
                 }
@@ -828,7 +838,7 @@ impl Game {
     }
 
     pub(crate) fn reach(&self) -> f64 {
-        REACH + if self.glimmer.has("reach") { 1.5 } else { 0.0 }
+        REACH + if self.dev { 6.0 } else { 0.0 } + if self.glimmer.has("reach") { 1.5 } else { 0.0 }
     }
 
     pub(crate) fn aim(&self) -> ((f64, f64, f64), (f64, f64, f64)) {
@@ -873,7 +883,7 @@ impl Game {
         let prog = match self.mining {
             Some((cell, p)) if cell == (q, r, y) => p,
             _ => 0.0,
-        } + dt / secs;
+        } + if self.dev { 1.0 } else { dt / secs };
         self.mine_sound -= dt;
         if self.mine_sound <= 0.0 {
             self.mine_sound = 0.28;
@@ -961,10 +971,12 @@ impl Game {
         } else {
             self.set_cell(q, r, y, mat, 0);
         }
-        let slot = &mut self.save.hotbar[sel];
-        slot.count -= 1;
-        if slot.count == 0 {
-            slot.id = 0;
+        if !self.dev {
+            let slot = &mut self.save.hotbar[sel];
+            slot.count -= 1;
+            if slot.count == 0 {
+                slot.id = 0;
+            }
         }
         self.save.stats.placed += 1;
         self.cue(Cue::Place);
@@ -1295,33 +1307,7 @@ impl Game {
     }
 
     pub(crate) fn run_command(&mut self) {
-        let line = self.command.take().unwrap_or_default();
-        let mut parts = line.split_whitespace();
-        match parts.next() {
-            Some("fly") => self.player.drifting = !self.player.drifting,
-            Some("dreamer") => {
-                self.save.dreamer = !self.save.dreamer;
-                self.player.drifting = self.save.dreamer;
-                self.player.can_glide = true;
-                self.player.can_updraft = true;
-            }
-            Some("tide") => self.time += 180.0,
-            Some("weather") => {
-                let arg = parts.next().unwrap_or("");
-                self.raining = arg.starts_with('r');
-            }
-            Some("give") => {
-                let name = parts.next().unwrap_or("").replace('_', " ");
-                let n: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                for id in 1..400u16 {
-                    if tidewake_core::craft::name_of(id).eq_ignore_ascii_case(&name) {
-                        self.save.give(id, n);
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
+        self.run_whisper();
     }
 
     pub(crate) fn nearest_guide(&self) -> Option<String> {
@@ -1553,6 +1539,35 @@ impl Game {
             path: self.path_nodes(),
             achieved: self.save.stats.achieved.clone(),
             look_hint: self.look_hint.clone(),
+            dev: self.dev,
+            drifting: self.player.drifting,
+            noclip: self.player.noclip,
+            fly_speed: self.player.fly_speed as f32,
+            cell: {
+                let (q, r) = cell_at(self.player.x, self.player.z);
+                [q, r, (self.player.y / LAYER).floor() as i64]
+            },
+            chunk: {
+                let (q, r) = cell_at(self.player.x, self.player.z);
+                let (cq, cr) = tidewake_core::hex::chunk_of(q, r);
+                [cq, cr]
+            },
+            biome: {
+                let (q, r) = cell_at(self.player.x, self.player.z);
+                let realm = self.gen.sample(q, r).realm as usize;
+                tidewake_core::biomes::REALM_NAMES.get(realm).copied().unwrap_or("?").to_string()
+            },
+            admin_items: if self.screen == Screen::Admin {
+                (1..400u16)
+                    .filter_map(|id| {
+                        let name = tidewake_core::craft::name_of(id);
+                        (!name.starts_with("item ")).then_some((id, name))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            admin_scroll: self.admin_scroll,
         }
     }
 
@@ -1698,6 +1713,12 @@ impl Game {
             UiAction::PathPick(i) => self.pick_path(i),
             UiAction::PathScroll(delta) => self.path_scroll = (self.path_scroll + delta).clamp(-40.0, 480.0),
             UiAction::DropCursor => self.drop_cursor(),
+            UiAction::CloseAdmin => self.close_admin(),
+            UiAction::AdminCmd(cmd) => self.admin_cmd(&cmd),
+            UiAction::AdminGive(id) => self.admin_give(id),
+            UiAction::AdminScroll(delta) => {
+                self.admin_scroll = (self.admin_scroll + delta).max(0);
+            }
         }
     }
 
@@ -2183,6 +2204,7 @@ mod music_world {
         assert!(Screen::Kiln.is_world());
         assert!(Screen::Chest.is_world());
         assert!(Screen::Path.is_world());
+        assert!(Screen::Admin.is_world());
         assert!(!Screen::Title.is_world());
         assert!(!Screen::Skies.is_world());
         assert!(!Screen::NewSky.is_world());

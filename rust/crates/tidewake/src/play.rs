@@ -798,6 +798,321 @@ impl Game {
             *cell = slot;
         }
     }
+
+    /// F4. Matches Python `session.set_dev`: on starts flight and lists the controls.
+    pub(crate) fn set_dev(&mut self, on: bool) {
+        self.dev = on;
+        if on {
+            self.player.drifting = true;
+            self.player.vy = 0.0;
+            self.save.health = 20.0;
+            self.save.food = 20.0;
+            self.toast(
+                "Dev mode on",
+                "F fly · N noclip · [ ] speed · F5 camera · F7 admin panel · instant break, endless items",
+                4.0,
+            );
+        } else {
+            self.player.drifting = self.save.dreamer;
+            self.player.noclip = false;
+            if self.screen == Screen::Admin {
+                self.close_admin();
+            }
+            self.toast("Dev mode off", "Back to wandering: mining takes time and things cost items.", 4.0);
+        }
+    }
+
+    pub(crate) fn toggle_fly(&mut self) {
+        if !self.dev {
+            return;
+        }
+        self.player.drifting = !self.player.drifting;
+        self.player.vy = 0.0;
+        self.toast(
+            if self.player.drifting { "Flying" } else { "Walking" },
+            if self.player.drifting { "Space up, Ctrl / C down, Shift faster" } else { "" },
+            1.5,
+        );
+    }
+
+    pub(crate) fn toggle_noclip(&mut self) {
+        if !self.dev {
+            return;
+        }
+        self.player.noclip = !self.player.noclip;
+        if self.player.noclip {
+            self.player.drifting = true;
+            self.player.vy = 0.0;
+        }
+        self.toast(
+            if self.player.noclip { "Noclip on" } else { "Noclip off" },
+            if self.player.noclip { "Fly through anything." } else { "" },
+            2.0,
+        );
+    }
+
+    /// `[` / `]` : multiply fly speed by 0.8 or 1.25, clamped to 2..=120, matching 1.4.6.
+    pub(crate) fn nudge_fly_speed(&mut self, faster: bool) {
+        if !self.dev {
+            return;
+        }
+        let next = self.player.fly_speed * if faster { 1.25 } else { 0.8 };
+        self.player.fly_speed = next.clamp(2.0, 120.0);
+        self.toast(format!("Flying speed {:.0}", self.player.fly_speed), "", 1.2);
+    }
+
+    pub(crate) fn set_fly_speed(&mut self, speed: Option<f64>) {
+        let speed = speed.unwrap_or(tidewake_core::config::DRIFT_SPEED);
+        self.player.fly_speed = speed.clamp(2.0, 120.0);
+        self.toast(format!("Flying speed {:.0}", self.player.fly_speed), "", 2.0);
+    }
+
+    pub(crate) fn toggle_admin(&mut self) {
+        if self.screen == Screen::Admin {
+            self.close_admin();
+            return;
+        }
+        if self.screen != Screen::Play {
+            return;
+        }
+        if !self.dev {
+            self.toast("Dev mode is off", "Press F4 to turn it on, then F7 for the admin panel.", 3.0);
+            return;
+        }
+        self.menu_from = Screen::Play;
+        self.screen = Screen::Admin;
+        self.wants_cursor = true;
+        self.admin_scroll = 0;
+    }
+
+    pub(crate) fn close_admin(&mut self) {
+        if self.screen == Screen::Admin {
+            self.screen = Screen::Play;
+        }
+    }
+
+    pub(crate) fn admin_cmd(&mut self, cmd: &str) {
+        if !self.dev && cmd != "dev" {
+            self.set_dev(true);
+        }
+        match cmd {
+            "dev" => self.set_dev(!self.dev),
+            "fly" => self.toggle_fly(),
+            "noclip" => self.toggle_noclip(),
+            "speed-" => {
+                let next = (self.player.fly_speed - 5.0).max(2.0);
+                self.set_fly_speed(Some(next));
+            }
+            "speed+" => {
+                let next = (self.player.fly_speed + 5.0).min(120.0);
+                self.set_fly_speed(Some(next));
+            }
+            "speed" => self.set_fly_speed(None),
+            "tide-light" => self.apply_tide_cmd("light"),
+            "tide-dusk" => self.apply_tide_cmd("dusk"),
+            "heal" => {
+                self.save.health = 20.0;
+                self.save.food = 20.0;
+                self.toast("Healed", "Food is full too.", 1.5);
+            }
+            "tp-spire" => self.teleport_spire(),
+            "tp-spawn" => self.teleport_spawn(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn admin_give(&mut self, id: u16) {
+        if !self.dev {
+            self.set_dev(true);
+        }
+        let n = tidewake_core::craft::stack_of(id);
+        let _ = self.save.give(id, n);
+        self.toast(format!("Gave {n} {}", tidewake_core::craft::name_of(id)), "", 1.5);
+    }
+
+    /// Whisper commands. Admin verbs need F4, matching 1.4.6.
+    pub(crate) fn run_whisper(&mut self) {
+        let line = self.command.take().unwrap_or_default();
+        let mut parts = line.split_whitespace();
+        let Some(cmd) = parts.next().map(|s| s.to_ascii_lowercase()) else { return };
+        let args: Vec<&str> = parts.collect();
+        let open = matches!(cmd.as_str(), "help" | "seed" | "locate" | "dev");
+        if !open && !self.dev {
+            self.toast("That is an admin command", "Press F4 to turn on dev mode first.", 3.5);
+            return;
+        }
+        match cmd.as_str() {
+            "help" => self.toggle_admin_force(),
+            "dev" => {
+                let on = args.first().map(|a| matches!(*a, "on" | "1" | "true")).unwrap_or(!self.dev);
+                self.set_dev(on);
+            }
+            "fly" => self.toggle_fly(),
+            "noclip" => self.toggle_noclip(),
+            "speed" => {
+                let parsed = args.first().and_then(|s| s.parse::<f64>().ok());
+                if args.first().is_some() && parsed.is_none() {
+                    self.toast("Those words did not make sense", "Use /speed 20, or /speed to reset.", 3.0);
+                } else {
+                    self.set_fly_speed(parsed);
+                }
+            }
+            "tide" | "time" => self.apply_tide_cmd(args.first().copied().unwrap_or("light")),
+            "weather" => {
+                let arg = args.first().copied().unwrap_or("");
+                self.raining = arg.starts_with('r');
+            }
+            "give" => self.give_named(&args),
+            "heal" => {
+                self.save.health = 20.0;
+                self.toast("Healed", "", 1.5);
+            }
+            "feed" => {
+                self.save.food = 20.0;
+                self.toast("Fed", "", 1.5);
+            }
+            "tp" | "teleport" => self.teleport_cmd(&args),
+            "dreamer" => {
+                self.save.dreamer = !self.save.dreamer;
+                self.player.drifting = self.save.dreamer;
+                self.player.can_glide = true;
+                self.player.can_updraft = true;
+            }
+            "seed" => self.toast(format!("Seed: {}", self.gen.seed), "", 4.0),
+            _ => self.toast(format!("Unknown command: {cmd}"), "Type /help or press F7 for the admin panel.", 4.0),
+        }
+    }
+
+    fn toggle_admin_force(&mut self) {
+        if !self.dev {
+            self.set_dev(true);
+        }
+        if self.screen != Screen::Admin {
+            self.menu_from = Screen::Play;
+            self.screen = Screen::Admin;
+            self.wants_cursor = true;
+        }
+    }
+
+    fn apply_tide_cmd(&mut self, arg: &str) {
+        let a = arg.to_ascii_lowercase();
+        let phase = if matches!(a.as_str(), "dusk" | "night" | "d" | "n") {
+            0.5
+        } else if matches!(a.as_str(), "light" | "day" | "l" | "morning") {
+            0.0
+        } else if let Ok(v) = a.parse::<f32>() {
+            v.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let cycle = (self.time / 720.0).floor();
+        self.time = (cycle + phase) * 720.0;
+        self.toast("The tide turns", tide::name(phase), 2.0);
+    }
+
+    fn give_named(&mut self, args: &[&str]) {
+        if args.is_empty() {
+            self.toast("No such item", "Try /give stone pick, /give planks 64, /give glimmer 10", 3.0);
+            return;
+        }
+        let mut count = 1u16;
+        let mut name_parts = args;
+        if let Some(last) = args.last() {
+            if last.chars().all(|c| c.is_ascii_digit()) {
+                count = last.parse().unwrap_or(1);
+                name_parts = &args[..args.len() - 1];
+            }
+        }
+        let name = name_parts.join(" ").replace('_', " ");
+        for id in 1..400u16 {
+            if tidewake_core::craft::name_of(id).eq_ignore_ascii_case(&name) {
+                let _ = self.save.give(id, count.max(1));
+                self.toast(format!("Gave {count} {}", tidewake_core::craft::name_of(id)), "", 2.0);
+                return;
+            }
+        }
+        self.toast("No such item", "Try /give stone pick, /give planks 64, /give glimmer 10", 3.0);
+    }
+
+    fn teleport_cmd(&mut self, args: &[&str]) {
+        match args.first().copied() {
+            Some("spawn") => self.teleport_spawn(),
+            Some("spire") => self.teleport_spire(),
+            Some(x) => {
+                let Ok(x) = x.replace(',', "").parse::<f64>() else {
+                    self.toast("Those words did not make sense", "Use /tp spawn, /tp spire, or /tp x z.", 3.0);
+                    return;
+                };
+                if args.len() >= 3 {
+                    let (Ok(y), Ok(z)) = (args[1].replace(',', "").parse::<f64>(), args[2].replace(',', "").parse::<f64>()) else {
+                        self.toast("Those words did not make sense", "Use /tp x y z.", 3.0);
+                        return;
+                    };
+                    self.place_feet(x, y, z);
+                    self.toast(format!("Moved to {x:.0}, {y:.0}, {z:.0}"), "", 3.0);
+                    return;
+                }
+                let Some(z) = args.get(1).and_then(|s| s.replace(',', "").parse::<f64>().ok()) else {
+                    self.toast("Those words did not make sense", "Use /tp x z.", 3.0);
+                    return;
+                };
+                let (q, r) = cell_at(x, z);
+                let col = self.gen.sample(q, r);
+                let y = (col.top as f64 + 2.0) * tidewake_core::config::LAYER;
+                self.place_feet(x, y, z);
+                self.toast(format!("Moved to {x:.0}, {z:.0}"), "", 3.0);
+            }
+            None => self.toast("Use /tp spawn, /tp spire, or /tp x z", "", 3.0),
+        }
+    }
+
+    fn teleport_spawn(&mut self) {
+        self.place_feet(self.spawn.0, self.spawn.1, self.spawn.2);
+        self.toast("Back to your waking spot", "", 2.0);
+    }
+
+    fn teleport_spire(&mut self) {
+        const REGION: i64 = 88;
+        let (pq, pr) = cell_at(self.player.x, self.player.z);
+        let reach = 320_i64;
+        let mut best: Option<(f64, i64, i64, i32)> = None;
+        let rq0 = (pq - reach).div_euclid(REGION);
+        let rq1 = (pq + reach).div_euclid(REGION);
+        let rr0 = (pr - reach).div_euclid(REGION);
+        let rr1 = (pr + reach).div_euclid(REGION);
+        for rq in rq0..=rq1 {
+            for rr in rr0..=rr1 {
+                let Some(sp) = tidewake_core::chunk::spire_at(&self.gen, rq, rr) else { continue };
+                if self.get(sp.q, sp.r, sp.top + 1) == tidewake_core::materials::id::AWAKE_SPIRE {
+                    continue;
+                }
+                let (x, z) = center(sp.q, sp.r);
+                let d = (x - self.player.x).hypot(z - self.player.z);
+                if best.map(|b| d < b.0).unwrap_or(true) {
+                    best = Some((d, sp.q, sp.r, sp.top));
+                }
+            }
+        }
+        if let Some((_, q, r, top)) = best {
+            let (x, z) = center(q + 5, r + 2);
+            self.place_feet(x, (top as f64 + 4.0) * tidewake_core::config::LAYER, z);
+            self.toast("Drifted near a spire", "", 3.0);
+        } else {
+            self.toast("No sleeping spire nearby", "", 3.0);
+        }
+    }
+
+    fn place_feet(&mut self, x: f64, y: f64, z: f64) {
+        self.player.x = x;
+        self.player.y = y;
+        self.player.z = z;
+        self.player.vx = 0.0;
+        self.player.vy = 0.0;
+        self.player.vz = 0.0;
+        self.prev_feet = (x, y, z);
+        self.render_feet = (x, y, z);
+        self.sync_cam();
+    }
 }
 
 fn needs_line(rows: &[Vec<Option<Ing>>]) -> String {
@@ -938,6 +1253,52 @@ mod tests {
         let vis = tidewake_ui::book_page_rows(1280.0, 720.0);
         assert_eq!(game.book_scroll, (n - vis).max(0));
         assert!(game.book_scroll < n);
+    }
+
+    #[test]
+    fn f4_dev_mode_lists_flight_and_speed_keys_change_the_cap() {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.set_dev(true);
+        assert!(game.dev);
+        assert!(game.player.drifting);
+        assert!((game.player.fly_speed - 13.0).abs() < 1e-6);
+        game.nudge_fly_speed(true);
+        assert!(game.player.fly_speed > 13.0, "{}", game.player.fly_speed);
+        let faster = game.player.fly_speed;
+        game.nudge_fly_speed(false);
+        assert!(game.player.fly_speed < faster);
+        game.set_fly_speed(None);
+        assert!((game.player.fly_speed - 13.0).abs() < 1e-6);
+        game.player.fly_speed = 200.0;
+        game.set_fly_speed(Some(200.0));
+        assert!((game.player.fly_speed - 120.0).abs() < 1e-6);
+        game.toggle_noclip();
+        assert!(game.player.noclip && game.player.drifting);
+        game.command = Some("speed 40".into());
+        game.run_whisper();
+        assert!((game.player.fly_speed - 40.0).abs() < 1e-6);
+        game.set_dev(false);
+        assert!(!game.dev && !game.player.noclip);
+        game.nudge_fly_speed(true);
+        assert!((game.player.fly_speed - 40.0).abs() < 1e-6, "speed keys wait until F4 is on");
+    }
+
+    #[test]
+    fn admin_commands_wait_for_dev_mode_and_help_opens_the_panel() {
+        let mut game = Game::boot();
+        game.screen = Screen::Play;
+        game.command = Some("speed 30".into());
+        game.run_whisper();
+        assert!((game.player.fly_speed - 13.0).abs() < 1e-6);
+        game.command = Some("help".into());
+        game.run_whisper();
+        assert!(game.dev);
+        assert_eq!(game.screen, Screen::Admin);
+        game.close_admin();
+        game.command = Some("tide dusk".into());
+        game.run_whisper();
+        assert!((tide::phase_of(game.time) - 0.5).abs() < 0.02);
     }
 
     #[test]
