@@ -226,8 +226,11 @@ fn textured_prism(mesh: &mut CpuMesh, rad: f32, height: f32, mat: u8, top: [f32;
             tex: [mat as f32, 0.0],
         });
     }
+    // hex::corners() walks counter-clockwise in XZ, which is clockwise when
+    // viewed from +Y. FrontFace::Ccw therefore needs the reverse fan so the
+    // top cap is a front face from above.
     for i in 0..6 {
-        mesh.idx.extend([b, b + 1 + i, b + 1 + ((i + 1) % 6)]);
+        mesh.idx.extend([b, b + 1 + ((i + 1) % 6), b + 1 + i]);
     }
     let n_dn = [0.0, -1.0, 0.0];
     let b = mesh.verts.len() as u32;
@@ -250,7 +253,7 @@ fn textured_prism(mesh: &mut CpuMesh, rad: f32, height: f32, mat: u8, top: [f32;
         });
     }
     for i in 0..6 {
-        mesh.idx.extend([b, b + 1 + ((i + 1) % 6), b + 1 + i]);
+        mesh.idx.extend([b, b + 1 + i, b + 1 + ((i + 1) % 6)]);
     }
     for d in 0..6 {
         let i0 = (d + 5) % 6;
@@ -454,5 +457,43 @@ mod tests {
         assert!(!body.idx.is_empty());
         assert!(!fx.idx.is_empty(), "shadows and crystal sparkle");
         assert!(body.verts.iter().any(|v| v.tex[0] >= 0.0), "block drops keep atlas ids");
+    }
+
+    #[test]
+    fn dropped_item_hex_prism_winding_faces_outward() {
+        let mesh = block_prism(3, 0.28);
+        assert!(!mesh.idx.is_empty());
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        let mut cz = 0.0;
+        for v in &mesh.verts {
+            cx += v.pos[0];
+            cy += v.pos[1];
+            cz += v.pos[2];
+        }
+        let n = mesh.verts.len() as f32;
+        let centroid = [cx / n, cy / n, cz / n];
+        let mut faces = 0;
+        for tri in mesh.idx.chunks_exact(3) {
+            let a = mesh.verts[tri[0] as usize].pos;
+            let b = mesh.verts[tri[1] as usize].pos;
+            let c = mesh.verts[tri[2] as usize].pos;
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let fx = (a[0] + b[0] + c[0]) / 3.0 - centroid[0];
+            let fy = (a[1] + b[1] + c[1]) / 3.0 - centroid[1];
+            let fz = (a[2] + b[2] + c[2]) / 3.0 - centroid[2];
+            let outward = nx * fx + ny * fy + nz * fz;
+            assert!(
+                outward > 0.0,
+                "triangle {tri:?} faces inward (signed normal dot centroid-offset {outward})"
+            );
+            faces += 1;
+        }
+        // 6 top + 6 bottom + 12 side triangles.
+        assert_eq!(faces, 24, "hex prism triangle count");
     }
 }

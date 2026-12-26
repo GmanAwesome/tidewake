@@ -1510,6 +1510,10 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     c = c + u.sun_col.rgb * pow(t, 3.0) * 0.12;
     let d = length(i.rel.xz);
     let f = smoothstep(u.cam_mod.z * 0.35, u.cam_mod.z * 1.4, d);
+    // Looking down from high altitude: thin the cumulus/cirrus veil so islands stay readable.
+    let high_cam = smoothstep(420.0, 620.0, u.fog_col.w);
+    let below = clamp(-i.rel.y / 80.0, 0.0, 1.0);
+    alpha = alpha * (1.0 - 0.42 * high_cam * below);
     return vec4<f32>(mix(c, u.fog_col.rgb, f), alpha);
 }
 "#;
@@ -1969,8 +1973,8 @@ fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let look_down = clamp(-pos.y / max(dist, 0.001), 0.0, 1.0);
     let alt = smoothstep(80.0, 280.0, u.cam.y);
     let drop = max(u.cam.y - (u.cam.y + pos.y), 0.0);
-    let haze = alt * look_down * (1.0 - exp(-drop * 0.010));
-    let f = max(radial, haze * 0.82);
+    let haze = alt * look_down * (1.0 - exp(-drop * 0.007));
+    let f = max(radial, haze * 0.48);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     let lifted = mix(c, u.cloud.rgb, h * 0.85);
     return mix(lifted, u.fog.xyz, f);

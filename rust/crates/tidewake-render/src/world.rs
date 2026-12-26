@@ -300,6 +300,11 @@ impl RenderWorld {
                 _ => trans.push(draw),
             }
         }
+        // Translucent water does not write depth, so a later section always
+        // blends over an earlier one. `drawn` is near-to-far; reverse so far
+        // water is painted first and a neighbour chunk cannot wash a pale
+        // ribbon across the shared pool edge.
+        trans.reverse();
         let ents: Vec<&GpuMesh> = self.entities.iter().collect();
         let held: Vec<&GpuMesh> = self.held.iter().collect();
         let fx: Vec<&GpuMesh> = self.fx.iter().collect();

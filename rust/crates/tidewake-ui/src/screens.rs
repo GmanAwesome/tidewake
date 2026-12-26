@@ -784,8 +784,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                 }
                 if model.toast_left > 0.0 && !model.toast_title.is_empty() {
                     let a = (model.toast_left / 0.6).clamp(0.0, 1.0);
-                    let tw = ui.fonts.width(2, &model.toast_title, 16.0).max(ui.fonts.width(1, &model.toast_sub, 12.0)) + 36.0;
-                    let th = if model.toast_sub.is_empty() { 36.0 } else { 54.0 };
+                    let (tw, th) = toast_pill_size(ui, &model.toast_title, &model.toast_sub);
                     let tx = fw * 0.5 - tw * 0.5;
                     let ty = 78.0;
                     ui.round_rect(tx, ty, tw, th, 12.0, [0.99, 0.97, 0.94, 0.92 * a]);
@@ -1209,9 +1208,20 @@ pub(crate) fn draw_role_tip(ui: &mut Writer, input: &UiInput, slot: &UiSlot) {
     let tw = ui.fonts.width(2, &line1, 12.0).max(ui.fonts.width(1, &tag, 11.0)) + 16.0;
     let tx = input.cursor[0] + 14.0;
     let ty = (input.cursor[1] - 42.0).max(8.0);
-    ui.round_rect(tx, ty, tw, 38.0, 6.0, [0.24, 0.20, 0.34, 0.95]);
-    ui.text(2, &line1, tx + 8.0, ty + 16.0, 12.0, [1.0, 1.0, 1.0, 1.0], false);
-    ui.text(1, &tag, tx + 8.0, ty + 32.0, 11.0, [0.92, 0.86, 0.78, 1.0], false);
+    // Front layer sits above item icons, so F7 admin slots cannot cover the tip.
+    ui.round_rect_front(tx, ty, tw, 38.0, 6.0, [0.24, 0.20, 0.34, 0.95]);
+    ui.text_front(2, &line1, tx + 8.0, ty + 16.0, 12.0, [1.0, 1.0, 1.0, 1.0], false);
+    ui.text_front(1, &tag, tx + 8.0, ty + 32.0, 11.0, [0.92, 0.86, 0.78, 1.0], false);
+}
+
+/// Toast pill size with generous horizontal padding so the leading glyph never clips.
+pub(crate) fn toast_pill_size(ui: &mut Writer, title: &str, sub: &str) -> (f32, f32) {
+    let title_w = ui.fonts.width(2, title, 16.0);
+    let sub_w = if sub.is_empty() { 0.0 } else { ui.fonts.width(1, sub, 12.0) };
+    let ink = ui.fonts.ink_left(2, title, 16.0).min(0.0).abs();
+    let tw = title_w.max(sub_w) + 56.0 + ink * 2.0;
+    let th = if sub.is_empty() { 36.0 } else { 54.0 };
+    (tw, th)
 }
 
 fn draw_void_veil(ui: &mut Writer, model: &UiModel, fw: f32, fh: f32) {
@@ -1780,6 +1790,154 @@ mod tests {
     fn updraft_beacon_has_a_traversal_role_tooltip() {
         assert_eq!(role_tag(tidewake_core::materials::id::UPDRAFT_BEACON as u16), "Traversal · lifts 96 layers");
         assert_eq!(tidewake_core::craft::name_of(252), "Updraft Beacon");
+    }
+
+    #[test]
+    fn void_rescue_toast_keeps_the_leading_t_inside_the_pill() {
+        let mut fonts = crate::Fonts::load();
+        let mut verts = Vec::new();
+        let mut icons = Vec::new();
+        let mut spots = Vec::new();
+        let mut front = Vec::new();
+        let mut ui = crate::Writer {
+            fonts: &mut fonts,
+            verts: &mut verts,
+            icons: &mut icons,
+            spots: &mut spots,
+            front: &mut front,
+            w: 1280.0,
+            h: 720.0,
+        };
+        let title = "The cloud sea carried you back.";
+        let (tw, _) = toast_pill_size(&mut ui, title, "");
+        let text_w = ui.fonts.width(2, title, 16.0);
+        let ink = ui.fonts.ink_left(2, title, 16.0);
+        let pill_left = 640.0 - tw * 0.5;
+        let text_left = 640.0 - text_w * 0.5 + ink.min(0.0);
+        assert!(
+            text_left >= pill_left + 20.0,
+            "leading T ink {text_left} sits too close to pill left {pill_left}"
+        );
+        assert!(tw >= text_w + 48.0, "toast pad {tw} vs text {text_w}");
+        let g = ui.fonts.glyph(2, 'T', 16.0);
+        assert!(g.w > 4.0 && g.advance > 4.0, "bold T glyph missing");
+    }
+
+    #[test]
+    fn admin_item_hover_draws_the_role_tooltip_on_the_front_layer() {
+        let mut fonts = crate::Fonts::load();
+        let items = tidewake_core::craft::admin_items();
+        let beacon = items.iter().position(|(id, _)| *id == 252).expect("updraft beacon in admin grid");
+        let mut model = blank_model();
+        model.screen = Screen::Admin;
+        model.admin_items = items;
+        model.dev = true;
+        let panel = admin_panel(1280.0, 720.0);
+        let area = admin_item_area(panel);
+        let cols = ((area.w + 4.0) / 40.0).floor().max(1.0) as usize;
+        model.admin_scroll = (beacon / cols) as i32;
+        let mut input = UiInput::default();
+        input.fw = 1280.0;
+        input.fh = 720.0;
+        let size = 36.0;
+        let gap = 4.0;
+        let col = beacon % cols;
+        input.cursor = [
+            area.x + col as f32 * (size + gap) + 8.0,
+            area.y + 8.0,
+        ];
+        let frame = present(&model, &input, &mut fonts);
+        assert!(
+            frame.front_verts.len() > 30,
+            "admin hover tooltip should land on the front layer, got {}",
+            frame.front_verts.len()
+        );
+        assert_eq!(role_tag(252), "Traversal · lifts 96 layers");
+    }
+
+    fn blank_model() -> UiModel {
+        UiModel {
+            screen: Screen::Play,
+            time: 0.0,
+            listed: Vec::new(),
+            seed_text: String::new(),
+            slider: 0,
+            settings: Settings::default(),
+            look_sens: 100.0,
+            invert_y: false,
+            music_on: true,
+            sky_name: String::new(),
+            play_minutes: 0,
+            health: 20.0,
+            food: 20.0,
+            selected: 0,
+            hotbar: Vec::new(),
+            tutorial: false,
+            load_frac: 1.0,
+            load_err: None,
+            hide_hud: false,
+            show_debug: false,
+            shown_fps: 60.0,
+            eye: [0.0, 12.0, 0.0],
+            glimmer: 0,
+            panel: None,
+            talk: None,
+            biting: None,
+            command: None,
+            journal_tab: 0,
+            version: "2.1",
+            spires: 0,
+            gifts: String::new(),
+            bearings: Vec::new(),
+            sky_title: String::new(),
+            focus_name: false,
+            dreamer_pick: false,
+            drag_slider: None,
+            sky_sel: None,
+            sky_scroll: 0,
+            modal: 0,
+            rename_text: String::new(),
+            sky_info: Vec::new(),
+            prefs: PlayPrefs::default(),
+            drag_pref: None,
+            toast_title: String::new(),
+            toast_sub: String::new(),
+            toast_left: 0.0,
+            bag: Vec::new(),
+            held: None,
+            grid: Vec::new(),
+            craft_n: 2,
+            output: UiSlot::empty(),
+            recipes: Vec::new(),
+            recipe_scroll: 0,
+            chest: Vec::new(),
+            kiln_in: UiSlot::empty(),
+            kiln_fuel: UiSlot::empty(),
+            kiln_out: UiSlot::empty(),
+            kiln_burn: 0.0,
+            kiln_prog: 0.0,
+            kiln_hint: String::new(),
+            path_sel: 0,
+            path_scroll: 0.0,
+            path: Vec::new(),
+            achieved: Vec::new(),
+            look_hint: String::new(),
+            dev: false,
+            drifting: false,
+            noclip: false,
+            fly_speed: 20.0,
+            cell: [0, 0, 0],
+            chunk: [0, 0],
+            biome: String::new(),
+            admin_items: Vec::new(),
+            admin_scroll: 0,
+            raining: false,
+            dusk_critters: true,
+            pos_next_is_2: false,
+            mine_prog: 0.0,
+            hotbar_label: 0.0,
+            void_rescue_veil: 0.0,
+        }
     }
 
     #[test]

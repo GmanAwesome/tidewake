@@ -109,6 +109,25 @@ pub fn fog_start(fog_end: f32) -> f32 {
 mod tests {
     use super::*;
 
+    /// Downward-looking height haze. Softened at high altitude so islands stay readable.
+    fn downward_haze(cam_y: f32, look_down: f32, drop: f32) -> f32 {
+        let alt = smoothstep(80.0, 280.0, cam_y);
+        let haze = alt * look_down.clamp(0.0, 1.0) * (1.0 - (-drop.max(0.0) * 0.007).exp());
+        haze * 0.48
+    }
+
+    /// Mid/high cloud veil when looking down from a high camera.
+    fn downward_cloud_veil(cam_y: f32, cloud_below: f32) -> f32 {
+        let high = smoothstep(420.0, 620.0, cam_y);
+        let below = (cloud_below / 80.0).clamp(0.0, 1.0);
+        1.0 - 0.42 * high * below
+    }
+
+    fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     #[test]
     fn lighttide_is_warm_and_the_sun_is_high() {
         let lit = light(0.0);
@@ -148,5 +167,18 @@ mod tests {
         assert!(lit[0] > lit[2], "lighttide fog stays warm {lit:?}");
         let dusk = fog_color([0.38, 0.28, 0.50], [0.07, 0.08, 0.22]);
         assert!(dusk[2] > dusk[0] * 0.7, "dusktide fog keeps the violet horizon {dusk:?}");
+    }
+
+    #[test]
+    fn high_altitude_downward_haze_stays_readable() {
+        // Old curve at Y=620 looking straight down onto a 400 m drop was ~0.80.
+        let haze = downward_haze(620.0, 1.0, 400.0);
+        assert!(haze < 0.50, "downward haze {haze} still washes out lower islands");
+        assert!(haze > 0.20, "downward haze {haze} lost the cloud-sea veil");
+        let level = downward_haze(620.0, 0.0, 400.0);
+        assert!(level < 0.01, "horizontal vistas stay crisp, haze {level}");
+        let veil = downward_cloud_veil(620.0, 370.0);
+        assert!(veil < 0.70 && veil > 0.45, "high cumulus veil {veil}");
+        assert!((downward_cloud_veil(80.0, 370.0) - 1.0).abs() < 1e-5);
     }
 }
