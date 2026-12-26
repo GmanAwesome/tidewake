@@ -1972,13 +1972,15 @@ impl Game {
                 continue;
             }
             match job.result {
-                Ok(pool::Built::Column { mut chunk, sections }) => {
+                Ok(pool::Built::Column { mut chunk, sections: _ }) => {
                     self.save.apply_edits(&mut chunk);
                     self.insert_ready(job.key, chunk);
+                    // The worker meshed this column against air, which emits vertical
+                    // water walls on every unloaded border. Skip that first upload and
+                    // remesh once neighbour columns are present so fen-pool water never
+                    // keeps a pale chunk-edge skirt.
                     if let Some(slot) = self.chunks.get_mut(&job.key) {
-                        slot.ready = Some((job.edit, sections, true));
-                        // The worker meshed this column against air. Keep it dirty
-                        // so the next remesh sees real neighbour columns.
+                        slot.ready = None;
                         slot.dirty = true;
                         slot.pending.clear();
                     }
@@ -2016,6 +2018,8 @@ impl Game {
             snap_stamp: 0,
         });
         // Hex-adjacent columns, including the diagonal seams `(1, -1)` and `(-1, 1)`.
+        // Water sections on those borders must remesh: the earlier snapshot treated
+        // the missing neighbour as air and emitted a vertical water wall.
         for (dq, dr) in tidewake_core::stream::neighbor_dirs() {
             if let Some(n) = self.chunks.get_mut(&(key.0 + dq, key.1 + dr)) {
                 n.dirty = true;
