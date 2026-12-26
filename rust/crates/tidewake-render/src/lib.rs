@@ -190,6 +190,9 @@ pub struct Gpu {
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
     _atlas: wgpu::Texture,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
 }
 
 impl Gpu {
@@ -371,6 +374,7 @@ impl Gpu {
             &pack.tint_view,
         );
         let (icon_pipeline, icon_bind, icon_tex) = icons::pipeline(&device, &queue, format);
+        let (blit_pipeline, blit_layout, blit_sampler) = blit_pipeline(&device, format);
 
         Ok(Self {
             surface,
@@ -409,7 +413,14 @@ impl Gpu {
             atlas_view,
             atlas_sampler,
             _atlas: atlas,
+            blit_pipeline,
+            blit_layout,
+            blit_sampler,
         })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
     }
 
     pub fn write_sky(&self, zenith: [f32; 3], horizon: [f32; 3], sun: [f32; 3], time: f32) {
@@ -647,7 +658,9 @@ impl Gpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }))
         } else {
@@ -836,6 +849,37 @@ impl Gpu {
         } else {
             None
         };
+        // Readback draws into an offscreen target. Blit that picture onto the
+        // swapchain so F2 does not flash a blank frame, including on Windows
+        // where the surface itself is not copyable.
+        if let Some(tex) = shot.as_ref() {
+            let shot_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shot-blit"),
+                layout: &self.blit_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shot_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_sampler) },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shot-blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
         if let Some(buffer) = read {
@@ -1512,6 +1556,103 @@ fn ui_pipeline(
     (pipeline, bind, tex)
 }
 
+const BLIT_SHADER: &str = r#"
+@group(0) @binding(0) var shot_tex: texture_2d<f32>;
+@group(0) @binding(1) var shot_samp: sampler;
+
+struct Vout {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> Vout {
+    var out: Vout;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    out.uv = vec2<f32>(x, y);
+    out.clip = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs(in: Vout) -> @location(0) vec4<f32> {
+    return textureSample(shot_tex, shot_samp, in.uv);
+}
+"#;
+
+fn blit_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("shot-blit"),
+        source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("shot-blit"),
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("shot-blit"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("shot-blit"),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("shot-blit"),
+        layout: Some(&pipe_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview: None,
+        cache: None,
+    });
+    (pipeline, layout, sampler)
+}
+
 const UI_SHADER: &str = r#"
 @group(0) @binding(0) var font_tex: texture_2d<f32>;
 @group(0) @binding(1) var font_samp: sampler;
@@ -1646,5 +1787,6 @@ mod wgsl {
         check(super::SKY_SHADER);
         check(super::CLOUD_SHADER);
         check(super::SHADER);
+        check(super::BLIT_SHADER);
     }
 }
