@@ -69,7 +69,7 @@ pub struct PointLight {
 
 /// Section-local positions are stored as `world_delta * PACK_SCALE`.
 /// A 16×16×16 section stays inside ±127.99, so `i16` cannot overflow the way
-/// a Y=0..500 column would. The section's world offset goes to `RenderWorld`.
+/// a full-height column would. The section's world offset goes to `RenderWorld`.
 pub const PACK_SCALE: f32 = 256.0;
 
 /// Snap a section origin onto the packed 1/`PACK_SCALE` grid so neighbouring

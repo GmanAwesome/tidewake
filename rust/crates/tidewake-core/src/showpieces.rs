@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use crate::config::{CHUNK, HEX, SQ3};
+use crate::config::{CHUNK, HEX, LAYERS, SQ3};
 use crate::hex::{hex_distance, hex_line, ring, DIRS};
 use crate::lesson::in_land;
 use crate::materials::id_named;
@@ -45,7 +45,7 @@ struct Plan {
 
 impl Plan {
     fn put(&mut self, q: i64, r: i64, y: i32, mat: u8) {
-        if !(0..500).contains(&y) {
+        if !(0..LAYERS).contains(&y) {
             return;
         }
         if self.reserved.contains(&(q, r)) && (SURF..=SURF + 4).contains(&y) {

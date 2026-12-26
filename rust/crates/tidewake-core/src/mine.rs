@@ -7,7 +7,7 @@ use crate::materials;
 
 const TIER_SPEED: [f32; 5] = [2.0, 3.6, 5.2, 7.0, 10.0];
 
-const HARD: [(f32, u8, u8); 252] = [
+const HARD: [(f32, u8, u8); 253] = [
     (0.15, 0, 0),
     (3.00, 1, 1),
     (0.80, 3, 0),
@@ -260,6 +260,7 @@ const HARD: [(f32, u8, u8); 252] = [
     (0.30, 0, 0),
     (0.30, 0, 0),
     (0.30, 0, 0),
+    (2.40, 1, 0),
 ];
 
 /// Water, dormant spire and awake spire. Matches `items.UNBREAKABLE`.

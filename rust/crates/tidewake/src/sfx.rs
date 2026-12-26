@@ -31,6 +31,8 @@ pub enum Cue {
     Chime,
     Bite,
     Whoosh,
+    /// Dropped-item pickup. Pitch rises on rapid multi-pickups.
+    Pop { pitch: f32 },
 }
 
 struct Voice {
@@ -116,6 +118,7 @@ impl Sfx {
             Cue::Chime => ("awaken", 0.6),
             Cue::Bite => ("mote", 0.45),
             Cue::Whoosh => ("whoosh", 0.8),
+            Cue::Pop { pitch } => ("mote", (0.42 + pitch * 0.12).clamp(0.4, 0.7)),
         };
         let Some(bank) = sfx_bank_ready() else { return };
         let Some(takes) = bank.sounds.get(name) else { return };

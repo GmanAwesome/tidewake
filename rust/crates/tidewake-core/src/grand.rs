@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use crate::columns::Generator;
-use crate::config::{HEX, LAYER, SQ3};
+use crate::config::{HEX, LAYER, LAYERS, SQ3};
 use crate::hex::{self, cell_at, center, hex_distance, hex_line, ring};
 use crate::materials::id_named;
 use crate::pyrandom::PyRng;
@@ -49,8 +49,8 @@ impl<'a> Canvas<'a> {
         Self { cells: HashMap::new(), gen, lamps: 0, ground: HashMap::new() }
     }
     fn put(&mut self, q: i64, r: i64, y: i32, mat: u8) {
-        if mat == 0 || !(1..498).contains(&y) {
-            if mat == 0 && (1..498).contains(&y) {
+        if mat == 0 || !(1..LAYERS - 2).contains(&y) {
+            if mat == 0 && (1..LAYERS - 2).contains(&y) {
                 self.cells.insert((q, r, y), (0, 0));
             }
             return;
@@ -69,7 +69,7 @@ impl<'a> Canvas<'a> {
         }
     }
     fn chest(&mut self, q: i64, r: i64, y: i32) {
-        if (1..498).contains(&y) {
+        if (1..LAYERS - 2).contains(&y) {
             self.cells.insert((q, r, y), (m("chest"), 7 << 3));
         }
     }
@@ -651,7 +651,7 @@ fn colossus(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
     };
     let trim = m(&trim_name);
     let mut height = rng.randint(55, 110);
-    height = height.max(30).min(500 - 40 - y);
+    height = height.max(30).min(LAYERS - 40 - y);
     let s = height as f64 / 80.0;
     let ruined = rng.random() < 0.3;
     let cut = if ruined { y + (height as f64 * rng.uniform(0.45, 0.75)) as i32 } else { 1_000_000 };
@@ -787,7 +787,7 @@ fn megaspire(cv: &mut Canvas, rng: &mut PyRng, q: i64, r: i64, y: i32) {
     let style = styles[rng.randbelow(4) as usize];
     let st = stone_set(rng);
     let hue = BRIGHT[rng.randbelow(BRIGHT.len() as u64) as usize];
-    let h = rng.randint(120, 250).min(500 - 12 - y);
+    let h = rng.randint(120, 250).min(LAYERS - 12 - y);
     let r0 = rng.uniform(6.0, 10.0);
     let foot: Vec<(i64, i64)> = cv.round_cells(q, r, r0 + 4.0).into_iter().map(|c| (c.0, c.1)).collect();
     cv.foundation(&foot, y, m(st[1]), m(st[3]));

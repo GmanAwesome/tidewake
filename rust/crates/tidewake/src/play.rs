@@ -13,7 +13,7 @@ use tidewake_core::tide;
 use tidewake_ui::{Screen, UiRecipe, UiSlot};
 use winit::keyboard::KeyCode;
 
-use crate::game::{Game, Keys, Loose, Panel};
+use crate::game::{Game, Keys, Panel};
 use crate::sfx::Cue;
 
 const REGION: i64 = 88;
@@ -210,18 +210,15 @@ impl Game {
             return;
         }
         let (fx, fz) = (self.player.yaw.sin() as f64, -self.player.yaw.cos() as f64);
-        self.loose.push(Loose {
-            id: slot.id,
-            count: slot.count,
-            uses: slot.uses,
-            x: self.player.x + fx * 0.8,
-            y: self.player.y + 1.3,
-            z: self.player.z + fz * 0.8,
-            vx: fx * 5.0,
-            vy: 2.0,
-            vz: fz * 5.0,
-            age: -1.0,
-        });
+        self.drops.spawn_toss(
+            slot,
+            self.player.x + fx * 0.8,
+            self.player.y + 1.3,
+            self.player.z + fz * 0.8,
+            fx * 5.0,
+            2.0,
+            fz * 5.0,
+        );
     }
 
     pub(crate) fn drop_held(&mut self, all: bool) {
@@ -240,33 +237,24 @@ impl Game {
     }
 
     pub(crate) fn tick_loose(&mut self, dt: f32) {
-        let (px, py, pz) = (self.player.x, self.player.y + 1.0, self.player.z);
-        let mut keep = Vec::new();
-        for mut drop in self.loose.drain(..) {
-            drop.age += dt;
-            drop.vy -= 20.0 * dt as f64;
-            drop.x += drop.vx * dt as f64;
-            drop.y += drop.vy * dt as f64;
-            drop.z += drop.vz * dt as f64;
-            if drop.y < py - 0.2 {
-                drop.y = py - 0.2;
-                drop.vy = 0.0;
-                drop.vx *= 0.4;
-                drop.vz *= 0.4;
-            }
-            let d = ((drop.x - px).powi(2) + (drop.y - py).powi(2) + (drop.z - pz).powi(2)).sqrt();
-            // Python picks a drop up only once age > 0.5. A toss starts at -1.
-            if drop.age > 0.5 && d < 1.3 {
-                let left = self.save.give_stack(Slot::carried(drop.id, drop.count, drop.uses));
-                if left > 0 {
-                    drop.count = left;
-                    keep.push(drop);
-                }
-            } else {
-                keep.push(drop);
-            }
+        let player = (self.player.x, self.player.y, self.player.z);
+        let mut drops = std::mem::take(&mut self.drops);
+        let mut save = std::mem::replace(
+            &mut self.save,
+            tidewake_core::save::SkySave::fresh("tmp", 0, false, 0.0, 0.0, 0.0),
+        );
+        let report = drops.tick(self, dt, player, &mut save);
+        self.drops = drops;
+        self.save = save;
+        self.pickup_combo = (self.pickup_combo - dt).max(0.0);
+        if report.collected > 0 {
+            let pitch = report.last_pitch + self.pickup_combo * 0.12;
+            self.pickup_combo = (self.pickup_combo + report.collected as f32 * 0.25).min(4.0);
+            self.cue(Cue::Pop { pitch });
         }
-        self.loose = keep;
+        if report.backpack_full {
+            self.toast("Backpack full", "", 1.8);
+        }
     }
 
     pub(crate) fn on_book_scroll(&mut self, delta: i32) {
@@ -1480,31 +1468,31 @@ mod tests {
         game.save.selected = 0;
         assert!(game.handle_key(KeyCode::KeyQ, true));
         assert_eq!(game.save.hotbar[0].count, 3);
-        assert_eq!(game.loose.len(), 1);
-        assert!((game.loose[0].age + 1.0).abs() < 1e-3);
+        assert_eq!(game.drops.len(), 1);
+        assert!(game.drops.items[0].age.abs() < 1e-3);
         game.keys.fast = true;
         game.save.hotbar[0] = Slot::stack(26, 2);
         assert!(game.handle_key(KeyCode::KeyQ, true));
         assert!(game.save.hotbar[0].is_empty());
-        assert!(game.loose.iter().all(|d| (d.age + 1.0).abs() < 1e-3));
+        assert!(game.drops.items.iter().all(|d| d.age.abs() < 1e-3));
         game.cursor_item = Some(Slot::stack(266, 1));
         game.drop_cursor();
-        assert!(game.loose.last().unwrap().age < 0.0);
+        assert!(game.drops.items.last().unwrap().pickup_at >= 0.5);
         let carried = game.save.count_item(26) + game.save.count_item(266);
-        game.tick_loose(1.2);
+        game.tick_loose(0.4);
         assert_eq!(game.save.count_item(26) + game.save.count_item(266), carried, "still in the air");
-        assert!(!game.loose.is_empty());
-        for drop in &mut game.loose {
-            drop.age = 0.49;
+        assert!(!game.drops.is_empty());
+        for drop in &mut game.drops.items {
+            drop.age = 0.80;
             drop.x = game.player.x;
-            drop.y = game.player.y + 1.0;
+            drop.y = game.player.y + 0.9;
             drop.z = game.player.z;
             drop.vx = 0.0;
             drop.vy = 0.0;
             drop.vz = 0.0;
         }
         game.tick_loose(0.02);
-        assert!(game.loose.is_empty(), "age past 0.5 and standing on the drop picks it up");
+        assert!(game.drops.is_empty(), "age past toss grace and standing on the drop picks it up");
         assert!(game.save.count_item(26) + game.save.count_item(266) > carried);
     }
 
@@ -1526,7 +1514,7 @@ mod tests {
         assert!(!game.handle_key(KeyCode::Digit4, true));
         assert_eq!(game.save.hotbar[0].count, 3);
         assert_eq!(game.save.selected, 0);
-        assert!(game.loose.is_empty());
+        assert!(game.drops.is_empty());
         assert_eq!(game.screen, Screen::Play);
         game.command = None;
         game.screen = Screen::NewSky;
@@ -1688,8 +1676,16 @@ mod tests {
             let before = game.save.count_item(drop);
             hold_mine_until_broken(&mut game, 0, 0, 10);
             if drop != 0 {
+                let on_ground = game.drops.items.iter().any(|d| d.id == drop);
+                for item in &mut game.drops.items {
+                    item.age = 1.0;
+                    item.x = game.player.x;
+                    item.y = game.player.y + 0.9;
+                    item.z = game.player.z;
+                }
+                game.tick_loose(0.05);
                 assert!(
-                    game.save.count_item(drop) > before,
+                    on_ground && game.save.count_item(drop) > before,
                     "drop {drop} missing after mining mat {mat} with held {held}"
                 );
             }
