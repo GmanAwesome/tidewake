@@ -6,6 +6,7 @@
 mod atmo;
 mod icons;
 mod packed;
+mod sky_life;
 mod world;
 pub use world::{Atmosphere, RenderWorld, SectionKey};
 

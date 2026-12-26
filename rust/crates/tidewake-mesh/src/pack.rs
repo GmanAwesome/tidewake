@@ -127,11 +127,14 @@ fn cell(
     let below = at(lq, ly - 1, lr);
     if show_cap(bid, above, true) {
         let (e, s) = face_light(emit, sky, torch, lq, ly + 1, lr);
-        cap(mesh, pass, corners, dx, dz, yt, true, bits, top_ao(at, lq, ly, lr), s, e, sway);
+        // Python water prisms pass ao=None, so pool tops stay even across chunk borders.
+        let ao = if mat.kind == KIND_WATER { [0; 6] } else { top_ao(at, lq, ly, lr) };
+        cap(mesh, pass, corners, dx, dz, yt, true, bits, ao, s, e, sway);
     }
     if show_cap(bid, below, false) {
         let (e, s) = face_light(emit, sky, torch, lq, ly - 1, lr);
-        cap(mesh, pass, corners, dx, dz, yb, false, bits, [2; 6], s, e, sway);
+        let ao = if mat.kind == KIND_WATER { [0; 6] } else { [2; 6] };
+        cap(mesh, pass, corners, dx, dz, yb, false, bits, ao, s, e, sway);
     }
     for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
         let nid = at(lq + dq, ly, lr + dr);
@@ -313,10 +316,17 @@ fn deco_prisms(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, bid: u8, mat: u16, sw
             scaled[i] = (corners[i].0 * (*rad as f64), corners[i].1 * (*rad as f64));
         }
         let part_emit = if *top == 2 { emit.max(4) } else { emit };
+        let start = mesh.opaque.verts.len();
         cap(mesh, pass, &scaled, dx, dz, y1, true, mat, [0; 6], sky, part_emit, sway);
         cap(mesh, pass, &scaled, dx, dz, y0, false, mat, [1; 6], sky, part_emit, sway);
         for d in 0..6 {
             side(mesh, pass, &scaled, dx, dz, y0, y1, d, mat, sky, part_emit, sway);
+        }
+        // `top == 2` is Python's gold flower core. The packed shader reads this flag.
+        if *top == 2 {
+            for v in &mut mesh.opaque.verts[start..] {
+                v.reserved = 1;
+            }
         }
     }
 }
@@ -385,6 +395,10 @@ fn occludes(bid: u8) -> bool {
 
 fn is_water(bid: u8) -> bool {
     materials::get(bid).kind == KIND_WATER
+}
+
+fn is_ore(bid: u8) -> bool {
+    matches!(bid, id::EMBERITE_ORE | id::VERDIGRIS_ORE | id::SILVERINE_ORE | id::AETHERITE_ORE)
 }
 
 fn is_leaf(bid: u8) -> bool {
@@ -626,9 +640,15 @@ pub fn material_lut() -> Vec<u8> {
         px[top + 2] = (m.top[2] * 255.0) as u8;
         px[top + 3] = (m.emit.clamp(0.0, 1.0) * 255.0) as u8;
         let side = 256 * 4 + i * 4;
-        px[side] = (m.side[0] * 255.0) as u8;
-        px[side + 1] = (m.side[1] * 255.0) as u8;
-        px[side + 2] = (m.side[2] * 255.0) as u8;
+        // mesher.py: ore cliff faces use the warm top colour, not the charcoal side.
+        let side_rgb = if is_ore(i as u8) {
+            [m.top[0] * 0.9, m.top[1] * 0.9, m.top[2] * 0.9]
+        } else {
+            m.side
+        };
+        px[side] = (side_rgb[0] * 255.0) as u8;
+        px[side + 1] = (side_rgb[1] * 255.0) as u8;
+        px[side + 2] = (side_rgb[2] * 255.0) as u8;
         px[side + 3] = flag;
     }
     px
@@ -712,6 +732,49 @@ mod tests {
         assert_eq!(data.packed_opaque.idx.len(), 108, "two cells, one shared side gone");
         assert!(data.packed_opaque.verts.iter().any(|v| v.normal_idx == 7), "taper underside");
         assert!(data.packed_cutout.idx.is_empty());
+    }
+
+    #[test]
+    fn ore_cliff_sides_use_the_warm_top_palette() {
+        let px = material_lut();
+        let emberite = id::EMBERITE_ORE as usize;
+        let top = &px[emberite * 4..emberite * 4 + 3];
+        let side = &px[256 * 4 + emberite * 4..256 * 4 + emberite * 4 + 3];
+        assert!(top[0] > 200 && top[0] > top[2], "emberite top stays copper {top:?}");
+        assert!(side[0] > side[2] && side[0] > 180, "emberite cliff sides stay warm copper {side:?}");
+        assert!(side[0] as i32 * 10 >= top[0] as i32 * 8, "side is top * 0.9");
+        let stone_side = &px[256 * 4 + 4..256 * 4 + 7];
+        assert!(stone_side[0] < 200, "plain stone keeps its grey side {stone_side:?}");
+    }
+
+    #[test]
+    fn flower_cores_are_flagged_for_the_gold_cap() {
+        let flower = build(&snap(&[((5, 1, 5), id::WILDFLOWER)]), false);
+        assert!(flower.packed_opaque.verts.iter().any(|v| v.reserved == 1), "wildflower core");
+        assert!(flower.packed_opaque.verts.iter().any(|v| v.reserved == 0), "stem and petals stay unflagged");
+        let bloom = build(&snap(&[((6, 1, 6), id::BLOOM)]), false);
+        assert!(bloom.packed_opaque.verts.iter().any(|v| v.reserved == 1), "bloom core");
+    }
+
+    #[test]
+    fn water_across_a_chunk_border_culls_the_shared_side() {
+        let open = build(&snap(&[((15, 1, 4), id::WATER)]), false);
+        let joined = build(&snap(&[((15, 1, 4), id::WATER), ((16, 1, 4), id::WATER)]), false);
+        assert!(
+            joined.packed_translucent.idx.len() < open.packed_translucent.idx.len(),
+            "padded neighbour water hides the chunk-edge face: open {} joined {}",
+            open.packed_translucent.idx.len(),
+            joined.packed_translucent.idx.len()
+        );
+        let top_ao = joined
+            .packed_translucent
+            .verts
+            .iter()
+            .filter(|v| v.normal_idx == 6)
+            .map(|v| v.ao)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(top_ao, 0, "Python water tops carry no corner AO");
     }
 
     #[test]
