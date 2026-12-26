@@ -6,17 +6,20 @@
 
 use tidewake_mesh::{CpuMesh, Vert};
 use tidewake_core::hex;
+use tidewake_core::mob_ai::BehaviorState;
+use tidewake_core::mobs::MobPose;
 
 const SKIN: [f32; 3] = [0.90, 0.74, 0.62];
 const HAIR: [f32; 3] = [0.28, 0.20, 0.18];
 
-/// Lesson guides and creatures. `name` picks a guide's cloth colour from `tutorial.NPCS`.
-pub fn mob_mesh(kind: &str, name: Option<&str>, time: f32, walking: bool) -> CpuMesh {
+/// Rig a creature from the interpolated AI pose so hops, banks, and pulses stay jitter-free.
+pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh {
     let mut mesh = if kind == "guide" {
-        guide(guide_color(name.unwrap_or("Willow")), time)
+        guide(guide_color(name.unwrap_or("Willow")), pose.t)
     } else {
-        creature(kind, time, walking)
+        creature_pose(kind, pose)
     };
+    apply_body_tells(kind, pose, &mut mesh);
     let s: f32 = match kind {
         "brute" => 1.7,
         "skywhale" => 3.4,
@@ -33,6 +36,59 @@ pub fn mob_mesh(kind: &str, name: Option<&str>, time: f32, walking: bool) -> Cpu
         }
     }
     mesh
+}
+
+fn apply_body_tells(kind: &str, pose: &MobPose, mesh: &mut CpuMesh) {
+    let squash = pose.squash.clamp(0.55, 1.35);
+    if (squash - 1.0).abs() > 0.01 {
+        let xz = 1.0 / squash.sqrt();
+        for v in &mut mesh.verts {
+            v.pos[0] *= xz;
+            v.pos[1] *= squash;
+            v.pos[2] *= xz;
+        }
+    }
+    if kind == "mossturtle" && pose.tuck_amount > 0.05 {
+        let tuck = pose.tuck_amount.clamp(0.0, 1.0);
+        for v in &mut mesh.verts {
+            // Pull the head, neck, and legs inward toward the shell.
+            if v.pos[1] < 0.22 || v.pos[2] < -0.35 {
+                v.pos[0] *= 1.0 - 0.72 * tuck;
+                v.pos[2] *= 1.0 - 0.55 * tuck;
+                v.pos[1] = v.pos[1] * (1.0 - 0.35 * tuck) + 0.18 * tuck;
+            }
+        }
+    }
+    if kind == "skyjelly" {
+        let contract = 1.0 - 0.22 * (1.0 - (pose.pulse_phase * std::f32::consts::TAU).cos()) * 0.5;
+        let expand = 1.0 + 0.10 * pose.pulse_phase.sin().abs();
+        let bell = if pose.pulse_phase < 0.28 { contract } else { expand };
+        for v in &mut mesh.verts {
+            if v.pos[1] > 0.30 {
+                v.pos[0] *= bell;
+                v.pos[2] *= bell;
+                v.pos[1] = 0.30 + (v.pos[1] - 0.30) * (2.0 - bell);
+            }
+        }
+    }
+    if kind == "brute" && pose.behavior_state == BehaviorState::Windup {
+        for v in &mut mesh.verts {
+            if v.pos[1] > 0.45 {
+                v.pos[1] -= 0.08;
+            }
+            // Eye flare: warm the eye prisms during the stomp telegraph.
+            if v.col[0] > 0.9 && v.col[1] > 0.7 {
+                v.col = [1.0, 0.55, 0.18];
+            }
+        }
+    }
+    if kind == "crystalbeetle" && pose.behavior_state == BehaviorState::Flee {
+        let glow = 0.15 + 0.15 * (pose.wing_phase * 8.0).sin().abs();
+        for v in &mut mesh.verts {
+            v.col[0] = (v.col[0] + glow).min(1.0);
+            v.col[2] = (v.col[2] + glow * 0.6).min(1.0);
+        }
+    }
 }
 
 fn guide_color(name: &str) -> [f32; 3] {
@@ -65,14 +121,16 @@ pub fn guide(color: [f32; 3], time: f32) -> CpuMesh {
     mesh
 }
 
-pub fn creature(kind: &str, time: f32, walking: bool) -> CpuMesh {
+fn creature_pose(kind: &str, pose: &MobPose) -> CpuMesh {
+    let time = pose.t;
+    let walking = pose.walking;
     let swing = if walking { (time * 9.0).sin() * 0.09 } else { 0.0 };
     let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
     match kind {
         "woolhop" => woolhop(&mut mesh, swing),
-        "pebblebeak" => pebblebeak(&mut mesh, time, walking),
-        "mossback" => mossback(&mut mesh, swing, [0.46, 0.68, 0.42], [0.72, 0.66, 0.50], false),
-        "mossturtle" => mossback(&mut mesh, swing, [0.40, 0.62, 0.38], [0.74, 0.68, 0.50], true),
+        "pebblebeak" => pebblebeak(&mut mesh, time, walking, pose),
+        "mossback" => mossback(&mut mesh, swing, [0.46, 0.68, 0.42], [0.72, 0.66, 0.50], false, pose.head_yaw_offset),
+        "mossturtle" => mossback(&mut mesh, swing, [0.40, 0.62, 0.38], [0.74, 0.68, 0.50], true, pose.head_yaw_offset),
         "gloomling" | "brute" => {
             gloom(&mut mesh, time, walking);
             let squash = 1.0 + if walking { 0.18 * (time * 7.0).sin() } else { 0.05 * (time * 2.0).sin() };
@@ -80,12 +138,12 @@ pub fn creature(kind: &str, time: f32, walking: bool) -> CpuMesh {
                 v.pos[1] *= squash;
             }
         }
-        "skywhale" => skywhale(&mut mesh, time),
-        "fairy" => fairy(&mut mesh, time),
+        "skywhale" => skywhale(&mut mesh, pose.wing_phase.max(time * 0.9)),
+        "fairy" => fairy(&mut mesh, pose.wing_phase.max(time * 18.0)),
         "skyjelly" => skyjelly(&mut mesh, time),
-        "cloudray" => cloudray(&mut mesh, time),
-        "crystalbeetle" => beetle(&mut mesh, time, walking),
-        "islekit" => islekit(&mut mesh, time, walking),
+        "cloudray" => cloudray(&mut mesh, pose.wing_phase.max(time * 1.8)),
+        "crystalbeetle" => beetle(&mut mesh, time, walking, pose.wing_phase),
+        "islekit" => islekit(&mut mesh, time, walking, pose),
         "guide" => return guide(guide_color("Willow"), time),
         _ => woolhop(&mut mesh, swing),
     }
@@ -106,10 +164,19 @@ fn woolhop(mesh: &mut CpuMesh, swing: f32) {
     prisms(mesh, &[-0.1, 0.1], &[-0.71, -0.71], 0.80, 0.86, 0.035, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
 }
 
-fn pebblebeak(mesh: &mut CpuMesh, time: f32, walking: bool) {
+fn pebblebeak(mesh: &mut CpuMesh, time: f32, walking: bool, pose: &MobPose) {
     let c = [0.98, 0.86, 0.70];
     let leg = [0.95, 0.62, 0.30];
-    let bob = if walking { (time * 9.0).sin().abs() * 0.03 } else { 0.0 };
+    let peck = pose.behavior_state == BehaviorState::Graze;
+    let dart = matches!(pose.behavior_state, BehaviorState::Dart | BehaviorState::Flee);
+    let bob = if peck {
+        -0.06 * ((time * 14.0).sin().max(0.0))
+    } else if walking {
+        (time * 9.0).sin().abs() * 0.03
+    } else {
+        0.0
+    };
+    let flare = if dart { 0.10 + 0.06 * (pose.wing_phase * 2.0).sin().abs() } else { 0.0 };
     prisms(mesh, &[-0.08, 0.08], &[0.0, 0.0], 0.0, 0.22 + bob, 0.035, leg, leg);
     prisms(mesh, &[0.0], &[0.04], 0.2 + bob, 0.52 + bob, 0.24, c, scale(c, 0.92));
     prisms(mesh, &[0.0], &[0.22], 0.42 + bob, 0.60 + bob, 0.12, scale(c, 0.9), scale(c, 0.85));
@@ -117,9 +184,12 @@ fn pebblebeak(mesh: &mut CpuMesh, time: f32, walking: bool) {
     prisms(mesh, &[0.0], &[-0.33], 0.58 + bob, 0.64 + bob, 0.05, leg, leg);
     prisms(mesh, &[0.0], &[-0.16], 0.76 + bob, 0.82 + bob, 0.06, [0.95, 0.45, 0.45], [0.95, 0.45, 0.45]);
     prisms(mesh, &[-0.07, 0.07], &[-0.28, -0.28], 0.66 + bob, 0.70 + bob, 0.025, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    if flare > 0.0 {
+        prisms(mesh, &[-0.22 - flare, 0.22 + flare], &[0.02, 0.02], 0.34 + bob, 0.46 + bob, 0.08, scale(c, 0.9), c);
+    }
 }
 
-fn mossback(mesh: &mut CpuMesh, swing: f32, shell: [f32; 3], skin: [f32; 3], turtle: bool) {
+fn mossback(mesh: &mut CpuMesh, swing: f32, shell: [f32; 3], skin: [f32; 3], turtle: bool, head_yaw: f32) {
     for (x, z) in [(-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)] {
         let h = if turtle { 0.16 } else { 0.2 };
         prisms(mesh, &[x], &[z], 0.0, h, if turtle { 0.08 } else { 0.09 }, skin, skin);
@@ -128,8 +198,9 @@ fn mossback(mesh: &mut CpuMesh, swing: f32, shell: [f32; 3], skin: [f32; 3], tur
     prisms(mesh, &[0.0], &[0.0], if turtle { 0.12 } else { 0.14 }, if turtle { 0.40 } else { 0.42 }, if turtle { 0.58 } else { 0.55 }, shell, scale(shell, 0.8));
     prisms(mesh, &[0.0], &[0.0], if turtle { 0.40 } else { 0.42 }, 0.56, if turtle { 0.42 } else { 0.38 }, moss, scale(shell, 0.85));
     let neck = if turtle { -0.62 - swing * 0.4 } else { -0.58 - swing * 0.5 };
-    prisms(mesh, &[0.0], &[neck], if turtle { 0.16 } else { 0.18 }, if turtle { 0.36 } else { 0.38 }, 0.16, skin, skin);
-    prisms(mesh, &[-0.07, 0.07], &[if turtle { -0.76 } else { -0.72 }, if turtle { -0.76 } else { -0.72 }], if turtle { 0.28 } else { 0.30 }, if turtle { 0.32 } else { 0.34 }, 0.025, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    let look = head_yaw.sin() * 0.12;
+    prisms(mesh, &[look], &[neck], if turtle { 0.16 } else { 0.18 }, if turtle { 0.36 } else { 0.38 }, 0.16, skin, skin);
+    prisms(mesh, &[-0.07 + look, 0.07 + look], &[if turtle { -0.76 } else { -0.72 }, if turtle { -0.76 } else { -0.72 }], if turtle { 0.28 } else { 0.30 }, if turtle { 0.32 } else { 0.34 }, 0.025, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
     if turtle {
         prisms(mesh, &[-0.16, 0.14], &[0.10, -0.08], 0.56, 0.78, 0.05, [0.40, 0.70, 0.38], [0.40, 0.70, 0.38]);
         prisms(mesh, &[0.08], &[0.06], 0.74, 0.86, 0.05, [0.92, 0.55, 0.70], scale([0.92, 0.55, 0.70], 0.85));
@@ -209,28 +280,34 @@ fn cloudray(mesh: &mut CpuMesh, time: f32) {
     prisms(mesh, &[-0.06, 0.06], &[-0.78, -0.78], 0.24 + glide, 0.30 + glide, 0.03, eye, eye);
 }
 
-fn beetle(mesh: &mut CpuMesh, time: f32, walking: bool) {
-    let bob = if walking { (time * 14.0).sin().abs() * 0.02 } else { 0.0 };
+fn beetle(mesh: &mut CpuMesh, time: f32, walking: bool, wing_phase: f32) {
+    let cycle = if walking { wing_phase.max(time * 18.0) } else { time * 4.0 };
+    let bob = if walking { cycle.sin().abs() * 0.02 } else { 0.0 };
     let car = [0.55, 0.78, 0.92];
     let shine = [0.80, 0.92, 1.0];
     let leg = [0.30, 0.34, 0.42];
-    prisms(mesh, &[-0.16, 0.16, -0.16, 0.16], &[-0.10, -0.10, 0.12, 0.12], 0.0, 0.10 + bob, 0.03, leg, leg);
+    let skitter = cycle.sin() * 0.04;
+    prisms(mesh, &[-0.16, 0.16, -0.16, 0.16], &[-0.10 + skitter, -0.10 - skitter, 0.12 - skitter, 0.12 + skitter], 0.0, 0.10 + bob, 0.03, leg, leg);
     prisms(mesh, &[0.0], &[0.02], 0.08 + bob, 0.26 + bob, 0.18, car, scale(car, 0.8));
     prisms(mesh, &[0.0], &[-0.16], 0.14 + bob, 0.24 + bob, 0.08, shine, car);
     prisms(mesh, &[-0.05, 0.05], &[-0.28, -0.28], 0.20 + bob, 0.34 + bob, 0.015, shine, shine);
 }
 
-fn islekit(mesh: &mut CpuMesh, time: f32, walking: bool) {
-    let dart = if walking { (time * 11.0).sin() * 0.05 } else { 0.0 };
+fn islekit(mesh: &mut CpuMesh, time: f32, walking: bool, pose: &MobPose) {
+    let pounce = pose.behavior_state == BehaviorState::Dart;
+    let wag_hz = if pose.behavior_state == BehaviorState::Flee { 16.0 } else { 11.0 };
+    let dart = if walking || pounce { (time * wag_hz).sin() * 0.07 } else { (time * 4.0).sin() * 0.03 };
+    let crouch = if pounce { -0.05 } else { 0.0 };
     let fur = [0.86, 0.78, 0.62];
     let ear = [0.78, 0.62, 0.48];
     let nose = [0.40, 0.28, 0.28];
-    prisms(mesh, &[-0.10, 0.10], &[-0.10 + dart, 0.10 - dart], 0.0, 0.16, 0.04, ear, ear);
-    prisms(mesh, &[0.0], &[0.02], 0.14, 0.34, 0.16, fur, scale(fur, 0.9));
-    prisms(mesh, &[0.0], &[-0.18], 0.22, 0.40, 0.11, fur, scale(fur, 0.92));
-    prisms(mesh, &[-0.07, 0.07], &[-0.16, -0.16], 0.38, 0.52, 0.04, ear, ear);
-    prisms(mesh, &[0.0], &[-0.28], 0.26, 0.30, 0.03, nose, nose);
-    prisms(mesh, &[-0.05, 0.05], &[-0.26, -0.26], 0.32, 0.36, 0.02, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    prisms(mesh, &[-0.10, 0.10], &[-0.10 + dart, 0.10 - dart], 0.0, 0.16 + crouch, 0.04, ear, ear);
+    prisms(mesh, &[0.0], &[0.02], 0.14 + crouch, 0.34 + crouch, 0.16, fur, scale(fur, 0.9));
+    prisms(mesh, &[0.0], &[-0.18], 0.22 + crouch, 0.40 + crouch, 0.11, fur, scale(fur, 0.92));
+    prisms(mesh, &[-0.07, 0.07], &[-0.16, -0.16], 0.38 + crouch, 0.52 + crouch, 0.04, ear, ear);
+    prisms(mesh, &[0.0], &[-0.28], 0.26 + crouch, 0.30 + crouch, 0.03, nose, nose);
+    prisms(mesh, &[-0.05, 0.05], &[-0.26, -0.26], 0.32 + crouch, 0.36 + crouch, 0.02, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    prisms(mesh, &[dart * 1.4], &[0.22], 0.18 + crouch, 0.26 + crouch, 0.035, fur, scale(fur, 0.9));
 }
 
 pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
@@ -267,14 +344,24 @@ pub fn wanderer(time: f32, walking: bool) -> CpuMesh {
 /// Move the figure so its feet sit on the player and its face (-z) looks along `yaw`.
 /// Vertices come out camera-relative, matching the terrain shader with a zero offset.
 pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
+    place_posed(mesh, yaw, 0.0, 0.0, feet, cam)
+}
+
+/// Yaw, then bank-roll around the facing axis, then a small head-look yaw.
+pub fn place_posed(mesh: &CpuMesh, yaw: f32, bank_roll: f32, head_yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
     // yaw 0 looks along -z, which is the face. Matches Python `models.rot_matrix`
     // (yaw about Y with the sign flipped so positive yaw turns toward +x).
-    let ang = yaw;
+    let ang = yaw + head_yaw * 0.35;
     let (s, c) = (ang.sin(), ang.cos());
+    let (rs, rc) = (bank_roll.sin(), bank_roll.cos());
     let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
     for v in &mesh.verts {
-        let (x, y, z) = (v.pos[0], v.pos[1], v.pos[2]);
-        let (nx, ny, nz) = (v.nrm[0], v.nrm[1], v.nrm[2]);
+        let (x0, y0, z) = (v.pos[0], v.pos[1], v.pos[2]);
+        let (nx0, ny0, nz) = (v.nrm[0], v.nrm[1], v.nrm[2]);
+        let x = x0 * rc - y0 * rs;
+        let y = x0 * rs + y0 * rc;
+        let nx = nx0 * rc - ny0 * rs;
+        let ny = nx0 * rs + ny0 * rc;
         let wx = x * c - z * s;
         let wz = x * s + z * c;
         let nwx = nx * c - nz * s;
@@ -398,9 +485,17 @@ mod tests {
 
     #[test]
     fn creatures_are_not_the_same_grey_box() {
-        let whale = creature("skywhale", 0.2, false);
-        let ray = creature("cloudray", 0.2, false);
-        let kit = creature("islekit", 0.2, true);
+        let idle = |kind: &str, walking: bool| {
+            let pose = MobPose {
+                x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, t: 0.2, squash: 1.0, bank_roll: 0.0,
+                head_yaw_offset: 0.0, wing_phase: 1.8, tuck_amount: 0.0, pulse_phase: 0.1,
+                state_timer: 0.0, behavior_state: BehaviorState::Idle, walking,
+            };
+            mob_mesh_pose(kind, None, &pose)
+        };
+        let whale = idle("skywhale", false);
+        let ray = idle("cloudray", false);
+        let kit = idle("islekit", true);
         let guide_mesh = guide([0.55, 0.62, 0.48], 0.0);
         assert!(whale.verts.iter().any(|v| v.pos[0].abs() > 0.7), "whale has pectoral fins");
         assert!(ray.verts.iter().any(|v| v.pos[0].abs() > 1.0), "ray has a wing sheet");
