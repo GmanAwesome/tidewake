@@ -96,6 +96,20 @@ pub fn cloud_y(cam_y: f32) -> f32 {
     CLOUD_WORLD_Y + 1.5 - cam_y
 }
 
+/// Python `renderer.draw`: fog begins at 45% of `fog_end`.
+pub fn fog_start(fog_end: f32) -> f32 {
+    fog_end * 0.45
+}
+
+/// Distance fog from `shaders.fogged`. High cameras looking across stacked
+/// islands still use this same smoothstep; height fog only mixes toward the
+/// cloud sea, so the horizon stays as crisp as 1.4.6.
+pub fn fog_factor(dist: f32, fog_end: f32) -> f32 {
+    let start = fog_start(fog_end);
+    let t = ((dist - start) / (fog_end - start).max(1e-3)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +125,19 @@ mod tests {
         assert!(dusk.dusk > 0.99, "{}", dusk.dusk);
         assert!(dusk.glow > 1.6);
         assert!(dusk.sun_col[2] > dusk.sun_col[0]);
+    }
+
+    #[test]
+    fn fog_matches_python_start_end_and_dusk_colour() {
+        let end = 16.0 * 24.0 * 0.98;
+        assert!((fog_start(end) - end * 0.45).abs() < 1e-4);
+        assert!(fog_factor(end * 0.2, end) < 0.01);
+        assert!((fog_factor(end, end) - 1.0).abs() < 1e-4);
+        let mid = fog_factor(end * 0.72, end);
+        assert!(mid > 0.2 && mid < 0.8, "mid fog {mid}");
+        let lit = fog_color([0.96, 0.89, 0.86], [0.46, 0.66, 0.94]);
+        assert!(lit[0] > lit[2], "lighttide fog stays warm {lit:?}");
+        let dusk = fog_color([0.38, 0.28, 0.50], [0.07, 0.08, 0.22]);
+        assert!(dusk[2] > dusk[0] * 0.7, "dusktide fog keeps the violet horizon {dusk:?}");
     }
 }

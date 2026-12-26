@@ -75,6 +75,7 @@ pub struct RenderWorld {
     gpu: Gpu,
     sections: HashMap<SectionKey, Section>,
     entities: Option<GpuMesh>,
+    held: Option<GpuMesh>,
     sky: Atmosphere,
     /// Last inverse view-projection. The live shader does not read it yet.
     inv_vp: [[f32; 4]; 4],
@@ -95,6 +96,7 @@ impl RenderWorld {
             gpu: Gpu::new(window)?,
             sections: HashMap::new(),
             entities: None,
+            held: None,
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
             clouds: true,
@@ -182,6 +184,7 @@ impl RenderWorld {
     pub fn clear_sections(&mut self) {
         self.sections.clear();
         self.entities = None;
+        self.held = None;
     }
 
     pub fn set_sky(&mut self, atmo: Atmosphere) {
@@ -197,6 +200,16 @@ impl RenderWorld {
             return;
         }
         self.entities = Some(self.gpu.upload(verts, idx));
+    }
+
+    /// First-person held item. Camera-relative, drawn in front of the world.
+    /// Pass empty slices to hide it (third person, menus, hidden HUD).
+    pub fn set_held_item(&mut self, verts: &[Vert], idx: &[u32]) {
+        if idx.is_empty() {
+            self.held = None;
+            return;
+        }
+        self.held = Some(self.gpu.upload(verts, idx));
     }
 
     /// Draw one isometric block icon into the frame. `slot` is a material id.
@@ -262,7 +275,8 @@ impl RenderWorld {
             }
         }
         let ents: Vec<&GpuMesh> = self.entities.iter().collect();
-        self.gpu.render_world(clear, ents, &opaque, &cutout, &trans, ui, front, clouds, readback)
+        let held: Vec<&GpuMesh> = self.held.iter().collect();
+        self.gpu.render_world(clear, ents, &held, &opaque, &cutout, &trans, ui, front, clouds, readback)
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
@@ -271,7 +285,7 @@ impl RenderWorld {
         let lit = crate::atmo::light(sky.time);
         let gpu = &self.gpu;
         gpu.write_sky_frame(inv_vp, sky.zenith, sky.horizon, sky.sun_color, sky.time, &lit);
-        gpu.write_clouds(vp, cam, &sky, &lit);
+        gpu.write_clouds(vp, cam, &sky, &lit, self.fog_end);
         let cloud_y = crate::atmo::cloud_y(cam[1]);
         let fog_end = self.fog_end;
         let (lights, nlights) = gather_lights(&self.sections, cam, lit.dusk);
@@ -303,7 +317,7 @@ impl RenderWorld {
                     continue;
                 }
                 let uni = SectionUni {
-                    offset: [section.origin[0] - cam[0], section.origin[1] - cam[1], section.origin[2] - cam[2], fog_end * 0.45],
+                    offset: [section.origin[0] - cam[0], section.origin[1] - cam[1], section.origin[2] - cam[2], crate::atmo::fog_start(fog_end)],
                     pass: [pass as f32, 0.0, 0.0, 0.0],
                 };
                 gpu.write_packed_section(slot, &uni);
@@ -323,6 +337,11 @@ impl RenderWorld {
             // can rebuild world positions. Figures themselves are camera-relative.
             let mut uni = uni;
             uni.cam = [cam[0], cam[1], cam[2], 0.0];
+            gpu.write_uni(mesh, &uni);
+        }
+        if let Some(mesh) = &self.held {
+            let mut uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
+            uni.cam = [cam[0], cam[1], cam[2], 1.0];
             gpu.write_uni(mesh, &uni);
         }
     }

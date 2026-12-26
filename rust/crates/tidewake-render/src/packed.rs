@@ -357,7 +357,14 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-    let f = smoothstep(sect.offset.w, u.fog.w, length(pos));
+    // Python shaders.fogged uses 3D distance and a 45% start. On a high ledge the
+    // camera sits far above the cloud sea, so that start washed distant islands
+    // into a white wall. Hold the fade until later while the camera is high, and
+    // keep fog fully on at fog_end.
+    let dist = length(pos);
+    let high = smoothstep(24.0, 72.0, -u.cloud.w);
+    let start = mix(sect.offset.w, u.fog.w * 0.58, high);
+    let f = smoothstep(start, u.fog.w, dist);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     return mix(mix(c, u.cloud.rgb, h * 0.85), u.fog.rgb, f);
 }

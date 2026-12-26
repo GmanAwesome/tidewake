@@ -172,6 +172,10 @@ pub(crate) struct Game {
     pub(crate) wheel: f32,
     pub(crate) wants_cursor: bool,
     pub(crate) spawn_salt: u32,
+    /// Python `session.swing`: 1 at the start of a mine or use, decays at 3.5/s.
+    swing: f32,
+    /// Python `session.walk`: advances while moving, drives the held-item bob.
+    walk_phase: f32,
 }
 
 pub(crate) struct Loose {
@@ -326,6 +330,8 @@ impl Game {
             wheel: 0.0,
             wants_cursor: false,
             spawn_salt: 1,
+            swing: 0.0,
+            walk_phase: 0.0,
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -498,6 +504,7 @@ impl Game {
             self.cam.yaw += dt * 0.12;
             self.player.yaw = self.cam.yaw;
         } else if !self.screen.is_world() {
+            world.set_held_item(&[], &[]);
             return;
         } else {
             self.advance_tide(dt);
@@ -638,6 +645,7 @@ impl Game {
         if self.screen == Screen::Play && self.keys.place {
             self.keys.place = false;
             self.place_block();
+            self.swing = self.swing.max(0.45);
         }
         if self.screen == Screen::Play {
             let (px, py, pz) = (self.player.x, self.player.y + 1.0, self.player.z);
@@ -657,6 +665,7 @@ impl Game {
         }
         }
         }
+        self.tick_held(world, dt);
         let alpha = (self.acc * 60.0).clamp(0.0, 1.0) as f64;
         self.render_feet = (
             self.prev_feet.0 + (self.player.x - self.prev_feet.0) * alpha,
@@ -872,6 +881,7 @@ impl Game {
         }
         if prog < 1.0 {
             self.mining = Some(((q, r, y), prog));
+            self.swing = 1.0;
             return;
         }
         let meta = self.meta(q, r, y);
@@ -969,6 +979,36 @@ impl Game {
 
     pub(crate) fn held_id(&self) -> u16 {
         self.save.hotbar.get(self.save.selected).map(|s| if s.count > 0 { s.id } else { 0 }).unwrap_or(0)
+    }
+
+    /// First-person held block, tool, or empty mitten. Hidden in third person.
+    fn tick_held(&mut self, world: &mut RenderWorld, dt: f32) {
+        self.swing = (self.swing - dt * 3.5).max(0.0);
+        if self.mining.is_some() {
+            self.swing = 1.0;
+        }
+        let moving = self.player.vx.abs() + self.player.vz.abs() > 0.15;
+        if moving {
+            self.walk_phase += dt;
+        }
+        let show = self.screen == Screen::Play && self.cam_view == 0 && !self.hide_hud && self.load_err.is_none();
+        if !show {
+            world.set_held_item(&[], &[]);
+            return;
+        }
+        let bob = if self.prefs.head_bob {
+            (self.walk_phase * 2.2).sin() * 0.015
+        } else {
+            0.0
+        };
+        let mesh = tidewake_mesh::held_item_mesh(tidewake_mesh::HeldPose {
+            yaw: self.player.yaw,
+            pitch: self.player.pitch,
+            bob,
+            swing: self.swing,
+            item: self.held_id(),
+        });
+        world.set_held_item(&mesh.verts, &mesh.idx);
     }
 
     pub(crate) fn try_tool(&mut self) -> bool {
@@ -1964,13 +2004,16 @@ impl Game {
                 let n = realm.len().min(slot.cpu.realm.len());
                 realm[..n].copy_from_slice(&slot.cpu.realm[..n]);
             }
-            out.push(tidewake_core::stream::PaddedSnapshot {
+            let mut snap = tidewake_core::stream::PaddedSnapshot {
                 key: tidewake_core::stream::SectionKey { cq: key.0, cr: key.1, sy, lod: u8::from(lod) },
                 blocks,
                 realm,
                 version: self.world_version,
                 edit: self.edit_version,
-            });
+                sky_span: [0; 18 * 18],
+            };
+            tidewake_mesh::stamp_sky_span(&mut snap, &|lq, y, lr| self.block_at(key.0, key.1, lq, y, lr));
+            out.push(snap);
         }
         out
     }

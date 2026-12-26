@@ -28,7 +28,7 @@ pub fn build(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshDat
             0
         }
     };
-    let (sky, torch) = light_grids(&at);
+    let (sky, torch) = light_grids(&at, &snap.sky_span);
     let q0 = snap.key.cq as i64 * CHUNK as i64;
     let r0 = snap.key.cr as i64 * CHUNK as i64;
     let (ox, oz) = center(q0, r0);
@@ -106,10 +106,6 @@ fn cell(
             pos_rad: [dx, (yb + LAYER_F * 0.55) - mesh.origin_y, dz, rad],
             rgb_emit: [rgb[0], rgb[1], rgb[2], 1.0],
         });
-    }
-    if is_cross(bid) {
-        cross(mesh, dx, dz, yb, bits, sway, sample(sky, lq, ly, lr), emit.max(sample(torch, lq, ly, lr)));
-        return;
     }
     if mat.kind == materials::KIND_DECO {
         deco_prisms(mesh, dx, dz, yb, bid, bits, sway, sample(sky, lq, ly, lr), emit, corners);
@@ -305,65 +301,53 @@ fn side(mesh: &mut Mesh, pass: Pass, corners: &[(f64, f64); 6], dx: f32, dz: f32
     buf(mesh, pass).idx.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-fn cross(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, mat: u16, sway: u8, sky: u8, emit: u8) {
-    let yt = yb + LAYER_F * 0.72;
-    let w = 0.28;
-    let quads = [([-w, -w], [w, w]), ([-w, w], [w, -w])];
-    for (a, b) in quads {
-        let p0 = [dx + a[0], yb, dz + a[1]];
-        let p1 = [dx + b[0], yb, dz + b[1]];
-        let p2 = [dx + b[0], yt, dz + b[1]];
-        let p3 = [dx + a[0], yt, dz + a[1]];
-        let n = normal_index([p1[0] - p0[0], 0.0, p1[2] - p0[2]]);
-        let opp = (n + 3) % 6;
-        quad(mesh, Pass::Cutout, [p0, p3, p2, p1], n, mat, sky, emit, sway);
-        quad(mesh, Pass::Cutout, [p0, p1, p2, p3], opp, mat, sky, emit, sway);
-    }
-}
-
-fn quad(mesh: &mut Mesh, pass: Pass, p: [[f32; 3]; 4], nidx: u8, mat: u16, sky: u8, emit: u8, sway: u8) {
-    let b = buf(mesh, pass).verts.len() as u32;
-    for (i, pos) in p.into_iter().enumerate() {
-        push(mesh, pass, pos, nidx, 0, sky, emit, i as u8, sway, mat);
-    }
-    buf(mesh, pass).idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
-}
-
 fn deco_prisms(mesh: &mut Mesh, dx: f32, dz: f32, yb: f32, bid: u8, mat: u16, sway: u8, sky: u8, emit: u8, corners: &[(f64, f64); 6]) {
     let parts = parts_of(bid);
-    let pass = if is_bush(bid) { Pass::Cutout } else { Pass::Opaque };
-    for (rad, a, b, _top) in parts {
+    // Python draws these little prisms with the opaque chunk mesh, not crossed quads.
+    let pass = Pass::Opaque;
+    for (rad, a, b, top) in parts {
         let y0 = yb + a * LAYER_F;
         let y1 = yb + b * LAYER_F;
         let mut scaled = [(0.0, 0.0); 6];
         for i in 0..6 {
             scaled[i] = (corners[i].0 * (*rad as f64), corners[i].1 * (*rad as f64));
         }
-        cap(mesh, pass, &scaled, dx, dz, y1, true, mat, [0; 6], sky, emit, sway);
-        cap(mesh, pass, &scaled, dx, dz, y0, false, mat, [1; 6], sky, emit, sway);
+        let part_emit = if *top == 2 { emit.max(4) } else { emit };
+        cap(mesh, pass, &scaled, dx, dz, y1, true, mat, [0; 6], sky, part_emit, sway);
+        cap(mesh, pass, &scaled, dx, dz, y0, false, mat, [1; 6], sky, part_emit, sway);
         for d in 0..6 {
-            side(mesh, pass, &scaled, dx, dz, y0, y1, d, mat, sky, emit, sway);
+            side(mesh, pass, &scaled, dx, dz, y0, y1, d, mat, sky, part_emit, sway);
         }
     }
 }
 
-fn parts_of(bid: u8) -> &'static [(f32, f32, f32, bool)] {
+/// `(radius, y0, y1, top)` from `materials.PARTS`. `top` 2 marks a flower core.
+fn parts_of(bid: u8) -> &'static [(f32, f32, f32, u8)] {
     use id::*;
     match bid {
-        CRYSTAL => &[(0.42, 0.0, 0.72, true), (0.24, 0.72, 1.05, true)],
-        VINE => &[(0.2, 0.0, 1.0, true)],
-        LANTERN => &[(0.18, 0.15, 0.22, false), (0.30, 0.22, 0.72, true), (0.16, 0.72, 0.80, false)],
-        GLOWCAP => &[(0.13, 0.0, 0.62, false), (0.56, 0.60, 0.86, true)],
-        LUMEN_SHARD => &[(0.30, 0.45, 1.0, true), (0.16, 0.12, 0.45, true)],
-        BEDROLL => &[(0.80, 0.0, 0.16, false), (0.62, 0.16, 0.30, true)],
-        GLOWSTICK => &[(0.07, 0.0, 0.62, false), (0.13, 0.62, 0.86, true)],
-        BERRY_BUSH => &[(0.10, 0.0, 0.20, false), (0.52, 0.18, 0.62, true), (0.30, 0.62, 0.78, true)],
-        MUSHROOM => &[(0.08, 0.0, 0.28, false), (0.28, 0.26, 0.44, true)],
-        PEBBLE => &[(0.22, 0.0, 0.16, false), (0.14, 0.10, 0.22, true)],
-        SHRUB => &[(0.10, 0.0, 0.18, false), (0.42, 0.14, 0.52, true), (0.28, 0.48, 0.70, true)],
-        DOOR | LADDER => &[(0.72, 0.0, 1.0, true)],
-        SIGNPOST => &[(0.08, 0.0, 0.92, false), (0.36, 0.62, 0.86, true)],
-        _ => &[(0.35, 0.0, 0.75, true)],
+        CRYSTAL => &[(0.42, 0.0, 0.72, 1), (0.24, 0.72, 1.05, 1)],
+        VINE => &[(0.78, 0.0, 1.0, 1)],
+        BLOOM => &[(0.07, 0.0, 0.46, 0), (0.20, 0.30, 0.40, 0), (0.36, 0.44, 0.52, 1), (0.13, 0.52, 0.60, 2)],
+        LANTERN => &[(0.18, 0.15, 0.22, 0), (0.30, 0.22, 0.72, 1), (0.16, 0.72, 0.80, 0)],
+        SPROUT => &[(0.07, 0.0, 0.38, 0), (0.22, 0.32, 0.50, 1)],
+        GLOWCAP => &[(0.13, 0.0, 0.62, 0), (0.56, 0.60, 0.86, 1)],
+        LUMEN_SHARD => &[(0.30, 0.45, 1.0, 1), (0.16, 0.12, 0.45, 1)],
+        PETALS => &[(0.05, 0.0, 0.30, 0), (0.24, 0.30, 0.36, 1), (0.09, 0.36, 0.42, 2)],
+        BEDROLL => &[(0.80, 0.0, 0.16, 0), (0.62, 0.16, 0.30, 1), (0.26, 0.30, 0.42, 0)],
+        GLOWSTICK => &[(0.07, 0.0, 0.62, 0), (0.13, 0.62, 0.86, 1)],
+        BERRY_BUSH => &[(0.10, 0.0, 0.20, 0), (0.52, 0.18, 0.62, 1), (0.30, 0.62, 0.78, 1)],
+        SKYWHEAT => &[(0.05, 0.0, 0.55, 0), (0.10, 0.50, 0.92, 1), (0.14, 0.82, 1.02, 2)],
+        SWEETROOT_CROP => &[(0.08, 0.0, 0.28, 0), (0.28, 0.22, 0.62, 1), (0.16, 0.50, 0.78, 1)],
+        BERRY_CROP => &[(0.08, 0.0, 0.22, 0), (0.36, 0.18, 0.58, 1), (0.22, 0.50, 0.78, 1)],
+        GRASS => &[(0.04, 0.0, 0.36, 0), (0.06, 0.20, 0.58, 1), (0.05, 0.30, 0.70, 1)],
+        WILDFLOWER => &[(0.05, 0.0, 0.34, 0), (0.20, 0.32, 0.42, 1), (0.08, 0.42, 0.50, 2)],
+        MUSHROOM => &[(0.08, 0.0, 0.28, 0), (0.28, 0.26, 0.44, 1)],
+        PEBBLE => &[(0.22, 0.0, 0.16, 0), (0.14, 0.10, 0.22, 1), (0.10, 0.0, 0.12, 0)],
+        SHRUB => &[(0.10, 0.0, 0.18, 0), (0.42, 0.14, 0.52, 1), (0.28, 0.48, 0.70, 1)],
+        REEDS => &[(0.04, 0.0, 0.85, 0), (0.05, 0.20, 1.05, 1), (0.04, 0.40, 0.95, 1)],
+        DOOR | LADDER => &[(0.72, 0.0, 1.0, 1)],
+        SIGNPOST => &[(0.08, 0.0, 0.92, 0), (0.36, 0.62, 0.86, 1)],
+        _ => &[(0.35, 0.0, 0.75, 1)],
     }
 }
 
@@ -411,15 +395,11 @@ fn is_wood(bid: u8) -> bool {
     matches!(bid, id::HEARTWOOD | id::CEDAR_HEARTWOOD | id::PALE_HEARTWOOD | id::DARK_HEARTWOOD)
 }
 
-fn is_cross(bid: u8) -> bool {
+fn is_plant(bid: u8) -> bool {
     matches!(
         bid,
         id::GRASS | id::WILDFLOWER | id::SPROUT | id::VINE | id::REEDS | id::PETALS | id::BLOOM | id::SKYWHEAT | id::SWEETROOT_CROP | id::BERRY_CROP
     )
-}
-
-fn is_bush(bid: u8) -> bool {
-    matches!(bid, id::BERRY_BUSH | id::SHRUB | id::MUSHROOM | id::GLOWCAP)
 }
 
 fn sway_of(bid: u8) -> u8 {
@@ -477,29 +457,6 @@ fn light_of(bid: u8) -> Option<([f32; 3], f32)> {
     }
 }
 
-fn normal_index(edge: [f32; 3]) -> u8 {
-    let len = (edge[0] * edge[0] + edge[2] * edge[2]).sqrt().max(1e-5);
-    let n = [edge[2] / len, 0.0, -edge[0] / len];
-    const SIDE: [[f32; 2]; 6] = [
-        [1.0, 0.0],
-        [0.5, 0.8660254],
-        [-0.5, 0.8660254],
-        [-1.0, 0.0],
-        [-0.5, -0.8660254],
-        [0.5, -0.8660254],
-    ];
-    let mut best = 0u8;
-    let mut score = -1e9f32;
-    for (i, s) in SIDE.iter().enumerate() {
-        let d = s[0] * n[0] + s[1] * n[2];
-        if d > score {
-            score = d;
-            best = i as u8;
-        }
-    }
-    best
-}
-
 fn top_ao(at: &dyn Fn(i32, i32, i32) -> u8, lq: i32, ly: i32, lr: i32) -> [u8; 6] {
     let mut occ = [false; 6];
     for (d, (dq, dr)) in hex::DIRS.iter().enumerate() {
@@ -524,7 +481,50 @@ fn face_light(block_emit: u8, sky: &[u8], torch: &[u8], lx: i32, ly: i32, lz: i3
     (block_emit.max(sample(torch, lx, ly, lz)), sample(sky, lx, ly, lz))
 }
 
-fn light_grids(at: &dyn Fn(i32, i32, i32) -> u8) -> (Vec<u8>, Vec<u8>) {
+/// Fill `sky_span` from the full column, including layers outside this section.
+pub fn fill_sky_span(snap: &mut tidewake_core::stream::PaddedSnapshot, sample: &dyn Fn(i32, i32, i32) -> u8) {
+    let y0 = snap.key.sy * 16;
+    let layers = tidewake_core::config::LAYERS;
+    for lz in -1..17 {
+        for lx in -1..17 {
+            let mut roof = false;
+            let mut leaf = false;
+            let mut y = y0 + 17;
+            while y < layers {
+                let bid = sample(lx, y, lz);
+                if blocks_sky(bid) {
+                    roof = true;
+                    break;
+                }
+                if is_leaf(bid) {
+                    leaf = true;
+                }
+                y += 1;
+            }
+            let mut floor = false;
+            let mut yb = y0 - 2;
+            while yb >= 0 {
+                if blocks_sky(sample(lx, yb, lz)) {
+                    floor = true;
+                    break;
+                }
+                yb -= 1;
+            }
+            snap.sky_span[tidewake_core::stream::sky_span_index(lx, lz)] =
+                u8::from(roof) | (u8::from(leaf) << 1) | (u8::from(floor) << 2);
+        }
+    }
+}
+
+fn span_bits(span: &[u8; 18 * 18], lx: i32, lz: i32) -> u8 {
+    if (-1..17).contains(&lx) && (-1..17).contains(&lz) {
+        span[tidewake_core::stream::sky_span_index(lx, lz)]
+    } else {
+        0
+    }
+}
+
+fn light_grids(at: &dyn Fn(i32, i32, i32) -> u8, span: &[u8; 18 * 18]) -> (Vec<u8>, Vec<u8>) {
     let n = 18 * 18 * 18;
     let mut sky = vec![15u8; n];
     let mut torch = vec![0u8; n];
@@ -532,7 +532,7 @@ fn light_grids(at: &dyn Fn(i32, i32, i32) -> u8) -> (Vec<u8>, Vec<u8>) {
         for lz in -1..17 {
             for lx in -1..17 {
                 let bid = at(lx, ly, lz);
-                if materials::get(bid).emit > 0.0 {
+                if bid < materials::N as u8 && materials::get(bid).emit > 0.0 {
                     torch[pad_index(lx, ly, lz)] = emit_byte(bid);
                 }
             }
@@ -540,10 +540,17 @@ fn light_grids(at: &dyn Fn(i32, i32, i32) -> u8) -> (Vec<u8>, Vec<u8>) {
     }
     for lx in -1..17 {
         for lz in -1..17 {
+            let bits = span_bits(span, lx, lz);
+            let roof_up = bits & 1 != 0;
+            let leaf_up = bits & 2 != 0;
+            let floor_dn = bits & 4 != 0;
             for ly in -1..17 {
-                let above = (ly + 1..17).any(|y| blocks_sky(at(lx, y, lz)));
-                let below = (-1..ly).any(|y| blocks_sky(at(lx, y, lz)));
-                let leaf = (ly + 1..17).any(|y| is_leaf(at(lx, y, lz)));
+                // Python scans the whole column: a sky-tier island many sections
+                // above still counts as a roof, and land far below still counts as a floor.
+                let above = roof_up || (ly + 1..17).any(|y| blocks_sky(at(lx, y, lz)));
+                let below = floor_dn || (-1..ly).any(|y| blocks_sky(at(lx, y, lz)));
+                let leaf = leaf_up || (ly + 1..17).any(|y| is_leaf(at(lx, y, lz)));
+                // 0.22, 0.62, 0.78, 1.0 from mesher.py, stored as 0..15.
                 let s = if above && below {
                     3
                 } else if above {
@@ -608,7 +615,7 @@ pub fn material_lut() -> Vec<u8> {
             1
         } else if m.kind == KIND_WATER {
             2
-        } else if is_cross(i as u8) {
+        } else if is_plant(i as u8) {
             4
         } else {
             0
@@ -681,6 +688,7 @@ mod tests {
             realm: [0; 256],
             version: 0,
             edit: 0,
+            sky_span: [0; 18 * 18],
         }
     }
 
@@ -707,14 +715,36 @@ mod tests {
     }
 
     #[test]
-    fn water_is_translucent_and_grass_is_cutout_with_sway() {
+    fn water_is_translucent_and_grass_is_thin_prism_with_sway() {
         let water = build(&snap(&[((2, 1, 2), id::WATER)]), false);
         assert!(water.packed_opaque.idx.is_empty());
         assert!(!water.packed_translucent.idx.is_empty());
         let grass = build(&snap(&[((3, 1, 3), id::GRASS)]), false);
-        assert!(!grass.packed_cutout.idx.is_empty());
-        assert!(grass.packed_cutout.verts.iter().any(|v| v.sway > 0));
-        assert_eq!(grass.packed_cutout.verts[0].mat_id & 0xff, id::GRASS as u16);
+        assert!(!grass.packed_opaque.idx.is_empty());
+        assert!(grass.packed_cutout.idx.is_empty(), "1.4.6 grass is little prisms, not crossed quads");
+        assert!(grass.packed_opaque.verts.iter().any(|v| v.sway > 0));
+        assert_eq!(grass.packed_opaque.verts[0].mat_id & 0xff, id::GRASS as u16);
+        let reeds = build(&snap(&[((4, 1, 4), id::REEDS)]), false);
+        let reed_h = reeds.packed_opaque.verts.iter().map(|v| v.pos[1]).max().unwrap_or(0) as f32 / 256.0;
+        assert!(reed_h > 0.85, "reeds rise past one layer, got {reed_h}");
+        let flower = build(&snap(&[((5, 1, 5), id::WILDFLOWER)]), false);
+        assert!(flower.packed_opaque.verts.len() > grass.packed_opaque.verts.len() / 2);
+    }
+
+    #[test]
+    fn overhead_island_darkens_sky_on_the_land_below() {
+        let mut open = snap(&[((2, 2, 2), id::TURF)]);
+        let lit = build(&open, false);
+        let open_sky = lit.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
+        assert_eq!(open_sky, 15, "open turf keeps full sky");
+        open.sky_span[tidewake_core::stream::sky_span_index(2, 2)] = 1;
+        let shaded = build(&open, false);
+        let shade_sky = shaded.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
+        assert_eq!(shade_sky, 9, "a roof in a higher section drops sky to 0.62");
+        open.sky_span[tidewake_core::stream::sky_span_index(2, 2)] = 1 | 4;
+        let cave = build(&open, false);
+        let cave_sky = cave.packed_opaque.verts.iter().filter(|v| v.normal_idx == 6).map(|v| v.sky).min().unwrap();
+        assert_eq!(cave_sky, 3, "roofed and floored cells use cave sky 0.22");
     }
 
     #[test]
