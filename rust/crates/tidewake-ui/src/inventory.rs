@@ -1,7 +1,7 @@
 //! Backpack, Tinker Bench, kiln, chest and the Path.
 //! Slot rectangles are the ones that are drawn, in the same arrangement as `inventory_ui.py`.
 
-use crate::screens::{draw_item, from_bottom, Screen, UiAction, UiInput, UiModel, UiPathNode, UiSlot};
+use crate::screens::{draw_item, from_bottom, pill, Screen, UiAction, UiInput, UiModel, UiPathNode, UiSlot};
 use crate::{Button, Writer};
 
 const SLOT_BG: [f32; 4] = [0.93, 0.91, 0.96, 1.0];
@@ -77,16 +77,20 @@ pub(crate) fn interact(model: &UiModel, input: &UiInput) -> Vec<UiAction> {
         }
         Screen::Path => {
             let (panel, nodes, detail) = path_layout(input.fw, input.fh, model.path_scroll, &model.path);
-            let _ = (panel, detail);
+            let _ = detail;
             if input.scroll.abs() > 0.05 {
                 let step = if input.scroll > 0.0 { 28.0 } else { -28.0 };
                 out.push(UiAction::PathScroll(step));
             }
             if input.left_pressed {
-                for (i, b) in nodes {
-                    if b.hit(input.cursor[0], input.cursor[1]) {
-                        out.push(UiAction::PathPick(i));
-                        break;
+                if path_close(panel).hit(input.cursor[0], input.cursor[1]) {
+                    out.push(UiAction::CloseContainer);
+                } else {
+                    for (i, b) in nodes {
+                        if b.hit(input.cursor[0], input.cursor[1]) {
+                            out.push(UiAction::PathPick(i));
+                            break;
+                        }
                     }
                 }
             }
@@ -164,10 +168,10 @@ pub(crate) fn draw_kiln(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         let slot = slot_of(model, cell.kind, cell.index);
         draw_cell(ui, input, cell.rect, slot, cell.kind == 5 && cell.index == 2);
         if cell.kind == 5 && cell.index == 0 {
-            ui.text(2, "Smelt", cell.rect.x - 8.0, cell.rect.y + cell.rect.h * 0.65, 12.0, MUTED, false);
+            label_left_of(ui, "Smelt", cell.rect);
         }
         if cell.kind == 5 && cell.index == 1 {
-            ui.text(2, "Fuel", cell.rect.x - 8.0, cell.rect.y + cell.rect.h * 0.65, 12.0, MUTED, false);
+            label_left_of(ui, "Fuel", cell.rect);
         }
     }
     if let Some(flame) = station.cells.iter().find(|c| c.kind == 5 && c.index == 0) {
@@ -185,7 +189,9 @@ pub(crate) fn draw_kiln(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         ui.round_rect(x, y, 80.0 * model.kiln_prog.clamp(0.0, 1.0), 10.0, 5.0, ACCENT);
     }
     if let Some(out) = station.cells.iter().find(|c| c.kind == 5 && c.index == 2) {
-        ui.text(1, &model.kiln_hint, out.rect.x + out.rect.w + 12.0, out.rect.y + out.rect.h * 0.65, 12.0, MUTED, false);
+        let hint_x = out.rect.x + out.rect.w + 12.0;
+        let hint_right = station.panel.x + station.panel.w - 16.0;
+        draw_wrapped(ui, &model.kiln_hint, hint_x, out.rect.y + out.rect.h * 0.55, hint_right, 12.0, MUTED);
     }
     draw_held(ui, model, input);
 }
@@ -219,6 +225,7 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
         MUTED,
         false,
     );
+    pill(ui, path_close(panel), "Close", true, input);
     let nodes_pos: Vec<(usize, Button)> = nodes;
     for (i, node) in model.path.iter().enumerate() {
         let Some(parent) = node.parent else { continue };
@@ -271,7 +278,9 @@ pub(crate) fn draw_path(ui: &mut Writer, model: &UiModel, input: &UiInput) {
 fn draw_book(ui: &mut Writer, model: &UiModel, input: &UiInput, book: Button) {
     ui.round_rect(book.x, book.y, book.w, book.h, 12.0, [0.97, 0.95, 0.98, 1.0]);
     ui.text(2, "Recipe book", book.x + 14.0, book.y + 22.0, 14.0, INK, false);
-    ui.text(1, "click to fill", book.x + book.w - 14.0, book.y + 22.0, 11.0, MUTED, false);
+    let fill = "click to fill";
+    let fill_w = ui.fonts.width(1, fill, 11.0);
+    ui.text(1, fill, book.x + book.w - 14.0 - fill_w, book.y + 22.0, 11.0, MUTED, false);
     let rows = book_rows(book, model.recipes.len(), model.recipe_scroll);
     for (i, rect) in rows {
         let Some(rec) = model.recipes.get(i) else { continue };
@@ -537,6 +546,45 @@ fn kiln_layout(fw: f32, fh: f32) -> Station {
     Station { panel, cells }
 }
 
+/// Python `pair_ui_path`: Close sits on the top-right of The Path card.
+fn path_close(panel: Button) -> Button {
+    Button { x: panel.x + panel.w - 160.0, y: panel.y + 18.0, w: 128.0, h: 36.0 }
+}
+
+fn label_left_of(ui: &mut Writer, label: &str, slot: Button) {
+    let tw = ui.fonts.width(2, label, 12.0);
+    ui.text(2, label, slot.x - 12.0 - tw, slot.y + slot.h * 0.65, 12.0, MUTED, false);
+}
+
+fn draw_wrapped(ui: &mut Writer, text: &str, x: f32, y: f32, right: f32, px: f32, col: [f32; 4]) {
+    let max_w = (right - x).max(8.0);
+    if ui.fonts.width(1, text, px) <= max_w {
+        ui.text(1, text, x, y, px, col, false);
+        return;
+    }
+    let mut line = String::new();
+    let mut rest = text;
+    let mut row = 0.0;
+    while !rest.is_empty() && row < 2.0 {
+        let mut take = rest.len();
+        while take > 0 && ui.fonts.width(1, &rest[..take], px) > max_w {
+            if let Some(sp) = rest[..take].rfind(' ') {
+                take = sp;
+            } else {
+                take = take.saturating_sub(1);
+            }
+        }
+        if take == 0 {
+            take = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(rest.len());
+        }
+        line.clear();
+        line.push_str(rest[..take].trim());
+        ui.text(1, &line, x, y + row * (px + 2.0), px, col, false);
+        rest = rest[take..].trim_start();
+        row += 1.0;
+    }
+}
+
 fn path_layout(fw: f32, fh: f32, scroll: f32, nodes_in: &[UiPathNode]) -> (Button, Vec<(usize, Button)>, Button) {
     let pw = 1040.0_f32.min(fw - 20.0);
     let ph = 660.0_f32.min(fh - 20.0);
@@ -616,5 +664,29 @@ mod tests {
         assert!(store.iter().all(|c| c.rect.y + c.rect.h <= bag[0].rect.y + 1.0));
         let kiln = kiln_layout(1280.0, 720.0);
         assert_eq!(kiln.cells.iter().filter(|c| c.kind == 5).count(), 3);
+        let smelt = kiln.cells.iter().find(|c| c.kind == 5 && c.index == 0).unwrap();
+        assert!(smelt.rect.x > kiln.panel.x + 40.0, "Smelt label has room left of the slot");
+        let out = kiln.cells.iter().find(|c| c.kind == 5 && c.index == 2).unwrap();
+        assert!(
+            out.rect.x + out.rect.w + 12.0 < kiln.panel.x + kiln.panel.w - 16.0,
+            "result hint starts inside the kiln card"
+        );
+    }
+
+    #[test]
+    fn recipe_book_hint_and_path_close_stay_inside_the_card() {
+        let pack = pack_layout(1280.0, 720.0, 2);
+        assert!(pack.book.x + pack.book.w <= pack.panel.x + pack.panel.w + 0.5);
+        let (panel, _, _) = path_layout(1280.0, 720.0, 0.0, &[]);
+        let close = path_close(panel);
+        assert!(close.x >= panel.x);
+        assert!(close.x + close.w <= panel.x + panel.w + 0.5);
+        assert!(close.y >= panel.y);
+        assert!(close.y + close.h <= panel.y + panel.h);
+        for fw in [700.0, 890.0, 1280.0] {
+            let (narrow, _, _) = path_layout(fw, 720.0, 0.0, &[]);
+            let close = path_close(narrow);
+            assert!(close.x + close.w <= narrow.x + narrow.w + 0.5, "Close overflows at {fw}");
+        }
     }
 }

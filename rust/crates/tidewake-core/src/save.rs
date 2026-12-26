@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::craft::{self, BERRIES, LOAF};
+use crate::craft::{self, BERRIES};
+use crate::materials::id::GLOWSTICK;
 
 pub use crate::craft::{BERRIES as BERRY, LOAF as SKYLOAF};
 
@@ -81,8 +82,9 @@ impl SkySave {
             food: 20.0,
             hotbar: {
                 let mut slots = vec![Slot::empty(); 9];
-                slots[0] = Slot { id: LOAF, count: 4, uses: 0 };
-                slots[1] = Slot { id: BERRIES, count: 6, uses: 0 };
+                // Python 1.4.6 `session.STARTER`: Duskberries and three torches.
+                slots[0] = Slot { id: BERRIES, count: 4, uses: 0 };
+                slots[1] = Slot { id: GLOWSTICK as u16, count: 3, uses: 0 };
                 slots
             },
             bag: vec![Slot::empty(); 27],
@@ -278,14 +280,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_wanderer_starts_with_duskberries_and_torches() {
+        let s = SkySave::fresh("sky", 7, false, 0.0, 1.0, 0.0);
+        assert_eq!(s.hotbar[0].id, BERRIES);
+        assert_eq!(s.hotbar[0].count, 4);
+        assert_eq!(s.hotbar[1].id, crate::materials::id::GLOWSTICK as u16);
+        assert_eq!(s.hotbar[1].count, 3);
+        assert!(s.hotbar.iter().skip(2).all(|slot| slot.is_empty()));
+        assert!(s.bag.iter().all(|slot| slot.is_empty()));
+        assert_eq!(s.count_item(crate::craft::LOAF), 0);
+    }
+
+    #[test]
     fn eating_heals_and_the_pocket_crafts_planks() {
         let mut s = SkySave::fresh("t", 1, false, 0.0, 1.0, 0.0);
         s.health = 8.0;
         s.food = 4.0;
         s.selected = 0;
         assert!(s.eat());
-        assert!((s.food - 10.0).abs() < 1e-3, "{}", s.food);
-        assert!((s.health - 9.5).abs() < 1e-3, "{}", s.health);
+        assert!((s.food - 7.0).abs() < 1e-3, "{}", s.food);
+        assert!((s.health - 8.75).abs() < 1e-3, "{}", s.health);
         s.hotbar[0] = Slot { id: crate::craft::HEARTWOOD, count: 1, uses: 0 };
         s.hotbar[1] = Slot { id: 0, count: 0, uses: 0 };
         s.hotbar[2] = Slot { id: 0, count: 0, uses: 0 };

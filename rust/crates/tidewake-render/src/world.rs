@@ -133,6 +133,10 @@ impl RenderWorld {
         self.gpu.aspect()
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        self.gpu.size()
+    }
+
     pub fn adapter_name(&self) -> &str {
         self.gpu.adapter_name()
     }
@@ -247,6 +251,11 @@ impl RenderWorld {
     /// Menus that hide the sky (the loading screen) still draw the UI.
     pub fn frame_ui(&mut self, ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
         self.gpu.render(clear, std::iter::empty(), ui, front)
+    }
+
+    /// Same as `frame_ui`, returning tightly packed RGBA8 for a snapshot.
+    pub fn frame_ui_rgba(&mut self, ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {
+        self.gpu.render_rgba(clear, std::iter::empty(), ui, front)
     }
 
     pub fn frame_rgba(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<Vec<u8>, String> {

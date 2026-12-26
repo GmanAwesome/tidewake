@@ -11,6 +11,7 @@ mod game;
 mod play;
 mod music;
 mod pool;
+mod screenshot;
 mod sfx;
 
 use game::Game;
@@ -38,12 +39,13 @@ struct App {
     frame_limit: Option<u32>,
     applied_vsync: Option<bool>,
     last_draw: Instant,
+    want_shot: bool,
 }
 
 impl App {
     fn new() -> Self {
         let frame_limit = std::env::var("TIDEWAKE_FRAMES").ok().and_then(|s| s.parse().ok());
-        Self { window: None, gpu: None, game: None, frames: 0, frame_limit, applied_vsync: None, last_draw: Instant::now() }
+        Self { window: None, gpu: None, game: None, frames: 0, frame_limit, applied_vsync: None, last_draw: Instant::now(), want_shot: false }
     }
 }
 
@@ -161,6 +163,22 @@ impl ApplicationHandler for App {
                     }
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    // Typing `/give ...` must not walk, look-cycle, or fire F-keys.
+                    if game.command.is_some() {
+                        if down {
+                            match code {
+                                KeyCode::Enter | KeyCode::NumpadEnter => game.run_command(),
+                                KeyCode::Backspace => {
+                                    if let Some(cmd) = game.command.as_mut() {
+                                        cmd.pop();
+                                    }
+                                }
+                                KeyCode::Escape => game.command = None,
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
                     match code {
                         KeyCode::KeyW => game.keys.w = down,
                         KeyCode::KeyA => game.keys.a = down,
@@ -202,6 +220,7 @@ impl ApplicationHandler for App {
                             }
                         }
                         KeyCode::F1 if down && game.screen == Screen::Play => game.hide_hud = !game.hide_hud,
+                        KeyCode::F2 if down => self.want_shot = true,
                         KeyCode::F3 if down && game.screen == Screen::Play => game.show_debug = !game.show_debug,
                         KeyCode::F4 if down && game.screen == Screen::Play => game.dev = !game.dev,
                         KeyCode::KeyF if down && game.screen == Screen::Play && game.dev => {
@@ -211,11 +230,13 @@ impl ApplicationHandler for App {
                         KeyCode::KeyV if down && game.screen == Screen::Play && game.panel.is_some() => game.withdraw_panel(),
                         KeyCode::KeyV if down && game.screen == Screen::Play => game.cycle_view(),
                         KeyCode::Enter | KeyCode::NumpadEnter if down && game.screen == Screen::NewSky => game.ui_in.enter = true,
-                        KeyCode::Enter | KeyCode::NumpadEnter if down && game.command.is_some() => game.run_command(),
-                        KeyCode::Backspace if down && game.screen == Screen::NewSky && game.command.is_none() => game.ui_in.backspace = true,
-                        KeyCode::Backspace if down => { if let Some(cmd) = game.command.as_mut() { cmd.pop(); } }
-                        KeyCode::Slash if down && game.screen == Screen::Play && game.command.is_none() => game.command = Some(String::new()),
-                        KeyCode::KeyF if down && game.screen == Screen::Play && game.command.is_none() => game.deposit_held(),
+                        KeyCode::Backspace if down && game.screen == Screen::NewSky => game.ui_in.backspace = true,
+                        KeyCode::Slash if down && game.screen == Screen::Play => {
+                            game.command = Some(String::new());
+                            game.keys = game::Keys::idle();
+                            game.jump_edge = false;
+                        }
+                        KeyCode::KeyF if down && game.screen == Screen::Play => game.deposit_held(),
                         KeyCode::Escape if down => {
                             if game.command.is_some() {
                                 game.command = None;
@@ -406,19 +427,39 @@ impl ApplicationHandler for App {
                     wgpu::Color { r: 0.55, g: 0.62, b: 0.78, a: 1.0 }
                 };
                 let shot = std::env::var("TIDEWAKE_SHOT").ok();
-                let take = shot.is_some() && self.frame_limit.is_some_and(|lim| self.frames + 1 >= lim);
+                let take_ppm = shot.is_some() && self.frame_limit.is_some_and(|lim| self.frames + 1 >= lim);
+                let take_f2 = self.want_shot;
+                self.want_shot = false;
+                let take = take_ppm || take_f2;
                 let rendered = if take {
-                    match world.frame_rgba(cam, vp, inv_vp, &ui, &front, clear) {
+                    let captured = if playing {
+                        world.frame_rgba(cam, vp, inv_vp, &ui, &front, clear)
+                    } else {
+                        world.frame_ui_rgba(&ui, &front, clear)
+                    };
+                    match captured {
                         Ok(px) => {
-                            let size = window.inner_size();
-                            if let Err(err) = write_ppm(shot.as_deref().unwrap_or("shot.ppm"), size.width, size.height, &px) {
-                                log::error!("shot failed: {err}");
-                            } else {
-                                log::info!("wrote {}", shot.unwrap_or_default());
+                            let (sw, sh) = world.size();
+                            if take_f2 {
+                                save_f2_shot(self.game.as_mut(), sw, sh, &px);
+                            }
+                            if take_ppm {
+                                if let Err(err) = write_ppm(shot.as_deref().unwrap_or("shot.ppm"), sw, sh, &px) {
+                                    log::error!("shot failed: {err}");
+                                } else {
+                                    log::info!("wrote {}", shot.unwrap_or_default());
+                                }
                             }
                             Ok(())
                         }
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            if take_f2 {
+                                if let Some(game) = self.game.as_mut() {
+                                    game.toast("Snapshot failed", err.clone(), 2.5);
+                                }
+                            }
+                            Err(err)
+                        }
                     }
                 } else if playing {
                     world.frame(cam, vp, inv_vp, &ui, &front, clear)
@@ -499,6 +540,33 @@ fn frame_pace(game: &Game) -> Option<std::time::Duration> {
         game.prefs.fps_limit
     };
     (lim > 0).then(|| std::time::Duration::from_secs_f32(1.0 / lim as f32))
+}
+
+fn save_f2_shot(game: Option<&mut Game>, w: u32, h: u32, rgba: &[u8]) {
+    let dir = screenshot::snapshots_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        log::error!("snapshots folder: {err}");
+        if let Some(game) = game {
+            game.toast("Snapshot failed", "Could not create snapshots/.", 2.5);
+        }
+        return;
+    }
+    let name = screenshot::shot_name();
+    let path = dir.join(&name);
+    match screenshot::write_png(&path, w, h, rgba) {
+        Ok(()) => {
+            log::info!("wrote {}", path.display());
+            if let Some(game) = game {
+                game.toast("Snapshot saved", format!("Saved snapshots/{name}"), 2.5);
+            }
+        }
+        Err(err) => {
+            log::error!("snapshot failed: {err}");
+            if let Some(game) = game {
+                game.toast("Snapshot failed", err.to_string(), 2.5);
+            }
+        }
+    }
 }
 
 fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {

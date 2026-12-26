@@ -1044,7 +1044,7 @@ fn settings_chrome(fw: f32, fh: f32) -> (Button, Button) {
     (Button { x: px, y: from_bottom(fh, py, ph), w: pw, h: ph }, done)
 }
 
-fn pill(ui: &mut Writer, b: Button, label: &str, primary: bool, input: &UiInput) {
+pub(crate) fn pill(ui: &mut Writer, b: Button, label: &str, primary: bool, input: &UiInput) {
     let hover = b.hit(input.cursor[0], input.cursor[1]);
     let pressed = hover && input.left_down;
     let lift = if hover && !pressed { -2.0 } else { 0.0 };
