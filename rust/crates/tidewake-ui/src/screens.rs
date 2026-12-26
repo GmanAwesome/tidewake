@@ -1329,8 +1329,8 @@ fn pref_on(p: &PlayPrefs, i: usize) -> bool {
 
 fn pref_range(i: usize) -> (i32, i32) {
     match i {
-        0 => (3, 20),
-        1 => (3, 24),
+        0 => (3, 45),
+        1 => (3, 45),
         2 => (20, 300),
         4 | 5 => (0, 100),
         6 => (0, 4),
@@ -1635,6 +1635,18 @@ mod tests {
         assert!(!Screen::Skies.is_world());
         assert!(!Screen::NewSky.is_world());
         assert!(!Screen::Settings.is_world());
+    }
+
+    #[test]
+    fn settings_sliders_reach_view_distance_45() {
+        assert_eq!(pref_range(0), (3, 45));
+        assert_eq!(pref_range(1), (3, 45));
+        let mut prefs = PlayPrefs::default();
+        prefs.view_distance = 45;
+        prefs.far_distance = 45;
+        let (view, shown) = pref_slider(&prefs, 0);
+        assert_eq!(view, 45);
+        assert_eq!(shown, "45 chunks");
     }
 
     #[test]

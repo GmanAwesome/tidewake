@@ -12,6 +12,11 @@ pub trait Cells {
     fn meta(&self, _q: i64, _r: i64, _y: i32) -> u8 {
         0
     }
+    /// True when the column that owns `(q, r)` is in memory. Unloaded columns
+    /// must not be treated as air: mobs freeze until the 3×3 neighbourhood is in.
+    fn column_loaded(&self, _q: i64, _r: i64) -> bool {
+        true
+    }
 }
 
 /// March a look ray. Returns the first solid cell and the empty cell before it.

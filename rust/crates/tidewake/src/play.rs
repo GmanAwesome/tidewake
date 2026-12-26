@@ -5,6 +5,7 @@ use tidewake_core::bag;
 use tidewake_core::chunk::{self, SpireSite};
 use tidewake_core::craft::{self, Ing};
 use tidewake_core::hex::{self, cell_at, center};
+use tidewake_core::lesson;
 use tidewake_core::materials::id;
 use tidewake_core::player::{raycast, Cells};
 use tidewake_core::save::Slot;
@@ -571,14 +572,8 @@ impl Game {
 
     pub(crate) fn tick_gloom(&mut self, dt: f32) {
         let dusk = tide::atmosphere(self.time).dusk;
-        self.mobs.retain(|m| {
-            if !m.alive {
-                return false;
-            }
-            let limit = if m.kind == "skywhale" { 140.0 } else { 70.0 };
-            (m.x - self.player.x).hypot(m.z - self.player.z) < limit
-        });
-        if self.tutorial || !self.prefs.creatures {
+        self.despawn_mobs();
+        if !self.prefs.creatures {
             return;
         }
         self.mob_spawn_t -= dt;
@@ -586,11 +581,44 @@ impl Game {
             return;
         }
         self.mob_spawn_t = 1.0;
+        if self.tutorial {
+            self.replenish_tutorial();
+            return;
+        }
+        if self.mobs.ground_passive_count() < tidewake_core::mobs::GROUND_CAP {
+            self.try_spawn_ground(false);
+        }
+        self.try_spawn_flyers(dusk);
         if dusk > 0.55 && self.prefs.dusk_critters {
             let hostile = self.mobs.iter().filter(|m| m.hostile && m.alive).count();
             if hostile < 6 {
                 self.try_spawn_hostile();
             }
+        }
+    }
+
+    pub(crate) fn replenish_tutorial(&mut self) {
+        let have: std::collections::HashSet<usize> = self.mobs.iter().filter_map(|m| m.tut_id).collect();
+        for (i, (kind, q, r, hover, tether)) in lesson::cast().into_iter().enumerate() {
+            if have.contains(&i) {
+                continue;
+            }
+            let (x, z) = center(q, r);
+            if (x - self.player.x).hypot(z - self.player.z) > 60.0 {
+                continue;
+            }
+            let (mx, my, mz) = if hover > 0.0 {
+                (x, (lesson::SURFACE as f64 + 1.0 + hover) * tidewake_core::config::LAYER, z)
+            } else {
+                let Some((sx, sy, sz, _)) = tidewake_core::mobs::spawn_spot(self, x, z) else { continue };
+                (sx, sy, sz)
+            };
+            let mut mob = tidewake_core::mobs::Mob::new(kind, mx, my, mz, 0.2);
+            mob.tether = Some(tether);
+            mob.home = (mx, my, mz);
+            mob.cruise_y = my;
+            mob.tut_id = Some(i);
+            self.mobs.push(mob);
         }
     }
 
@@ -600,48 +628,156 @@ impl Game {
     }
 
     fn try_spawn_hostile(&mut self) {
+        self.try_spawn_ground(true);
+    }
+
+    pub(crate) fn try_spawn_ground(&mut self, hostile: bool) {
+        if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
+            return;
+        }
         for _ in 0..6 {
             let ang = self.unit() as f64 * std::f64::consts::TAU;
-            let dist = 14.0 + self.unit() as f64 * 14.0;
+            let dist = if hostile { 14.0 + self.unit() as f64 * 14.0 } else { 18.0 + self.unit() as f64 * 22.0 };
             let x = self.player.x + ang.cos() * dist;
             let z = self.player.z + ang.sin() * dist;
-            let Some((sx, sy, sz, _)) = self.ground_spot(x, z) else { continue };
+            let Some((sx, sy, sz, ground)) = tidewake_core::mobs::spawn_spot(self, x, z) else { continue };
             let (q, r) = cell_at(sx, sz);
-            let ly = (sy / tidewake_core::config::LAYER).floor() as i32;
-            let bright = std::iter::once((0i64, 0i64)).chain(hex::DIRS.into_iter().map(|(dq, dr)| (dq as i64, dr as i64))).any(|(dq, dr)| {
-                (0..2).any(|dy| {
-                    let m = self.get(q + dq, r + dr, ly + dy);
-                    m == id::GLOWSTICK || m == id::LANTERN || m == id::LUMEN_LAMP
-                })
-            });
-            if bright {
-                continue;
+            let realm = self.realm_at(q, r);
+            let kind = if hostile {
+                if self.unit() < 0.15 { "brute" } else { "gloomling" }
+            } else {
+                if !tidewake_core::mobs::ground_material_ok(ground) {
+                    continue;
+                }
+                let opts: Vec<&'static str> = ["woolhop", "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit"]
+                    .into_iter()
+                    .filter(|k| tidewake_core::mobs::passive_realms(k).contains(&realm))
+                    .collect();
+                if opts.is_empty() {
+                    continue;
+                }
+                opts[(self.unit() * opts.len() as f32) as usize % opts.len()]
+            };
+            if hostile {
+                let ly = (sy / tidewake_core::config::LAYER).floor() as i32;
+                let bright = std::iter::once((0i64, 0i64)).chain(hex::DIRS.into_iter().map(|(dq, dr)| (dq as i64, dr as i64))).any(|(dq, dr)| {
+                    (0..2).any(|dy| {
+                        let m = self.get(q + dq, r + dr, ly + dy);
+                        m == id::GLOWSTICK || m == id::LANTERN || m == id::LUMEN_LAMP
+                    })
+                });
+                if bright {
+                    continue;
+                }
             }
-            let kind = if self.unit() < 0.15 { "brute" } else { "gloomling" };
-            self.mobs.push(tidewake_core::mobs::Mob::new(kind, sx, sy, sz, ang as f32));
+            let n = if hostile { 1 } else { 1 + (self.unit() * 3.0) as i32 }.clamp(1, 3);
+            for _ in 0..n {
+                if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
+                    return;
+                }
+                let jx = sx + (self.unit() as f64 - 0.5) * 0.8;
+                let jz = sz + (self.unit() as f64 - 0.5) * 0.8;
+                let mut mob = tidewake_core::mobs::Mob::new(kind, jx, sy, jz, ang as f32);
+                mob.on_ground = true;
+                self.mobs.push(mob);
+            }
             return;
         }
     }
 
-    fn ground_spot(&self, x: f64, z: f64) -> Option<(f64, f64, f64, u8)> {
-        let (q, r) = cell_at(x, z);
-        let col = self.gen.sample(q, r);
-        if !col.land {
-            return None;
+    fn try_spawn_flyers(&mut self, dusk: f32) {
+        if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
+            return;
         }
-        let mut top = col.top;
-        for y in (col.top - 4..=col.top + 6).rev() {
-            if y > 1 && tidewake_core::materials::is_solid(self.get(q, r, y)) && self.get(q, r, y + 1) == 0 {
-                top = y;
-                break;
+        let whales = self.mobs.iter().filter(|m| m.kind == "skywhale").count();
+        let fairies = self.mobs.iter().filter(|m| m.kind == "fairy").count();
+        let jellies = self.mobs.iter().filter(|m| m.kind == "skyjelly").count();
+        let rays = self.mobs.iter().filter(|m| m.kind == "cloudray").count();
+        if whales < 2 {
+            self.spawn_flyer("skywhale", 32.0, 70.0, 10.0, 20.0);
+        }
+        if jellies < 3 {
+            self.spawn_flyer("skyjelly", 16.0, 42.0, 3.0, 9.0);
+        }
+        if rays < 3 {
+            self.spawn_flyer("cloudray", 22.0, 55.0, 6.0, 14.0);
+        }
+        let want_fairies = if dusk > 0.3 { 6 } else { 3 };
+        if fairies < want_fairies {
+            self.spawn_fairy();
+        }
+    }
+
+    fn spawn_flyer(&mut self, kind: &'static str, d0: f64, d1: f64, h0: f64, h1: f64) {
+        if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
+            return;
+        }
+        for _ in 0..4 {
+            let ang = self.unit() as f64 * std::f64::consts::TAU;
+            let dist = d0 + self.unit() as f64 * (d1 - d0);
+            let x = self.player.x + ang.cos() * dist;
+            let z = self.player.z + ang.sin() * dist;
+            let (q, r) = cell_at(x, z);
+            if !self.column_loaded(q, r) {
+                continue;
             }
+            let top = tidewake_core::mobs::column_top(self, q, r);
+            let base = if let Some(t) = top {
+                (t as f64 + 1.0) * tidewake_core::config::LAYER
+            } else {
+                self.player.y.max(tidewake_core::config::CLOUD_SEA as f64 * tidewake_core::config::LAYER + 8.0)
+            };
+            let y = base + h0 + self.unit() as f64 * (h1 - h0);
+            let mut mob = tidewake_core::mobs::Mob::new(kind, x, y, z, ang as f32);
+            mob.on_ground = false;
+            mob.cruise_y = y;
+            self.mobs.push(mob);
+            return;
         }
-        let mat = self.get(q, r, top);
-        if mat == 0 || mat == id::WATER {
-            return None;
+    }
+
+    fn spawn_fairy(&mut self) {
+        if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
+            return;
         }
-        let (cx, cz) = center(q, r);
-        Some((cx, (top as f64 + 1.0) * tidewake_core::config::LAYER + 0.05, cz, mat))
+        for _ in 0..8 {
+            let ang = self.unit() as f64 * std::f64::consts::TAU;
+            let dist = 8.0 + self.unit() as f64 * 18.0;
+            let x = self.player.x + ang.cos() * dist;
+            let z = self.player.z + ang.sin() * dist;
+            let (q, r) = cell_at(x, z);
+            if !self.column_loaded(q, r) {
+                continue;
+            }
+            let Some(top) = tidewake_core::mobs::column_top(self, q, r) else { continue };
+            let above = self.get(q, r, top + 1);
+            let ground = self.get(q, r, top);
+            if !tidewake_core::mobs::flower_block(above) && !matches!(ground, id::TURF | id::LOAM | id::MOSSROCK) {
+                continue;
+            }
+            let (cx, cz) = center(q, r);
+            let y = (top as f64 + 1.0) * tidewake_core::config::LAYER + 0.4;
+            let mut mob = tidewake_core::mobs::Mob::new(
+                "fairy",
+                cx + (self.unit() as f64 - 0.5) * 0.6,
+                y,
+                cz + (self.unit() as f64 - 0.5) * 0.6,
+                ang as f32,
+            );
+            mob.on_ground = false;
+            self.mobs.push(mob);
+            return;
+        }
+    }
+
+    fn realm_at(&self, q: i64, r: i64) -> u8 {
+        let (cq, cr) = tidewake_core::hex::chunk_of(q, r);
+        let lq = q.rem_euclid(tidewake_core::config::CHUNK as i64) as i32;
+        let lr = r.rem_euclid(tidewake_core::config::CHUNK as i64) as i32;
+        self.chunks.get(&(cq, cr)).map(|s| {
+            let i = (lr * tidewake_core::config::CHUNK + lq) as usize;
+            s.cpu.realm.get(i).copied().unwrap_or(0)
+        }).unwrap_or(0)
     }
 
     pub(crate) fn refresh_look(&mut self) {
@@ -1177,7 +1313,13 @@ impl Game {
         };
         let x = self.player.x + 3.0;
         let z = self.player.z;
-        let y = if matches!(kind, "fairy" | "skywhale") { self.player.y + 2.0 } else { self.player.y };
+        let y = if matches!(kind, "fairy" | "skywhale") {
+            self.player.y + 2.0
+        } else if let Some((_, sy, _, _)) = tidewake_core::mobs::spawn_spot(self, x, z) {
+            sy
+        } else {
+            self.player.y
+        };
         self.mobs.push(tidewake_core::mobs::Mob::new(kind, x, y, z, 0.4));
         self.toast(format!("Spawned {kind}"), "", 2.0);
     }

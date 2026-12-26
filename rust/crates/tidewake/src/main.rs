@@ -359,14 +359,25 @@ impl ApplicationHandler for App {
                             tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() }
                         };
                         let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
-                        for (i, mob) in game.mobs.iter().enumerate().filter(|(_, m)| m.alive) {
-                            let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
-                            let body = figure::mob_mesh(mob.kind, mob.name, mob.t, walking);
-                            let (mx, my, mz) = game.mob_draw_pos(i);
-                            let placed = figure::place(&body, mob.yaw, [mx, my, mz], [cx, cy, cz]);
-                            let base = mobs.verts.len() as u32;
-                            mobs.verts.extend(placed.verts);
-                            mobs.idx.extend(placed.idx.into_iter().map(|i| i + base));
+                        let show_mobs = matches!(game.screen, Screen::Play | Screen::Pause);
+                        if show_mobs {
+                            let (_, _, _, yaw, _) = game.view_cam();
+                            let (fx, _, fz) = (yaw.sin() as f64, 0.0, -yaw.cos() as f64);
+                            for mob in game.mobs.iter().filter(|m| m.alive) {
+                                let (mx, my, mz) = game.mob_draw_pos(mob.id);
+                                let dx = mx - cx;
+                                let dz = mz - cz;
+                                let range = tidewake_core::mobs::draw_range(mob.kind);
+                                if !tidewake_core::mobs::in_view(dx, dz, fx, fz, range) {
+                                    continue;
+                                }
+                                let walking = mob.vx.abs() + mob.vz.abs() > 0.1;
+                                let body = figure::mob_mesh(mob.kind, mob.name, mob.t, walking);
+                                let placed = figure::place(&body, mob.yaw, [mx, my, mz], [cx, cy, cz]);
+                                let base = mobs.verts.len() as u32;
+                                mobs.verts.extend(placed.verts);
+                                mobs.idx.extend(placed.idx.into_iter().map(|i| i + base));
+                            }
                         }
                         (Some(cloud), Some(mobs))
                     } else {

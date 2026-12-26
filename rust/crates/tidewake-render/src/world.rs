@@ -73,7 +73,6 @@ pub struct RenderWorld {
     gpu: Gpu,
     sections: HashMap<SectionKey, Section>,
     entities: Option<GpuMesh>,
-    sky_life: Option<GpuMesh>,
     held: Option<GpuMesh>,
     sky: Atmosphere,
     /// Last inverse view-projection. The live shader does not read it yet.
@@ -95,7 +94,6 @@ impl RenderWorld {
             gpu: Gpu::new(window)?,
             sections: HashMap::new(),
             entities: None,
-            sky_life: None,
             held: None,
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
@@ -187,7 +185,6 @@ impl RenderWorld {
     pub fn clear_sections(&mut self) {
         self.sections.clear();
         self.entities = None;
-        self.sky_life = None;
         self.held = None;
     }
 
@@ -240,9 +237,6 @@ impl RenderWorld {
         if let Some(e) = &self.entities {
             n += e.n_idx / 3;
         }
-        if let Some(e) = &self.sky_life {
-            n += e.n_idx / 3;
-        }
         n
     }
 
@@ -286,7 +280,7 @@ impl RenderWorld {
                 _ => trans.push(draw),
             }
         }
-        let ents: Vec<&GpuMesh> = self.entities.iter().chain(self.sky_life.iter()).collect();
+        let ents: Vec<&GpuMesh> = self.entities.iter().collect();
         let held: Vec<&GpuMesh> = self.held.iter().collect();
         self.gpu.render_world(clear, ents, &held, &opaque, &cutout, &trans, ui, front, clouds, readback)
     }
@@ -365,19 +359,6 @@ impl RenderWorld {
             let mut uni = uni;
             uni.cam = [cam[0], cam[1], cam[2], 0.0];
             gpu.write_uni(mesh, &uni);
-        }
-        if !self.sections.is_empty() {
-            let cpu = crate::sky_life::ambient_mesh(sky.time, cam);
-            let uploaded = if cpu.idx.is_empty() { None } else { Some(gpu.upload(&cpu.verts, &cpu.idx)) };
-            if let Some(mesh) = &uploaded {
-                let uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
-                let mut uni = uni;
-                uni.cam = [cam[0], cam[1], cam[2], 0.0];
-                gpu.write_uni(mesh, &uni);
-            }
-            self.sky_life = uploaded;
-        } else {
-            self.sky_life = None;
         }
         if let Some(mesh) = &self.held {
             let mut uni = section_uni(vp, [0.0; 3], [0.0; 3], sky, &lit, fog_end, cloud_y, 0.0, &lights, nlights);
