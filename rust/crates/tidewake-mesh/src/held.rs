@@ -178,8 +178,10 @@ fn prism(mesh: &mut CpuMesh, cx: f32, cz: f32, y0: f32, y1: f32, rad: f32, top: 
     for p in ring {
         mesh.verts.push(Vert::plain(p, n, top));
     }
+    // Same outward winding as dropped-item prisms: corners are CCW in XZ, so
+    // the top fan runs the other way to stay CCW from +Y.
     for i in 0..6 {
-        mesh.idx.extend([b, b + 1 + i, b + 1 + ((i + 1) % 6)]);
+        mesh.idx.extend([b, b + 1 + ((i + 1) % 6), b + 1 + i]);
     }
     let nd = [0.0, -1.0, 0.0];
     let b = mesh.verts.len() as u32;
@@ -189,7 +191,7 @@ fn prism(mesh: &mut CpuMesh, cx: f32, cz: f32, y0: f32, y1: f32, rad: f32, top: 
         mesh.verts.push(Vert::plain(p, nd, side));
     }
     for i in 0..6 {
-        mesh.idx.extend([b, b + 1 + ((i + 1) % 6), b + 1 + i]);
+        mesh.idx.extend([b, b + 1 + i, b + 1 + ((i + 1) % 6)]);
     }
     for d in 0..6 {
         let i0 = (d + 5) % 6;

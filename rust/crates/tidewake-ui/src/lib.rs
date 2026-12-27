@@ -25,6 +25,7 @@ pub struct Glyph {
     pub w: f32,
     pub h: f32,
     pub advance: f32,
+    pub xmin: f32,
     pub ymin: f32,
 }
 
@@ -88,6 +89,7 @@ impl Fonts {
                 w: g.w * scale,
                 h: g.h * scale,
                 advance: g.advance * scale,
+                xmin: g.xmin * scale,
                 ymin: g.ymin * scale,
                 ..*g
             };
@@ -118,6 +120,7 @@ impl Fonts {
             w: gw as f32,
             h: gh as f32,
             advance: metrics.advance_width,
+            xmin: metrics.xmin as f32,
             ymin: metrics.ymin as f32,
         };
         self.pen_x += gw + 1;
@@ -128,13 +131,27 @@ impl Fonts {
             w: g.w * scale,
             h: g.h * scale,
             advance: g.advance * scale,
+            xmin: g.xmin * scale,
             ymin: g.ymin * scale,
             ..g
         }
     }
 
     pub fn width(&mut self, which: u8, text: &str, px: f32) -> f32 {
-        text.chars().map(|ch| self.glyph(which, ch, px).advance).sum()
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else { return 0.0 };
+        let g0 = self.glyph(which, first, px);
+        // Include left side-bearing so a leading "T" is not clipped by a tight pill.
+        let mut w = g0.advance.max(g0.xmin + g0.w) - g0.xmin.min(0.0);
+        for ch in chars {
+            w += self.glyph(which, ch, px).advance;
+        }
+        w
+    }
+
+    /// Left edge of the first inked pixel, relative to the text origin.
+    pub fn ink_left(&mut self, which: u8, text: &str, px: f32) -> f32 {
+        text.chars().next().map(|ch| self.glyph(which, ch, px).xmin).unwrap_or(0.0)
     }
 }
 
@@ -205,23 +222,43 @@ impl Writer<'_> {
     /// A filled rounded rectangle. Each corner is only its outer quarter-circle,
     /// so a translucent fill does not stack on itself and bloom at the caps.
     pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, col: [f32; 4]) {
+        self.round_rect_into(x, y, w, h, radius, col, false);
+    }
+
+    /// Rounded rect on the front layer, above item icons.
+    pub fn round_rect_front(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, col: [f32; 4]) {
+        self.round_rect_into(x, y, w, h, radius, col, true);
+    }
+
+    fn round_rect_into(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, col: [f32; 4], front: bool) {
         let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
         if r < 0.5 {
-            self.rect(x, y, w, h, col);
+            if front {
+                self.rect_front(x, y, w, h, col);
+            } else {
+                self.rect(x, y, w, h, col);
+            }
             return;
         }
-        self.rect(x + r, y, w - r * 2.0, h, col);
-        self.rect(x, y + r, r, h - r * 2.0, col);
-        self.rect(x + w - r, y + r, r, h - r * 2.0, col);
+        let rect = |ui: &mut Self, x, y, w, h, col| {
+            if front {
+                ui.rect_front(x, y, w, h, col);
+            } else {
+                ui.rect(x, y, w, h, col);
+            }
+        };
+        rect(self, x + r, y, w - r * 2.0, h, col);
+        rect(self, x, y + r, r, h - r * 2.0, col);
+        rect(self, x + w - r, y + r, r, h - r * 2.0, col);
         // Screen y grows downward: 0 is right, π/2 is down.
-        self.corner(x + r, y + r, r, std::f32::consts::PI, col);
-        self.corner(x + w - r, y + r, r, std::f32::consts::PI * 1.5, col);
-        self.corner(x + w - r, y + h - r, r, 0.0, col);
-        self.corner(x + r, y + h - r, r, std::f32::consts::FRAC_PI_2, col);
+        self.corner_into(x + r, y + r, r, std::f32::consts::PI, col, front);
+        self.corner_into(x + w - r, y + r, r, std::f32::consts::PI * 1.5, col, front);
+        self.corner_into(x + w - r, y + h - r, r, 0.0, col, front);
+        self.corner_into(x + r, y + h - r, r, std::f32::consts::FRAC_PI_2, col, front);
     }
 
     /// A quarter-circle fan. `start` is the first edge, sweeping a right angle clockwise in screen space.
-    fn corner(&mut self, cx: f32, cy: f32, r: f32, start: f32, col: [f32; 4]) {
+    fn corner_into(&mut self, cx: f32, cy: f32, r: f32, start: f32, col: [f32; 4], front: bool) {
         let uv = 0.5 / ATLAS as f32;
         let n = 6;
         let sweep = std::f32::consts::FRAC_PI_2;
@@ -233,7 +270,8 @@ impl Writer<'_> {
                 self.clip(cx + a0.cos() * r, cy + a0.sin() * r),
                 self.clip(cx + a1.cos() * r, cy + a1.sin() * r),
             ] {
-                self.verts.push(UiVert { pos: p, uv: [uv, uv], col });
+                let dest = if front { &mut *self.front } else { &mut *self.verts };
+                dest.push(UiVert { pos: p, uv: [uv, uv], col });
             }
         }
     }
@@ -302,7 +340,7 @@ impl Writer<'_> {
             let g = self.fonts.glyph(which, ch, px);
             let gy = y - g.ymin - g.h;
             if g.w > 0.0 && g.h > 0.0 {
-                self.quad_into(x, gy, g.w, g.h, g.u0, g.v0, g.u1, g.v1, col, front);
+                self.quad_into(x + g.xmin, gy, g.w, g.h, g.u0, g.v0, g.u1, g.v1, col, front);
             }
             x += g.advance;
         }

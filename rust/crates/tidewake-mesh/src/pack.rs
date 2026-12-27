@@ -1215,4 +1215,110 @@ mod tests {
             "water beside a reed on the neighbour chunk kept the shared water side"
         );
     }
+
+    #[test]
+    fn adjacent_flat_water_pool_has_no_interior_border_sides_and_matching_tops() {
+        use tidewake_core::chunk::Chunk;
+
+        let mut left = Chunk::blank(0, 0);
+        let mut right = Chunk::blank(1, 0);
+        for lr in 0..CHUNK {
+            for lq in 0..CHUNK {
+                left.set(lq, 5, lr, id::TURF);
+                left.set(lq, 6, lr, id::WATER);
+                right.set(lq, 5, lr, id::TURF);
+                right.set(lq, 6, lr, id::WATER);
+            }
+        }
+        let a = mesh_pool_chunk(&left, &right);
+        let b = mesh_pool_chunk(&right, &left);
+
+        let border_interior_sides = |cq: i32, cr: i32, data: &crate::MeshData, other: &Chunk| {
+            let mut n = 0;
+            let verts = &data.packed_translucent.verts;
+            let mut i = 0;
+            while i < verts.len() {
+                if verts[i].normal_idx >= 6 {
+                    i += 1;
+                    continue;
+                }
+                if i + 3 >= verts.len() {
+                    break;
+                }
+                let face = &verts[i..i + 4];
+                i += 4;
+                let mut mx = 0.0;
+                let mut mz = 0.0;
+                for v in face {
+                    let w = world_of(cq, cr, v);
+                    mx += w[0];
+                    mz += w[2];
+                }
+                mx /= 4.0;
+                mz /= 4.0;
+                let (q, r) = tidewake_core::hex::cell_at(mx as f64, mz as f64);
+                let dir = face[0].normal_idx as usize;
+                let (dq, dr) = hex::DIRS[dir];
+                let nq = q + dq as i64;
+                let nr = r + dr as i64;
+                if tidewake_core::hex::chunk_of(q, r) == tidewake_core::hex::chunk_of(nq, nr) {
+                    continue;
+                }
+                let next = if other.cq as i64 * CHUNK as i64 <= nq
+                    && nq < other.cq as i64 * CHUNK as i64 + CHUNK as i64
+                    && other.cr as i64 * CHUNK as i64 <= nr
+                    && nr < other.cr as i64 * CHUNK as i64 + CHUNK as i64
+                {
+                    other.get(
+                        nq.rem_euclid(CHUNK as i64) as i32,
+                        6,
+                        nr.rem_euclid(CHUNK as i64) as i32,
+                    )
+                } else {
+                    0
+                };
+                if next == id::WATER {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(
+            border_interior_sides(0, 0, &a, &right),
+            0,
+            "left chunk kept interior water sides on the shared border"
+        );
+        assert_eq!(
+            border_interior_sides(1, 0, &b, &left),
+            0,
+            "right chunk kept interior water sides on the shared border"
+        );
+
+        let tops = |cq: i32, cr: i32, data: &crate::MeshData| {
+            data.packed_translucent
+                .verts
+                .iter()
+                .filter(|v| v.normal_idx == 6)
+                .map(|v| (world_of(cq, cr, v), v.sky, v.ao, v.emit, v.mat_id))
+                .collect::<Vec<_>>()
+        };
+        let tops_a = tops(0, 0, &a);
+        let tops_b = tops(1, 0, &b);
+        let mut shared = 0;
+        for (pa, sky_a, ao_a, emit_a, mat_a) in &tops_a {
+            if let Some((pb, sky_b, ao_b, emit_b, mat_b)) = tops_b.iter().find(|(pb, _, _, _, _)| {
+                (pa[0] - pb[0]).abs() < 1e-5 && (pa[2] - pb[2]).abs() < 1e-5
+            }) {
+                shared += 1;
+                assert!((pa[1] - pb[1]).abs() < 1e-5, "shared water top height {} vs {}", pa[1], pb[1]);
+                assert_eq!(sky_a, sky_b, "shared water top sky");
+                assert_eq!(ao_a, ao_b, "shared water top ao");
+                assert_eq!(emit_a, emit_b, "shared water top emit");
+                assert_eq!(mat_a, mat_b, "shared water top material/colour bits");
+            }
+        }
+        assert!(shared >= 2, "flat pool chunks share too few top verts: {shared}");
+        assert!(tops_a.iter().all(|(p, _, ao, _, mat)| *ao == 0 && mat & 0xff == id::WATER as u16 && (p[1] - (6.0 * 0.85 + 0.82 * 0.85)).abs() < 0.01));
+        assert!(tops_b.iter().all(|(p, _, ao, _, mat)| *ao == 0 && mat & 0xff == id::WATER as u16 && (p[1] - (6.0 * 0.85 + 0.82 * 0.85)).abs() < 0.01));
+    }
 }
