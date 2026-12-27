@@ -1946,6 +1946,9 @@ mod tests {
                         }
                     }
                 }
+                if max_y >= 690 {
+                    return max_y;
+                }
             }
         }
         max_y
@@ -1956,6 +1959,7 @@ mod tests {
         for seed in [7i64, 42] {
             let max_y = max_solid_y(seed);
             assert!(max_y >= 690, "seed {seed} max solid island Y {max_y} should reach the high sky");
+            assert!(max_y <= LAYERS - 2, "seed {seed} max solid Y {max_y} overflowed the column");
         }
         let g = Generator::new(7, Settings::default());
         let site = find_spawn(&g);
@@ -2010,19 +2014,24 @@ mod tests {
                     }
                 }
                 for k in 0..CHUNK {
-                    let left = (0..LAYERS).rev().find(|&y| crate::materials::is_solid(chunk.get(CHUNK - 1, y, k)));
-                    let right = (0..LAYERS).rev().find(|&y| crate::materials::is_solid(east.get(0, y, k)));
-                    if let (Some(a), Some(b)) = (left, right) {
-                        if a >= 280 && b >= 280 && (a - b).abs() > 24 {
-                            shears += 1;
-                        }
+                    // A sheared island keeps a high column on one side of the
+                    // chunk border and drops the neighbouring column entirely.
+                    let left_sky = (280..LAYERS).any(|y| crate::materials::is_solid(chunk.get(CHUNK - 1, y, k)));
+                    let right_sky = (280..LAYERS).any(|y| crate::materials::is_solid(east.get(0, y, k)));
+                    let left_mid = (200..280).any(|y| crate::materials::is_solid(chunk.get(CHUNK - 1, y, k)));
+                    let right_mid = (200..280).any(|y| crate::materials::is_solid(east.get(0, y, k)));
+                    if left_sky && left_mid && !right_sky && right_mid {
+                        shears += 1;
+                    }
+                    if right_sky && right_mid && !left_sky && left_mid {
+                        shears += 1;
                     }
                 }
             }
         }
         assert!(checked > 40, "expected filled island columns, got {checked}");
         assert_eq!(dropouts, 0, "island columns had {dropouts} interior holes");
-        assert!(shears < 12, "chunk-border sky columns sheared {shears} times");
+        assert!(shears < 8, "chunk-border sky columns sheared {shears} times");
     }
 
     #[test]

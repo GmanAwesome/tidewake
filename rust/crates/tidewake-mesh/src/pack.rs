@@ -1095,10 +1095,36 @@ mod tests {
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "PERF remesh_snapshot+sky_span: {n} sections × 18×18 × {layers} layers = {ms:.3} ms ({:.3} ms/section)",
+            "PERF remesh_snapshot+sky_span walk: {n} sections × 18×18 × {layers} layers = {ms:.3} ms ({:.3} ms/section)",
             ms / n as f64
         );
+        let mut chunk = tidewake_core::chunk::Chunk::blank(0, 0);
+        for y in [40, 220, 480] {
+            for lq in 0..tidewake_core::config::CHUNK {
+                for lr in 0..tidewake_core::config::CHUNK {
+                    chunk.set(lq, y, lr, tidewake_core::materials::id::STONE);
+                }
+            }
+        }
+        let bits = SkyBits::from_chunk(&chunk);
+        let t1 = Instant::now();
+        for sy in 0..n {
+            snap.key.sy = (sy % 44) as i32;
+            fill_sky_span_cached(&mut snap, &|lx, lz| {
+                if (0..tidewake_core::config::CHUNK).contains(&lx) && (0..tidewake_core::config::CHUNK).contains(&lz) {
+                    Some((&bits, lx, lz))
+                } else {
+                    None
+                }
+            });
+        }
+        let cached = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "PERF remesh_snapshot+sky_span cached: {n} sections = {cached:.3} ms ({:.3} ms/section)",
+            cached / n as f64
+        );
         assert!(ms >= 0.0);
+        assert!(cached >= 0.0);
     }
 
     #[test]

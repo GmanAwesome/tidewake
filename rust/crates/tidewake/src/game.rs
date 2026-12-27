@@ -2780,9 +2780,16 @@ mod music_world {
             for _ in 0..n {
                 game.rebuild_beacons();
             }
-            let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let sample = game.chunks.get(&(0, 0)).unwrap().cpu.clone();
+            let t1 = Instant::now();
+            for _ in 0..n {
+                game.drop_column_beacons((0, 0));
+                game.add_column_beacons(&sample);
+            }
+            let inc_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
             println!(
-                "PERF rebuild_beacons: {} columns, {ms:.3} ms/call, {} beacons",
+                "PERF rebuild_beacons: {} columns, full {full_ms:.3} ms/call, incremental {inc_ms:.3} ms/call, {} beacons",
                 game.chunks.len(),
                 game.beacons.len()
             );

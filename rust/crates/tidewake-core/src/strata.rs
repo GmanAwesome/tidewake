@@ -4,6 +4,9 @@
 //! between layers 280–460 and rare aether-spire / crystal-peak sanctuaries
 //! between 460–700, each with tapered hanging roots.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::chunk::Chunk;
 use crate::columns::Generator;
 use crate::config::{
@@ -22,9 +25,10 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
 }
 
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Band {
-    Mid,
-    High,
+    Mid = 0,
+    High = 1,
 }
 
 struct Isle {
@@ -38,7 +42,7 @@ struct Isle {
 fn stamp_band(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, band: Band) {
     let (period, accept, salt, alt_lo, alt_hi, rmin, rmax) = match band {
         Band::Mid => (MID_PERIOD, 0.46, 701u64, MID_SKY_LO as f64 + 8.0, MID_SKY_HI as f64 - 12.0, 18.0, 42.0),
-        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 4.0, 16.0, 36.0),
+        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 2.0, 16.0, 36.0),
     };
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
@@ -87,7 +91,7 @@ fn stamp_band(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, band: Band) 
 fn band_params(band: Band) -> (f64, f64, u64, f64, f64, f64, f64) {
     match band {
         Band::Mid => (MID_PERIOD, 0.46, 701u64, MID_SKY_LO as f64 + 8.0, MID_SKY_HI as f64 - 12.0, 18.0, 42.0),
-        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 4.0, 16.0, 36.0),
+        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 2.0, 16.0, 36.0),
     }
 }
 
@@ -116,9 +120,23 @@ fn isles_overlap(a: &Isle, b: &Isle) -> bool {
     a_bot <= b_top && b_bot <= a_top
 }
 
+thread_local! {
+    static ISLE_OK: RefCell<HashMap<(u64, u8, i64, i64), bool>> = RefCell::new(HashMap::new());
+}
+
 /// Keep or reject a whole strata island. The decision is a pure function of
 /// the seed and the island cell, so both sides of a chunk border agree.
 fn isle_ok(gen: &Generator, band: Band, isle: &Isle) -> bool {
+    let key = (gen.h, band as u8, isle.px.to_bits() as i64, isle.pz.to_bits() as i64);
+    if let Some(v) = ISLE_OK.with(|c| c.borrow().get(&key).copied()) {
+        return v;
+    }
+    let ok = isle_ok_uncached(gen, band, isle);
+    ISLE_OK.with(|c| c.borrow_mut().insert(key, ok));
+    ok
+}
+
+fn isle_ok_uncached(gen: &Generator, band: Band, isle: &Isle) -> bool {
     let (period, _, _, _, _, _, rmax) = band_params(band);
     let reach = (isle.rad * 1.15).ceil() as i64 + 2;
     let (cq, cr) = crate::hex::cell_at(isle.px, isle.pz);

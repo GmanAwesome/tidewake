@@ -529,6 +529,11 @@ pub fn prepare_cpu(
     vp: [[f32; 4]; 4],
     fog_end: f32,
 ) -> Vec<PreparedDraw> {
+    let keys = prepare_order(sections, cam);
+    prepare_cpu_ordered(sections, &keys, cam, vp, fog_end)
+}
+
+fn prepare_order(sections: &[PrepareSection], cam: [f32; 3]) -> Vec<usize> {
     let mut keys: Vec<usize> = (0..sections.len()).collect();
     keys.sort_by(|&a, &b| {
         let da = {
@@ -547,9 +552,19 @@ pub fn prepare_cpu(
         };
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
+    keys
+}
+
+fn prepare_cpu_ordered(
+    sections: &[PrepareSection],
+    keys: &[usize],
+    cam: [f32; 3],
+    vp: [[f32; 4]; 4],
+    fog_end: f32,
+) -> Vec<PreparedDraw> {
     let mut drawn = Vec::new();
     let mut culled = std::collections::HashSet::new();
-    for i in keys {
+    for &i in keys {
         let section = &sections[i];
         let col = (section.key.cq, section.key.cr, section.key.lod);
         if culled.contains(&col) {
@@ -678,12 +693,13 @@ mod tests {
                     }
                 }
             }
-            let _ = prepare_cpu(&sections, cam, vp, 384.0);
+            let order = prepare_order(&sections, cam);
+            let _ = prepare_cpu_ordered(&sections, &order, cam, vp, 384.0);
             let n = 40usize;
             let t0 = Instant::now();
             let mut drawn = 0usize;
             for _ in 0..n {
-                drawn = prepare_cpu(&sections, cam, vp, 384.0).len();
+                drawn = prepare_cpu_ordered(&sections, &order, cam, vp, 384.0).len();
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             println!(

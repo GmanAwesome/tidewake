@@ -17,6 +17,10 @@ pub const CLEAR: f64 = 5.0;
 pub const TREE_ROOM: f64 = 16.0;
 const TOP_CAP: i32 = LAYERS - 6;
 const ALT_LO: f64 = 40.0;
+/// Classic stacked-island ceiling. Seed-7 spawn sits in this band, so the
+/// original 40–470 mapping stays put while `ALT_HI` continues the same sizes
+/// through the high sky.
+const CLASSIC_ALT_HI: f64 = 470.0;
 const DEPTH_MAX: f64 = 70.0;
 
 /// (name, period, accept, rmin, rmax, seed offset)
@@ -65,7 +69,7 @@ fn cand(gen: &Generator, ti: usize, ci: i64, cj: i64) -> Option<Island> {
     let px = (ci as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 1)) - 0.5) * 0.5) * period;
     let pz = (cj as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 2)) - 0.5) * 0.5) * period;
     let rad = period * (rmin + (rmax - rmin) * rand01(ci, cj, gen.h.wrapping_add(off + 3)));
-    let alt = ALT_LO + (ALT_HI - ALT_LO) * rand01(ci, cj, gen.h.wrapping_add(off + 4));
+    let alt = ALT_LO + (CLASSIC_ALT_HI - ALT_LO) * rand01(ci, cj, gen.h.wrapping_add(off + 4));
     let depth = 2.0 + DEPTH_MAX.min(rad * 0.55) * 1.15;
     Some(Island { px, pz, rad, alt, depth })
 }
@@ -323,6 +327,120 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
             }
         }
         let _ = placed_col;
+    }
+    stamp_high_continuation(gen, cq, cr, chunk, &mut cache);
+}
+
+/// Same island sizes as the classic stack, continued from the old 470 ceiling
+/// up through `ALT_HI` so the high sky is populated without moving seed-7 spawn.
+fn stamp_high_continuation(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, cache: &mut TierCache) {
+    let q0 = cq as i64 * CHUNK as i64;
+    let r0 = cr as i64 * CHUNK as i64;
+    let mut xz = [(0.0, 0.0); (CHUNK * CHUNK) as usize];
+    let mut x0 = f64::MAX;
+    let mut x1 = f64::MIN;
+    let mut z0 = f64::MAX;
+    let mut z1 = f64::MIN;
+    for i in 0..CHUNK {
+        for k in 0..CHUNK {
+            let (x, z) = crate::hex::center(q0 + i as i64, r0 + k as i64);
+            xz[(i * CHUNK + k) as usize] = (x, z);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            z0 = z0.min(z);
+            z1 = z1.max(z);
+        }
+    }
+    for ti in 0..TIERS.len() {
+        let (_, period, accept, rmin, rmax, off) = TIERS[ti];
+        let off = off + 500;
+        let reach = rmax * period * 1.2 + 0.25 * period;
+        let mut best_u = vec![9.0; (CHUNK * CHUNK) as usize];
+        let mut best_alt = vec![0.0; (CHUNK * CHUNK) as usize];
+        let mut best_rad = vec![1.0; (CHUNK * CHUNK) as usize];
+        let mut best_id = vec![0i64; (CHUNK * CHUNK) as usize];
+        let mut any = false;
+        let ci0 = ((x0 - reach) / period).floor() as i64;
+        let ci1 = ((x1 + reach) / period).floor() as i64;
+        let cj0 = ((z0 - reach) / period).floor() as i64;
+        let cj1 = ((z1 + reach) / period).floor() as i64;
+        for ci in ci0..=ci1 {
+            for cj in cj0..=cj1 {
+                if rand01(ci, cj, gen.h.wrapping_add(off)) >= accept {
+                    continue;
+                }
+                let px = (ci as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 1)) - 0.5) * 0.5) * period;
+                let pz = (cj as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 2)) - 0.5) * 0.5) * period;
+                let rad = period * (rmin + (rmax - rmin) * rand01(ci, cj, gen.h.wrapping_add(off + 3)));
+                let alt = CLASSIC_ALT_HI + (ALT_HI - CLASSIC_ALT_HI) * rand01(ci, cj, gen.h.wrapping_add(off + 4));
+                let depth = 2.0 + DEPTH_MAX.min(rad * 0.55) * 1.15;
+                if !island_ok(gen, cache, off, ci, cj, px, pz, rad, alt, depth) {
+                    continue;
+                }
+                let cx = px.clamp(x0, x1);
+                let cz = pz.clamp(z0, z1);
+                if (cx - px).hypot(cz - pz) > rad * 1.15 {
+                    continue;
+                }
+                any = true;
+                for i in 0..CHUNK {
+                    for k in 0..CHUNK {
+                        let (x, z) = xz[(i * CHUNK + k) as usize];
+                        let wn = gen.fbm_detail(x / 11.0 + off as f64, z / 11.0 - off as f64, 2);
+                        let warp = 0.12 * rad * wn;
+                        let u = ((x - px).hypot(z - pz) + warp) / rad;
+                        let ix = (i * CHUNK + k) as usize;
+                        if u < best_u[ix] {
+                            best_u[ix] = u;
+                            best_alt[ix] = alt;
+                            best_rad[ix] = rad;
+                            best_id[ix] = ci * 7919 + cj + off as i64;
+                        }
+                    }
+                }
+            }
+        }
+        if !any {
+            continue;
+        }
+        for i in 0..CHUNK {
+            for k in 0..CHUNK {
+                let ix = (i * CHUNK + k) as usize;
+                if best_u[ix] >= 1.0 {
+                    continue;
+                }
+                let (x, z) = xz[ix];
+                let e = (1.0 - best_u[ix]).clamp(0.0, 1.0);
+                let dome = e.sqrt();
+                let hill = 3.0 * gen.fbm_hill(x / 40.0 + off as f64, z / 40.0, 2) * e;
+                let mut top = (best_alt[ix] + 2.0 * dome + hill).floor() as i32;
+                let tail = 0.5 * (1.0 - (std::f64::consts::PI * e).cos());
+                let depth = 2.0
+                    + tail
+                        * DEPTH_MAX.min(best_rad[ix] * 0.55)
+                        * (0.85 + 0.3 * gen.fbm_depth(x / 20.0, z / 20.0, 2));
+                top = top.clamp(8, TOP_CAP);
+                let bot = (top - depth.floor() as i32).max(4);
+                let realm = best_id[ix].rem_euclid(20);
+                let (surf, mid, body) = realm_surface(realm);
+                for y in bot..=top {
+                    if !(0..LAYERS).contains(&y) {
+                        continue;
+                    }
+                    if crate::materials::is_solid(chunk.get(i, y, k)) {
+                        continue;
+                    }
+                    let mat = if y == top {
+                        surf
+                    } else if y >= top - 2 {
+                        mid
+                    } else {
+                        body
+                    };
+                    chunk.set(i, y, k, mat);
+                }
+            }
+        }
     }
 }
 
