@@ -130,7 +130,7 @@ fn grand_site(gen: &Generator, rq: i32, rr: i32) -> Option<Site> {
             if blocked {
                 continue;
             }
-            let y = (ref_top + rng.randint(18, 70)).clamp(crate::config::CLOUD_SEA + 60, crate::config::CLASSIC_LAYERS - 90);
+            let y = (ref_top + rng.randint(18, 70)).clamp(crate::config::CLOUD_SEA + 60, crate::config::HIGH_SKY_HI - 16);
             return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: true, seed });
         }
         return None;
@@ -168,10 +168,10 @@ fn grand_site(gen: &Generator, rq: i32, rr: i32) -> Option<Site> {
             continue;
         }
         let y = median_i32(&tops);
-        if kind.name == "megaspire" && y > crate::config::CLASSIC_LAYERS - 150 {
+        if kind.name == "megaspire" && y > crate::config::HIGH_SKY_HI - 150 {
             continue;
         }
-        if kind.name == "world_tree" && y > crate::config::CLASSIC_LAYERS - 140 {
+        if kind.name == "world_tree" && y > crate::config::HIGH_SKY_HI - 140 {
             continue;
         }
         return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: false, seed });

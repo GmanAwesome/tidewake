@@ -1,8 +1,8 @@
 //! Stacked sky tiers from `tidewake/skytiers.py`.
 //!
 //! Extra islands of every size sit at independent heights from just above the
-//! cloud sea up to about 480. A tier is kept only when it clears the main
-//! terrain and every earlier tier, so islands are never cut in half.
+//! cloud sea up through the high sky. A tier is kept only when it clears the
+//! main terrain and every earlier tier, so islands are never cut in half.
 
 use std::collections::HashMap;
 
@@ -15,7 +15,7 @@ use crate::noise::rand01;
 
 pub const CLEAR: f64 = 5.0;
 pub const TREE_ROOM: f64 = 16.0;
-const TOP_CAP: i32 = LAYERS - 20;
+const TOP_CAP: i32 = LAYERS - 6;
 const ALT_LO: f64 = 40.0;
 const DEPTH_MAX: f64 = 70.0;
 
@@ -99,6 +99,42 @@ fn island_ok(gen: &Generator, cache: &mut TierCache, off: u64, ci: i64, cj: i64,
     }
     cache.ok.insert((off, ci, cj), !clash);
     !clash
+}
+
+/// True when an accepted sky-tier island occupies `(q, r)` inside `bot..=top`.
+pub(crate) fn column_hits_tier(
+    gen: &Generator,
+    cache: &mut TierCache,
+    q: i64,
+    r: i64,
+    bot: i32,
+    top: i32,
+) -> bool {
+    let (x, z) = crate::hex::center(q, r);
+    for ti in 0..TIERS.len() {
+        let period = TIERS[ti].1;
+        let rmax = TIERS[ti].4;
+        let reach = rmax * period * 1.2 + 0.25 * period;
+        let ci0 = ((x - reach) / period).floor() as i64;
+        let ci1 = ((x + reach) / period).floor() as i64;
+        let cj0 = ((z - reach) / period).floor() as i64;
+        let cj1 = ((z + reach) / period).floor() as i64;
+        for ci in ci0..=ci1 {
+            for cj in cj0..=cj1 {
+                let Some(c) = accepted(gen, cache, ti, ci, cj) else { continue };
+                let dist = (x - c.px).hypot(z - c.pz);
+                if dist > c.rad {
+                    continue;
+                }
+                let isle_bot = (c.alt - c.depth - 2.0).floor() as i32;
+                let isle_top = (c.alt + 8.0).ceil() as i32;
+                if isle_bot <= top && isle_top >= bot {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn accepted(gen: &Generator, cache: &mut TierCache, ti: usize, ci: i64, cj: i64) -> Option<Island> {
@@ -219,10 +255,9 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
         if !any {
             continue;
         }
-        // Clearance against everything placed before this tier, not this tier's
-        // own cells. Python snapshots `solid_any` here so neighbouring columns
-        // of the same island do not clash with each other while stamping.
-        let occ = snapshot_occupancy(chunk);
+        // `accepted` already rejected islands that overlap the main terrain or
+        // an earlier tier. Skipping individual columns here punched holes and
+        // sheared chunk borders, so a kept island stamps every footprint cell.
         let mut placed_col = vec![false; (CHUNK * CHUNK) as usize];
         for i in 0..CHUNK {
             for k in 0..CHUNK {
@@ -242,19 +277,6 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
                         * (0.85 + 0.3 * gen.fbm_depth(x / 20.0, z / 20.0, 2));
                 top = top.clamp(8, TOP_CAP);
                 let bot = (top - depth.floor() as i32).max(4);
-                let mut clash = false;
-                for y in (bot - CLEAR as i32)..=(top + CLEAR as i32) {
-                    if !(0..LAYERS).contains(&y) {
-                        continue;
-                    }
-                    if solid_near(&occ, i, y, k) {
-                        clash = true;
-                        break;
-                    }
-                }
-                if clash {
-                    continue;
-                }
                 let realm = best_id[ix].rem_euclid(20);
                 let (surf, mid, body) = realm_surface(realm);
                 for y in bot..=top {
@@ -268,6 +290,9 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
                     } else {
                         body
                     };
+                    if crate::materials::is_solid(chunk.get(i, y, k)) {
+                        continue;
+                    }
                     chunk.set(i, y, k, mat);
                 }
                 placed_col[ix] = true;
@@ -299,36 +324,6 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
         }
         let _ = placed_col;
     }
-}
-
-fn occ_index(i: i32, y: i32, k: i32) -> usize {
-    ((i as usize) * LAYERS as usize + y as usize) * CHUNK as usize + k as usize
-}
-
-fn snapshot_occupancy(chunk: &Chunk) -> Vec<u8> {
-    let mut occ = vec![0u8; (CHUNK * LAYERS * CHUNK) as usize];
-    for i in 0..CHUNK {
-        for y in 0..LAYERS {
-            for k in 0..CHUNK {
-                occ[occ_index(i, y, k)] = chunk.get(i, y, k);
-            }
-        }
-    }
-    occ
-}
-
-fn solid_near(occ: &[u8], i: i32, y: i32, k: i32) -> bool {
-    if occ[occ_index(i, y, k)] > 0 {
-        return true;
-    }
-    for (dq, dr) in DIRS {
-        let a = i + dq;
-        let b = k + dr;
-        if (0..CHUNK).contains(&a) && (0..CHUNK).contains(&b) && occ[occ_index(a, y, b)] > 0 {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

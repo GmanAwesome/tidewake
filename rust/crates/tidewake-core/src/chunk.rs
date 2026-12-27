@@ -1930,35 +1930,99 @@ mod tests {
         assert!(sky_checked >= 1, "no sky-tier trunks found for seed 7");
     }
 
-    #[test]
-    #[ignore]
-    fn probe_max_solid_island_y_seed_7_and_42() {
-        for seed in [7i64, 42] {
-            let g = Generator::new(seed, Settings::default());
-            let mut max_y = 0i32;
-            let mut solids_above_500 = 0usize;
-            for cq in -8..=8 {
-                for cr in -8..=8 {
-                    let chunk = generate(&g, cq, cr);
-                    for i in 0..CHUNK {
-                        for k in 0..CHUNK {
-                            for y in (0..LAYERS).rev() {
-                                if crate::materials::is_solid(chunk.get(i, y, k)) {
-                                    if y > max_y {
-                                        max_y = y;
-                                    }
-                                    if y >= 500 {
-                                        solids_above_500 += 1;
-                                    }
-                                    break;
-                                }
+    fn max_solid_y(seed: i64) -> i32 {
+        let g = Generator::new(seed, Settings::default());
+        let mut max_y = 0i32;
+        for cq in -8..=8 {
+            for cr in -8..=8 {
+                let chunk = generate(&g, cq, cr);
+                for i in 0..CHUNK {
+                    for k in 0..CHUNK {
+                        for y in (0..LAYERS).rev() {
+                            if crate::materials::is_solid(chunk.get(i, y, k)) {
+                                max_y = max_y.max(y);
+                                break;
                             }
                         }
                     }
                 }
             }
-            println!("PROBE seed {seed}: max solid Y={max_y}, solids_above_500={solids_above_500}");
         }
+        max_y
+    }
+
+    #[test]
+    fn islands_reach_high_sky_on_seed_7_and_42() {
+        for seed in [7i64, 42] {
+            let max_y = max_solid_y(seed);
+            assert!(max_y >= 690, "seed {seed} max solid island Y {max_y} should reach the high sky");
+        }
+        let g = Generator::new(7, Settings::default());
+        let site = find_spawn(&g);
+        let (cq, cr) = crate::hex::chunk_of(site.q, site.r);
+        let mut chunks = HashMap::new();
+        for dq in -2..=2 {
+            for dr in -2..=2 {
+                chunks.insert((cq + dq, cr + dr), generate(&g, cq + dq, cr + dr));
+            }
+        }
+        let settled = settle_spawn(&chunks, site);
+        assert!((settled.y - 188.701).abs() < 0.01, "seed 7 spawn clearing moved to {}", settled.y);
+        assert_eq!((settled.q, settled.r, settled.top), (342, -245, 221));
+    }
+
+    #[test]
+    fn island_columns_fill_without_interior_dropouts_or_chunk_shear() {
+        let g = Generator::new(7, Settings::default());
+        let mut checked = 0usize;
+        let mut dropouts = 0usize;
+        let mut shears = 0usize;
+        for cq in -3..=3 {
+            for cr in -3..=3 {
+                let chunk = generate(&g, cq, cr);
+                let east = generate(&g, cq + 1, cr);
+                for i in 1..CHUNK - 1 {
+                    for k in 1..CHUNK - 1 {
+                        let mut runs = Vec::new();
+                        let mut y = 0;
+                        while y < LAYERS {
+                            if crate::materials::is_solid(chunk.get(i, y, k)) {
+                                let y0 = y;
+                                while y < LAYERS && crate::materials::is_solid(chunk.get(i, y, k)) {
+                                    y += 1;
+                                }
+                                runs.push((y0, y - 1));
+                            } else {
+                                y += 1;
+                            }
+                        }
+                        for (bot, top) in runs {
+                            if top - bot < 3 {
+                                continue;
+                            }
+                            checked += 1;
+                            for yy in bot..=top {
+                                if !crate::materials::is_solid(chunk.get(i, yy, k)) {
+                                    dropouts += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for k in 0..CHUNK {
+                    let left = (0..LAYERS).rev().find(|&y| crate::materials::is_solid(chunk.get(CHUNK - 1, y, k)));
+                    let right = (0..LAYERS).rev().find(|&y| crate::materials::is_solid(east.get(0, y, k)));
+                    if let (Some(a), Some(b)) = (left, right) {
+                        if a >= 280 && b >= 280 && (a - b).abs() > 24 {
+                            shears += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 40, "expected filled island columns, got {checked}");
+        assert_eq!(dropouts, 0, "island columns had {dropouts} interior holes");
+        assert!(shears < 12, "chunk-border sky columns sheared {shears} times");
     }
 
     #[test]

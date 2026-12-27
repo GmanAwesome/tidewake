@@ -560,6 +560,127 @@ pub fn fill_sky_span(snap: &mut tidewake_core::stream::PaddedSnapshot, sample: &
     }
 }
 
+const SKY_WORDS: usize = 11; // 704 layers, 64 bits each.
+
+/// Per-column sky occupancy. Built once when a column loads and patched on edits
+/// so remesh snapshots do not walk all 704 layers on the main thread.
+#[derive(Clone)]
+pub struct SkyBits {
+    block: Vec<u64>,
+    leaf: Vec<u64>,
+}
+
+impl SkyBits {
+    fn idx(lq: i32, lr: i32) -> usize {
+        (lq as usize) * CHUNK as usize + lr as usize
+    }
+
+    pub fn from_chunk(chunk: &tidewake_core::chunk::Chunk) -> Self {
+        let mut bits = Self {
+            block: vec![0; 256 * SKY_WORDS],
+            leaf: vec![0; 256 * SKY_WORDS],
+        };
+        let layers = tidewake_core::config::LAYERS;
+        for lq in 0..CHUNK {
+            for lr in 0..CHUNK {
+                for y in 0..layers {
+                    bits.set_cell(lq, lr, y, chunk.get(lq, y, lr));
+                }
+            }
+        }
+        bits
+    }
+
+    pub fn set_cell(&mut self, lq: i32, lr: i32, y: i32, bid: u8) {
+        if !(0..CHUNK).contains(&lq) || !(0..CHUNK).contains(&lr) {
+            return;
+        }
+        if !(0..tidewake_core::config::LAYERS).contains(&y) {
+            return;
+        }
+        let cell = Self::idx(lq, lr);
+        let word = (y as usize) / 64;
+        let mask = 1u64 << ((y as usize) % 64);
+        let b = cell * SKY_WORDS + word;
+        if blocks_sky(bid) {
+            self.block[b] |= mask;
+        } else {
+            self.block[b] &= !mask;
+        }
+        if is_leaf(bid) {
+            self.leaf[b] |= mask;
+        } else {
+            self.leaf[b] &= !mask;
+        }
+    }
+
+    fn any_in(words: &[u64], cell: usize, y0: i32, y1: i32) -> bool {
+        let layers = tidewake_core::config::LAYERS;
+        let lo = y0.max(0);
+        let hi = y1.min(layers - 1);
+        if lo > hi {
+            return false;
+        }
+        let base = cell * SKY_WORDS;
+        let mut y = lo;
+        while y <= hi {
+            let word = (y as usize) / 64;
+            let bit = (y as usize) % 64;
+            let mut mask = !0u64 << bit;
+            let last = ((hi as usize) / 64) == word;
+            if last {
+                let end_bit = (hi as usize) % 64;
+                mask &= if end_bit == 63 { !0 } else { (1u64 << (end_bit + 1)) - 1 };
+            }
+            if words[base + word] & mask != 0 {
+                return true;
+            }
+            y = ((word + 1) * 64) as i32;
+        }
+        false
+    }
+
+    fn first_block_at_or_above(&self, cell: usize, y0: i32) -> Option<i32> {
+        let layers = tidewake_core::config::LAYERS;
+        let mut y = y0.max(0);
+        while y < layers {
+            let word = (y as usize) / 64;
+            let bit = (y as usize) % 64;
+            let bits = self.block[cell * SKY_WORDS + word] >> bit;
+            if bits != 0 {
+                return Some(y + bits.trailing_zeros() as i32);
+            }
+            y = ((word + 1) * 64) as i32;
+        }
+        None
+    }
+}
+
+/// Fill `sky_span` from cached column bits, including padded neighbour cells.
+pub fn fill_sky_span_cached<'a>(
+    snap: &mut tidewake_core::stream::PaddedSnapshot,
+    sky_at: &dyn Fn(i32, i32) -> Option<(&'a SkyBits, i32, i32)>,
+) {
+    let y0 = snap.key.sy * 16;
+    for lz in -1..17 {
+        for lx in -1..17 {
+            let (roof, leaf, floor) = if let Some((bits, lq, lr)) = sky_at(lx, lz) {
+                let cell = SkyBits::idx(lq, lr);
+                let first = bits.first_block_at_or_above(cell, y0 + 17);
+                let roof = first.is_some();
+                let leaf_hi = first.map(|y| y - 1).unwrap_or(tidewake_core::config::LAYERS - 1);
+                let leaf = SkyBits::any_in(&bits.leaf, cell, y0 + 17, leaf_hi);
+                let floor = SkyBits::any_in(&bits.block, cell, 0, y0 - 2);
+                (roof, leaf, floor)
+            } else {
+                (false, false, false)
+            };
+            snap.sky_span[tidewake_core::stream::sky_span_index(lx, lz)] =
+                u8::from(roof) | (u8::from(leaf) << 1) | (u8::from(floor) << 2);
+        }
+    }
+}
+
 fn span_bits(span: &[u8; 18 * 18], lx: i32, lz: i32) -> u8 {
     if (-1..17).contains(&lx) && (-1..17).contains(&lz) {
         span[tidewake_core::stream::sky_span_index(lx, lz)]

@@ -74,6 +74,56 @@ pub(crate) struct Slot {
     pub(crate) mesh_stamp: u64,
     /// `mesh_stamp` captured when the in-flight remesh snapshot was taken.
     pub(crate) snap_stamp: u64,
+    /// Cached sky-blocker bits so remesh snapshots skip the 704-layer walk.
+    pub(crate) sky: tidewake_mesh::SkyBits,
+}
+
+/// Rolling frame-phase times for the F3 overlay. Hidden frames skip the clocks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FrameTimes {
+    pub gpu: String,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub columns: u32,
+    pub sections: u32,
+    pub draws: u32,
+    pub chunk_drain: f32,
+    pub rebuild_beacons: f32,
+    pub remesh_snapshot: f32,
+    pub render_prepare: f32,
+    pub draw_opaque: f32,
+    pub draw_trans: f32,
+    pub clouds_post: f32,
+    pub ui: f32,
+    pub present: f32,
+}
+
+impl FrameTimes {
+    fn blend(slot: &mut f32, sample: f32) {
+        if *slot <= 0.0 {
+            *slot = sample;
+        } else {
+            *slot = *slot * 0.85 + sample * 0.15;
+        }
+    }
+
+    pub(crate) fn record(&mut self, sample: &FrameTimes) {
+        self.gpu = sample.gpu.clone();
+        self.fps = sample.fps;
+        Self::blend(&mut self.frame_ms, sample.frame_ms);
+        self.columns = sample.columns;
+        self.sections = sample.sections;
+        self.draws = sample.draws;
+        Self::blend(&mut self.chunk_drain, sample.chunk_drain);
+        Self::blend(&mut self.rebuild_beacons, sample.rebuild_beacons);
+        Self::blend(&mut self.remesh_snapshot, sample.remesh_snapshot);
+        Self::blend(&mut self.render_prepare, sample.render_prepare);
+        Self::blend(&mut self.draw_opaque, sample.draw_opaque);
+        Self::blend(&mut self.draw_trans, sample.draw_trans);
+        Self::blend(&mut self.clouds_post, sample.clouds_post);
+        Self::blend(&mut self.ui, sample.ui);
+        Self::blend(&mut self.present, sample.present);
+    }
 }
 
 pub(crate) struct Game {
@@ -199,6 +249,8 @@ pub(crate) struct Game {
     pub(crate) undo: Vec<Vec<(i64, i64, i32, u8)>>,
     hotbar_label: f32,
     last_hotbar: usize,
+    pub(crate) profile: FrameTimes,
+    pub(crate) gpu_label: String,
 }
 
 impl Keys {
@@ -361,6 +413,8 @@ impl Game {
             undo: Vec::new(),
             hotbar_label: 2.4,
             last_hotbar: 0,
+            profile: FrameTimes::default(),
+            gpu_label: String::new(),
         };
         match std::env::var("TIDEWAKE_PLAY").ok().as_deref() {
             Some("tutorial") => game.begin(true, 1),
@@ -741,9 +795,14 @@ impl Game {
             self.sync_cam();
         }
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
+        if self.show_debug {
+            self.profile.remesh_snapshot = 0.0;
+            self.profile.rebuild_beacons = 0.0;
+        }
+        let t_drain = self.profile_clock();
         self.poll_jobs();
-        let view = self.prefs.view_distance;
-        let far = self.prefs.far_distance.max(view);
+        self.note_phase(|p| p.chunk_drain = t_drain.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0));
+        let (view, far) = self.stream_radii();
         let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z, view, far);
         let mut made = 0;
         for key in &want {
@@ -774,6 +833,7 @@ impl Game {
         }).collect();
         for key in &gone {
             if let Some(slot) = self.chunks.remove(key) {
+                self.drop_column_beacons(*key);
                 self.cache.insert(slot.cpu);
                 world.remove_column(key.0, key.1);
             }
@@ -845,7 +905,12 @@ impl Game {
             }
             let batch: Vec<i32> = self.chunks.get_mut(&key).map(|s| s.pending.drain(..take).collect()).unwrap_or_default();
             snaps_left -= batch.len();
+            let t_snap = self.profile_clock();
             let snaps = self.section_snaps(key, lod, &batch);
+            if let Some(t) = t_snap {
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                self.profile.remesh_snapshot += ms;
+            }
             if let Some(slot) = self.chunks.get_mut(&key) {
                 slot.snap_stamp = slot.mesh_stamp;
             }
@@ -923,29 +988,50 @@ impl Game {
         let _ = (cx, cz);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rebuild_beacons(&mut self) {
         self.beacons.clear();
-        let beacon = tidewake_core::materials::id::UPDRAFT_BEACON;
-        for chunk in self.chunks.values() {
-            let q0 = chunk.cpu.cq as i64 * CHUNK as i64;
-            let r0 = chunk.cpu.cr as i64 * CHUNK as i64;
-            let Some((lo, hi)) = chunk.cpu.solid_sy_range else { continue };
-            for lq in 0..CHUNK {
-                for lr in 0..CHUNK {
-                    for sy in lo..=hi {
-                        let y0 = sy as i32 * 16;
-                        for y in y0..(y0 + 16).min(tidewake_core::config::LAYERS) {
-                            if chunk.cpu.get(lq, y, lr) == beacon {
-                                self.beacons.push(tidewake_core::updraft::beacon_column(
-                                    q0 + lq as i64,
-                                    r0 + lr as i64,
-                                    y,
-                                ));
-                            }
-                        }
-                    }
-                }
+        let keys: Vec<(i32, i32)> = self.chunks.keys().copied().collect();
+        for key in keys {
+            if let Some(slot) = self.chunks.get(&key) {
+                let found = scan_column_beacons(&slot.cpu);
+                self.beacons.extend(found);
             }
+        }
+    }
+
+    fn drop_column_beacons(&mut self, key: (i32, i32)) {
+        let q0 = key.0 as i64 * CHUNK as i64;
+        let r0 = key.1 as i64 * CHUNK as i64;
+        self.beacons.retain(|b| {
+            let cq = (b.q.div_euclid(CHUNK as i64)) as i32;
+            let cr = (b.r.div_euclid(CHUNK as i64)) as i32;
+            !(cq == key.0 && cr == key.1 && b.q >= q0 && b.r >= r0)
+        });
+    }
+
+    fn add_column_beacons(&mut self, chunk: &Chunk) {
+        self.beacons.extend(scan_column_beacons(chunk));
+    }
+
+    fn stream_radii(&self) -> (i32, i32) {
+        if self.menu_world {
+            let view = self.prefs.view_distance.min(6).max(VIEW_DISTANCE_MIN);
+            let far = self.prefs.far_distance.max(view).min(10);
+            (view, far)
+        } else {
+            let view = self.prefs.view_distance;
+            (view, self.prefs.far_distance.max(view))
+        }
+    }
+
+    fn profile_clock(&self) -> Option<Instant> {
+        self.show_debug.then(Instant::now)
+    }
+
+    fn note_phase(&mut self, f: impl FnOnce(&mut FrameTimes)) {
+        if self.show_debug {
+            f(&mut self.profile);
         }
     }
 
@@ -1079,11 +1165,21 @@ impl Game {
         let (cq, cr) = chunk_of(q, r);
         let lq = q.rem_euclid(CHUNK as i64) as i32;
         let lr = r.rem_euclid(CHUNK as i64) as i32;
+        let mut was_beacon = false;
         if let Some(slot) = self.chunks.get_mut(&(cq, cr)) {
+            was_beacon = slot.cpu.get(lq, y, lr) == tidewake_core::materials::id::UPDRAFT_BEACON;
             slot.cpu.set(lq, y, lr, mat);
             slot.cpu.set_meta(lq, y, lr, meta);
+            slot.sky.set_cell(lq, lr, y, mat);
             slot.dirty = true;
             slot.mesh_stamp = slot.mesh_stamp.wrapping_add(1);
+        }
+        let now_beacon = mat == tidewake_core::materials::id::UPDRAFT_BEACON;
+        if was_beacon || now_beacon {
+            self.beacons.retain(|b| !(b.q == q && b.r == r && b.y0 == y));
+            if now_beacon {
+                self.beacons.push(tidewake_core::updraft::beacon_column(q, r, y));
+            }
         }
         for (ncq, ncr) in tidewake_core::stream::dirty_neighbors(cq, cr, lq, lr) {
             if let Some(n) = self.chunks.get_mut(&(ncq, ncr)) {
@@ -1143,9 +1239,6 @@ impl Game {
                     self.spawn_mined_drop(q, r, y, id, n, 0, player, salt);
                 }
             }
-        }
-        if mat == tidewake_core::materials::id::UPDRAFT_BEACON {
-            self.rebuild_beacons();
         }
         self.save.stats.mined += 1;
         self.cue(Cue::Break(mat));
@@ -1215,9 +1308,6 @@ impl Game {
         }
         self.save.stats.placed += 1;
         self.cue(Cue::Place);
-        if mat == tidewake_core::materials::id::UPDRAFT_BEACON {
-            self.rebuild_beacons();
-        }
         if mat == tidewake_core::materials::id::DOOR {
             self.save.stats.doors += 1;
         }
@@ -1803,6 +1893,22 @@ impl Game {
             mine_prog: self.mining.map(|(_, p)| p).unwrap_or(0.0),
             hotbar_label: self.hotbar_label,
             void_rescue_veil: tidewake_core::rescue::veil_alpha(self.void_rescue_veil),
+            gpu_label: if self.show_debug { self.profile.gpu.clone() } else { String::new() },
+            frame_ms: self.profile.frame_ms,
+            loaded_columns: self.profile.columns,
+            visible_sections: self.profile.sections,
+            draw_calls: self.profile.draws,
+            phase_ms: [
+                self.profile.chunk_drain,
+                self.profile.rebuild_beacons,
+                self.profile.remesh_snapshot,
+                self.profile.render_prepare,
+                self.profile.draw_opaque,
+                self.profile.draw_trans,
+                self.profile.clouds_post,
+                self.profile.ui,
+                self.profile.present,
+            ],
         }
     }
 
@@ -2155,14 +2261,20 @@ impl Game {
     pub(crate) fn insert_ready(&mut self, key: (i32, i32), cpu: Chunk) {
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let _ = (cq, cr);
+        let (view, _) = self.stream_radii();
         let lod = tidewake_core::stream::is_lod(
             key.0,
             key.1,
             self.cam.x,
             self.cam.z,
-            self.prefs.view_distance,
+            view,
         );
         let fresh = !self.chunks.contains_key(&key);
+        if !fresh {
+            self.drop_column_beacons(key);
+        }
+        let sky = tidewake_mesh::SkyBits::from_chunk(&cpu);
+        self.add_column_beacons(&cpu);
         self.chunks.insert(key, Slot {
             cpu,
             ready: None,
@@ -2171,8 +2283,8 @@ impl Game {
             pending: Vec::new(),
             mesh_stamp: 1,
             snap_stamp: 0,
+            sky,
         });
-        self.rebuild_beacons();
         // Hex-adjacent columns, including the diagonal seams `(1, -1)` and `(-1, 1)`.
         // Water sections on those borders must remesh: the earlier snapshot treated
         // the missing neighbour as air and emitted a vertical water wall.
@@ -2193,14 +2305,15 @@ impl Game {
         }
         if fresh && self.screen == Screen::Play && self.prefs.creatures && !self.tutorial {
             let dist = tidewake_core::stream::column_distance(key.0, key.1, self.player.x, self.player.z);
-            if dist <= tidewake_core::stream::detail_radius(self.prefs.view_distance) {
+            let (view, _) = self.stream_radii();
+            if dist <= tidewake_core::stream::detail_radius(view) {
                 self.try_spawn_ground(false);
             }
         }
     }
 
     fn mesh_neighbors_ready(&self, key: (i32, i32)) -> bool {
-        let far = self.prefs.far_distance.max(self.prefs.view_distance);
+        let (_, far) = self.stream_radii();
         let limit = tidewake_core::stream::load_radius(far);
         for a in -1..=1 {
             for b in -1..=1 {
@@ -2355,7 +2468,11 @@ impl Game {
                 edit: self.edit_version,
                 sky_span: [0; 18 * 18],
             };
-            tidewake_mesh::stamp_sky_span(&mut snap, &|lq, y, lr| self.block_at(key.0, key.1, lq, y, lr));
+            tidewake_mesh::fill_sky_span_cached(&mut snap, &|lq, lr| {
+                let (ncq, nlq) = shift(key.0, lq);
+                let (ncr, nlr) = shift(key.1, lr);
+                self.chunks.get(&(ncq, ncr)).map(|slot| (&slot.sky, nlq, nlr))
+            });
             out.push(snap);
         }
         out
@@ -2376,7 +2493,8 @@ impl Game {
     }
 
     pub(crate) fn camera(&self, aspect: f32) -> ( [f32; 3], [[f32; 4]; 4], [[f32; 4]; 4] ) {
-        let fog = tidewake_core::stream::fog_end(self.prefs.view_distance, self.prefs.far_distance);
+        let (view, far) = self.stream_radii();
+        let fog = tidewake_core::stream::fog_end(view, far);
         let proj = tidewake_render::reversed_z_perspective((self.prefs.fov as f32).to_radians(), aspect, 0.08, fog * 1.2);
         let (cx, cy, cz, yaw, pitch) = self.view_cam();
         let (fx, fy, fz) = look(yaw, pitch);
@@ -2398,6 +2516,31 @@ fn parse_cam() -> Option<(f64, f64, f64, f32, f32)> {
     let mut parts = spec.split(',');
     let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok());
     Some((num(parts.next())?, num(parts.next())?, num(parts.next())?, num(parts.next())? as f32, num(parts.next())? as f32))
+}
+
+fn scan_column_beacons(chunk: &Chunk) -> Vec<tidewake_core::updraft::UpdraftColumn> {
+    let mut out = Vec::new();
+    let beacon = tidewake_core::materials::id::UPDRAFT_BEACON;
+    let q0 = chunk.cq as i64 * CHUNK as i64;
+    let r0 = chunk.cr as i64 * CHUNK as i64;
+    let Some((lo, hi)) = chunk.solid_sy_range else { return out };
+    for lq in 0..CHUNK {
+        for lr in 0..CHUNK {
+            for sy in lo..=hi {
+                let y0 = sy as i32 * 16;
+                for y in y0..(y0 + 16).min(tidewake_core::config::LAYERS) {
+                    if chunk.get(lq, y, lr) == beacon {
+                        out.push(tidewake_core::updraft::beacon_column(
+                            q0 + lq as i64,
+                            r0 + lr as i64,
+                            y,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn shift(origin: i32, local: i32) -> (i32, i32) {
@@ -2615,6 +2758,7 @@ mod music_world {
             for cq in -radius..=radius {
                 for cr in -radius..=radius {
                     let chunk = generate(&g, cq, cr);
+                    let sky = tidewake_mesh::SkyBits::from_chunk(&chunk);
                     game.chunks.insert(
                         (cq, cr),
                         crate::game::Slot {
@@ -2625,6 +2769,7 @@ mod music_world {
                             pending: Vec::new(),
                             mesh_stamp: 1,
                             snap_stamp: 0,
+                            sky,
                         },
                     );
                 }
