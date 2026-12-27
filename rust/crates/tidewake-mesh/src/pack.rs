@@ -945,6 +945,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn perf_baseline() {
+        use std::time::Instant;
+        let layers = tidewake_core::config::LAYERS;
+        let sample = |_lq: i32, y: i32, _lr: i32| -> u8 {
+            if y == 40 || y == 220 || y == 480 {
+                tidewake_core::materials::id::STONE
+            } else {
+                0
+            }
+        };
+        let mut snap = tidewake_core::stream::PaddedSnapshot {
+            key: tidewake_core::stream::SectionKey { cq: 0, cr: 0, sy: 2, lod: 0 },
+            blocks: Box::new([0u8; 18 * 18 * 18]),
+            realm: [0u8; 256],
+            version: 1,
+            edit: 0,
+            sky_span: [0; 18 * 18],
+        };
+        // Warm the 700-layer walk once, then time a neighbour-dirty remesh burst.
+        fill_sky_span(&mut snap, &sample);
+        let n = 64usize;
+        let t0 = Instant::now();
+        for sy in 0..n {
+            snap.key.sy = (sy % 44) as i32;
+            fill_sky_span(&mut snap, &sample);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "PERF remesh_snapshot+sky_span: {n} sections × 18×18 × {layers} layers = {ms:.3} ms ({:.3} ms/section)",
+            ms / n as f64
+        );
+        assert!(ms >= 0.0);
+    }
+
+    #[test]
     fn overhead_island_darkens_sky_on_the_land_below() {
         let mut open = snap(&[((2, 2, 2), id::TURF)]);
         let lit = build(&open, false);

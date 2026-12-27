@@ -426,6 +426,86 @@ fn packed_frame(
     }
 }
 
+/// One loaded section the CPU prepare pass can sort and cull without a GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareSection {
+    pub key: SectionKey,
+    pub origin: [f32; 3],
+    pub opaque: bool,
+    pub cutout: bool,
+    pub trans: bool,
+}
+
+/// Packed camera-relative uniform the live `prepare` writes for one pass.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedDraw {
+    pub key: SectionKey,
+    pub pass: u8,
+    pub offset: [f32; 4],
+}
+
+/// CPU half of `RenderWorld::prepare`: copy every section key, sort near-to-far,
+/// frustum-test each 16-layer slice, and pack camera-relative offsets.
+///
+/// This is the 17c63e0 algorithm: no column cull, no cached order, and a fresh
+/// uniform for every visible pass. The ignored `perf_baseline` test times it.
+pub fn prepare_cpu(
+    sections: &[PrepareSection],
+    cam: [f32; 3],
+    vp: [[f32; 4]; 4],
+    fog_end: f32,
+) -> Vec<PreparedDraw> {
+    let mut keys: Vec<usize> = (0..sections.len()).collect();
+    keys.sort_by(|&a, &b| {
+        let da = {
+            let s = &sections[a];
+            let dx = s.origin[0] - cam[0];
+            let dy = s.origin[1] - cam[1];
+            let dz = s.origin[2] - cam[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let db = {
+            let s = &sections[b];
+            let dx = s.origin[0] - cam[0];
+            let dy = s.origin[1] - cam[1];
+            let dz = s.origin[2] - cam[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut drawn = Vec::new();
+    for i in keys {
+        let section = &sections[i];
+        if !section_visible(section.origin, cam, vp) {
+            continue;
+        }
+        let passes = [
+            (0u8, section.opaque),
+            (1, section.cutout),
+            (2, section.trans),
+        ];
+        if !passes.iter().any(|(_, on)| *on) {
+            continue;
+        }
+        for (pass, on) in passes {
+            if !on {
+                continue;
+            }
+            drawn.push(PreparedDraw {
+                key: section.key,
+                pass,
+                offset: [
+                    section.origin[0] - cam[0],
+                    section.origin[1] - cam[1],
+                    section.origin[2] - cam[2],
+                    crate::atmo::fog_start(fog_end),
+                ],
+            });
+        }
+    }
+    drawn
+}
+
 /// Section AABB against the camera-relative view-projection. Extent covers one 16×16×16 hex section.
 pub fn section_visible(origin: [f32; 3], cam: [f32; 3], vp: [[f32; 4]; 4]) -> bool {
     let min = [origin[0] - cam[0] - 1.0, origin[1] - cam[1] - 1.0, origin[2] - cam[2] - 1.0];
@@ -477,6 +557,72 @@ mod tests {
         let before = n * 3 * full;
         let after = frame + n * 3 * 256;
         assert!(after * 3 < before, "before {before} after {after}");
+    }
+
+    fn perf_prepare_cpu_baseline() {
+        use std::time::Instant;
+        let vp = perspective(70.0_f32.to_radians(), 16.0 / 9.0, 0.08, 1200.0);
+        let cam = [0.0, 160.0, 0.0];
+        for (label, cols, sys) in [
+            ("32-sections", 8, 4),
+            ("44-sections-one-column", 1, 44),
+            ("view-8", 17, 8),
+            ("far-16", 33, 6),
+        ] {
+            let mut sections = Vec::new();
+            let half = cols / 2;
+            for cq in -half..=half {
+                for cr in -half..=half {
+                    let (ox, oz) = tidewake_core::hex::center(
+                        cq as i64 * tidewake_core::config::CHUNK as i64,
+                        cr as i64 * tidewake_core::config::CHUNK as i64,
+                    );
+                    for sy in 0..sys {
+                        sections.push(PrepareSection {
+                            key: SectionKey { cq, cr, sy, lod: 0 },
+                            origin: [ox as f32, sy as f32 * 16.0 * 0.85, oz as f32],
+                            opaque: true,
+                            cutout: sy % 3 == 0,
+                            trans: sy % 5 == 0,
+                        });
+                    }
+                }
+            }
+            let _ = prepare_cpu(&sections, cam, vp, 384.0);
+            let n = 40usize;
+            let t0 = Instant::now();
+            let mut drawn = 0usize;
+            for _ in 0..n {
+                drawn = prepare_cpu(&sections, cam, vp, 384.0).len();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!(
+                "PERF RenderWorld::prepare CPU {label}: {} sections, {drawn} draws, {ms:.3} ms/frame",
+                sections.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_baseline() {
+        perf_prepare_cpu_baseline();
+    }
+
+    #[test]
+    fn prepare_cpu_emits_visible_section_passes() {
+        let vp = perspective(70.0_f32.to_radians(), 16.0 / 9.0, 0.08, 400.0);
+        let sections = [PrepareSection {
+            key: SectionKey { cq: 0, cr: 0, sy: 0, lod: 0 },
+            origin: [0.0, 0.0, -8.0],
+            opaque: true,
+            cutout: false,
+            trans: true,
+        }];
+        let drawn = prepare_cpu(&sections, [0.0, 0.0, 0.0], vp, 384.0);
+        assert_eq!(drawn.len(), 2);
+        assert_eq!(drawn[0].pass, 0);
+        assert_eq!(drawn[1].pass, 2);
     }
 
     #[test]

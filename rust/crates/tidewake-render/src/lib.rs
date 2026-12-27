@@ -7,7 +7,7 @@ mod atmo;
 mod icons;
 mod packed;
 mod world;
-pub use world::{Atmosphere, RenderWorld, SectionKey};
+pub use world::{prepare_cpu, Atmosphere, PrepareSection, PreparedDraw, RenderWorld, SectionKey};
 
 /// Finite reversed-Z perspective for wgpu clip space `[0, 1]`.
 /// Near maps to `1.0`, far maps to `0.0`.

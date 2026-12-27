@@ -1931,6 +1931,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn probe_max_solid_island_y_seed_7_and_42() {
+        for seed in [7i64, 42] {
+            let g = Generator::new(seed, Settings::default());
+            let mut max_y = 0i32;
+            let mut solids_above_500 = 0usize;
+            for cq in -8..=8 {
+                for cr in -8..=8 {
+                    let chunk = generate(&g, cq, cr);
+                    for i in 0..CHUNK {
+                        for k in 0..CHUNK {
+                            for y in (0..LAYERS).rev() {
+                                if crate::materials::is_solid(chunk.get(i, y, k)) {
+                                    if y > max_y {
+                                        max_y = y;
+                                    }
+                                    if y >= 500 {
+                                        solids_above_500 += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("PROBE seed {seed}: max solid Y={max_y}, solids_above_500={solids_above_500}");
+        }
+    }
+
+    #[test]
     fn layers_and_sections_cover_704_without_u8_wrap() {
         assert_eq!(LAYERS, 704);
         assert_eq!(SECTION_COUNT, 44);

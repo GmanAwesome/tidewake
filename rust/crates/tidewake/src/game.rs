@@ -2600,6 +2600,74 @@ mod music_world {
     }
 
     #[test]
+    #[ignore]
+    fn perf_baseline() {
+        use std::time::Instant;
+        use tidewake_core::chunk::generate;
+        use tidewake_core::columns::Generator;
+        use tidewake_core::settings::Settings;
+
+        let g = Generator::new(7, Settings::default());
+        for radius in [1i32, 2, 3, 4] {
+            let mut game = crate::game::Game::boot();
+            game.chunks.clear();
+            game.beacons.clear();
+            for cq in -radius..=radius {
+                for cr in -radius..=radius {
+                    let chunk = generate(&g, cq, cr);
+                    game.chunks.insert(
+                        (cq, cr),
+                        crate::game::Slot {
+                            cpu: chunk,
+                            ready: None,
+                            lod: false,
+                            dirty: false,
+                            pending: Vec::new(),
+                            mesh_stamp: 1,
+                            snap_stamp: 0,
+                        },
+                    );
+                }
+            }
+            game.rebuild_beacons();
+            let n = 8usize;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                game.rebuild_beacons();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!(
+                "PERF rebuild_beacons: {} columns, {ms:.3} ms/call, {} beacons",
+                game.chunks.len(),
+                game.beacons.len()
+            );
+        }
+
+        let mut game = crate::game::Game::boot();
+        game.chunks.clear();
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                let chunk = generate(&g, cq, cr);
+                game.insert_ready((cq, cr), chunk);
+            }
+        }
+        let key = (0, 0);
+        let sys: Vec<i32> = game.chunks.get(&key).map(|s| s.cpu.solid_sections()).unwrap_or_default();
+        let take: Vec<i32> = sys.iter().copied().take(4).collect();
+        let _ = game.section_snaps(key, false, &take);
+        let n = 16usize;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            let _ = game.section_snaps(key, false, &take);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!(
+            "PERF remesh_snapshot: {} sections, {ms:.3} ms/batch (includes 700-layer sky-span walk)",
+            take.len()
+        );
+    }
+
+    #[test]
     fn settings_clamp_view_distance_up_to_45() {
         assert_eq!(tidewake_core::config::VIEW_DISTANCE_MAX, 45);
         let mut prefs = tidewake_ui::PlayPrefs::default();
