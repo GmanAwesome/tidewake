@@ -465,12 +465,10 @@ impl ApplicationHandler for App {
                 world.set_sky(sky);
                 world.set_clouds(clouds);
                 if let Some(game) = self.game.as_ref() {
-                    let (view, far) = if game.menu_world {
-                        (game.prefs.view_distance.min(6), game.prefs.far_distance.max(game.prefs.view_distance.min(6)).min(10))
-                    } else {
-                        (game.prefs.view_distance, game.prefs.far_distance)
-                    };
-                    world.set_fog_end(tidewake_core::stream::fog_end(view, far));
+                    world.set_fog_end(tidewake_core::stream::fog_end(
+                        game.prefs.view_distance,
+                        game.prefs.far_distance,
+                    ));
                     world.set_profile(game.show_debug);
                 }
                 for icon in &icons {
