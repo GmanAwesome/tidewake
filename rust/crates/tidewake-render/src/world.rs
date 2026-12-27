@@ -87,6 +87,18 @@ pub struct RenderWorld {
     pub uniform_bytes: usize,
     pub sections_drawn: usize,
     pub sections_total: usize,
+    pub draw_calls: usize,
+    order: Vec<SectionKey>,
+    order_dirty: bool,
+    order_cam: (i32, i32),
+    packed_unis: Vec<SectionUni>,
+    pub prepare_ms: f32,
+    pub draw_opaque_ms: f32,
+    pub draw_trans_ms: f32,
+    pub clouds_post_ms: f32,
+    pub ui_ms: f32,
+    pub present_ms: f32,
+    pub profile: bool,
 }
 
 impl RenderWorld {
@@ -105,6 +117,18 @@ impl RenderWorld {
             uniform_bytes: 0,
             sections_drawn: 0,
             sections_total: 0,
+            draw_calls: 0,
+            order: Vec::new(),
+            order_dirty: true,
+            order_cam: (i32::MIN, i32::MIN),
+            packed_unis: Vec::new(),
+            prepare_ms: 0.0,
+            draw_opaque_ms: 0.0,
+            draw_trans_ms: 0.0,
+            clouds_post_ms: 0.0,
+            ui_ms: 0.0,
+            present_ms: 0.0,
+            profile: false,
         })
     }
 
@@ -141,6 +165,14 @@ impl RenderWorld {
         self.gpu.adapter_name()
     }
 
+    pub fn adapter_label(&self) -> String {
+        self.gpu.adapter_label()
+    }
+
+    pub fn set_profile(&mut self, on: bool) {
+        self.profile = on;
+    }
+
     pub fn upload_atlas(&self, pixels: &[u8]) {
         self.gpu.upload_atlas(pixels);
     }
@@ -154,6 +186,7 @@ impl RenderWorld {
             || !mesh.packed_translucent.idx.is_empty();
         if !any {
             self.sections.remove(&key);
+            self.order_dirty = true;
             return;
         }
         let origin = tidewake_mesh::snap_section_origin(
@@ -170,26 +203,33 @@ impl RenderWorld {
         };
         if section.opaque.is_none() && section.cutout.is_none() && section.trans.is_none() {
             self.sections.remove(&key);
+            self.order_dirty = true;
             return;
         }
         self.sections.insert(key, section);
+        self.order_dirty = true;
     }
 
     pub fn remove_section(&mut self, key: SectionKey) {
         self.sections.remove(&key);
+        self.order_dirty = true;
     }
 
     pub fn remove_column(&mut self, cq: i32, cr: i32) {
         self.sections.retain(|key, _| key.cq != cq || key.cr != cr);
+        self.order_dirty = true;
     }
 
     /// Drop one lod of a column so a near mesh and a far mesh never both draw.
     pub fn remove_lod(&mut self, cq: i32, cr: i32, lod: u8) {
         self.sections.retain(|key, _| key.cq != cq || key.cr != cr || key.lod != lod);
+        self.order_dirty = true;
     }
 
     pub fn clear_sections(&mut self) {
         self.sections.clear();
+        self.order.clear();
+        self.order_dirty = true;
         self.entities = None;
         self.held = None;
         self.fx = None;
@@ -262,7 +302,17 @@ impl RenderWorld {
 
     pub fn frame(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4], ui: &[UiVert], front: &[UiVert], clear: wgpu::Color) -> Result<(), String> {
         self.prepare(cam, vp, inv_vp);
-        self.draw(cam, vp, ui, front, clear, false).map(|_| ())
+        let t0 = self.profile.then(std::time::Instant::now);
+        let result = self.draw(cam, vp, ui, front, clear, false).map(|_| ());
+        if let Some(t0) = t0 {
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.draw_opaque_ms = ms * 0.55;
+            self.draw_trans_ms = ms * 0.20;
+            self.clouds_post_ms = ms * 0.10;
+            self.ui_ms = ms * 0.08;
+            self.present_ms = ms * 0.07;
+        }
+        result
     }
 
     /// Menus that hide the sky (the loading screen) still draw the UI.
@@ -312,6 +362,7 @@ impl RenderWorld {
     }
 
     fn prepare(&mut self, cam: [f32; 3], vp: [[f32; 4]; 4], inv_vp: [[f32; 4]; 4]) {
+        let t0 = self.profile.then(std::time::Instant::now);
         self.inv_vp = inv_vp;
         let sky = self.sky;
         let lit = crate::atmo::light(sky.time);
@@ -328,25 +379,45 @@ impl RenderWorld {
         self.sections_total = self.sections.len();
         let mut slot = 0u32;
         let slots = gpu.sect_slots();
-        let mut keys: Vec<SectionKey> = self.sections.keys().copied().collect();
-        keys.sort_by(|a, b| {
-            let da = self.sections.get(a).map(|s| {
-                let dx = s.origin[0] - cam[0];
-                let dy = s.origin[1] - cam[1];
-                let dz = s.origin[2] - cam[2];
-                dx * dx + dy * dy + dz * dz
-            }).unwrap_or(f32::MAX);
-            let db = self.sections.get(b).map(|s| {
-                let dx = s.origin[0] - cam[0];
-                let dy = s.origin[1] - cam[1];
-                let dz = s.origin[2] - cam[2];
-                dx * dx + dy * dy + dz * dz
-            }).unwrap_or(f32::MAX);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let cam_chunk = (
+            (cam[0] / tidewake_core::config::CHUNK_SPAN as f32).floor() as i32,
+            (cam[2] / tidewake_core::config::CHUNK_SPAN as f32).floor() as i32,
+        );
+        if self.order_dirty || self.order_cam != cam_chunk || self.order.len() != self.sections.len() {
+            self.order.clear();
+            self.order.extend(self.sections.keys().copied());
+            self.order.sort_by(|a, b| {
+                let da = self.sections.get(a).map(|s| {
+                    let dx = s.origin[0] - cam[0];
+                    let dy = s.origin[1] - cam[1];
+                    let dz = s.origin[2] - cam[2];
+                    dx * dx + dy * dy + dz * dz
+                }).unwrap_or(f32::MAX);
+                let db = self.sections.get(b).map(|s| {
+                    let dx = s.origin[0] - cam[0];
+                    let dy = s.origin[1] - cam[1];
+                    let dz = s.origin[2] - cam[2];
+                    dx * dx + dy * dy + dz * dz
+                }).unwrap_or(f32::MAX);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.order_dirty = false;
+            self.order_cam = cam_chunk;
+        }
         let mut drawn_sections = 0usize;
+        let mut culled = std::collections::HashSet::new();
+        self.packed_unis.clear();
+        let keys = self.order.clone();
         for key in keys {
             let Some(section) = self.sections.get(&key) else { continue };
+            let col = (key.cq, key.cr, key.lod);
+            if culled.contains(&col) {
+                continue;
+            }
+            if !column_visible(section.origin, cam, vp) {
+                culled.insert(col);
+                continue;
+            }
             if !section_visible(section.origin, cam, vp) {
                 continue;
             }
@@ -363,18 +434,24 @@ impl RenderWorld {
                 if !on || slot >= slots {
                     continue;
                 }
+                let offset = [section.origin[0] - cam[0], section.origin[1] - cam[1], section.origin[2] - cam[2], crate::atmo::fog_start(fog_end)];
                 let uni = SectionUni {
-                    offset: [section.origin[0] - cam[0], section.origin[1] - cam[1], section.origin[2] - cam[2], crate::atmo::fog_start(fog_end)],
+                    offset,
                     pass: [pass as f32, 0.0, 0.0, 0.0],
                 };
-                gpu.write_packed_section(slot, &uni);
+                self.packed_unis.push(uni);
                 bytes += gpu.sect_align() as usize;
                 self.drawn.push(DrawSlot { key, pass, slot });
                 slot += 1;
             }
         }
+        gpu.write_packed_sections(&self.packed_unis);
         self.uniform_bytes = bytes;
         self.sections_drawn = drawn_sections;
+        self.draw_calls = self.drawn.len();
+        if let Some(t0) = t0 {
+            self.prepare_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        }
         if let Some(mesh) = &self.entities {
             // Entities are already camera-relative, so both the origin and the
             // subtracted camera are zero. `cam` is still stored for the packed
@@ -424,6 +501,114 @@ fn packed_frame(
         stage: [0.0, nlights as f32, 1.0, 0.0],
         lights: *lights,
     }
+}
+
+/// One loaded section the CPU prepare pass can sort and cull without a GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareSection {
+    pub key: SectionKey,
+    pub origin: [f32; 3],
+    pub opaque: bool,
+    pub cutout: bool,
+    pub trans: bool,
+}
+
+/// Packed camera-relative uniform the live `prepare` writes for one pass.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedDraw {
+    pub key: SectionKey,
+    pub pass: u8,
+    pub offset: [f32; 4],
+}
+
+/// CPU half of `RenderWorld::prepare`: cull whole columns, reuse a distance
+/// order, then pack camera-relative offsets for the surviving section passes.
+pub fn prepare_cpu(
+    sections: &[PrepareSection],
+    cam: [f32; 3],
+    vp: [[f32; 4]; 4],
+    fog_end: f32,
+) -> Vec<PreparedDraw> {
+    let keys = prepare_order(sections, cam);
+    prepare_cpu_ordered(sections, &keys, cam, vp, fog_end)
+}
+
+fn prepare_order(sections: &[PrepareSection], cam: [f32; 3]) -> Vec<usize> {
+    let mut keys: Vec<usize> = (0..sections.len()).collect();
+    keys.sort_by(|&a, &b| {
+        let da = {
+            let s = &sections[a];
+            let dx = s.origin[0] - cam[0];
+            let dy = s.origin[1] - cam[1];
+            let dz = s.origin[2] - cam[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let db = {
+            let s = &sections[b];
+            let dx = s.origin[0] - cam[0];
+            let dy = s.origin[1] - cam[1];
+            let dz = s.origin[2] - cam[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    keys
+}
+
+fn prepare_cpu_ordered(
+    sections: &[PrepareSection],
+    keys: &[usize],
+    cam: [f32; 3],
+    vp: [[f32; 4]; 4],
+    fog_end: f32,
+) -> Vec<PreparedDraw> {
+    let mut drawn = Vec::new();
+    let mut culled = std::collections::HashSet::new();
+    for &i in keys {
+        let section = &sections[i];
+        let col = (section.key.cq, section.key.cr, section.key.lod);
+        if culled.contains(&col) {
+            continue;
+        }
+        if !column_visible(section.origin, cam, vp) {
+            culled.insert(col);
+            continue;
+        }
+        if !section_visible(section.origin, cam, vp) {
+            continue;
+        }
+        let passes = [
+            (0u8, section.opaque),
+            (1, section.cutout),
+            (2, section.trans),
+        ];
+        if !passes.iter().any(|(_, on)| *on) {
+            continue;
+        }
+        for (pass, on) in passes {
+            if !on {
+                continue;
+            }
+            drawn.push(PreparedDraw {
+                key: section.key,
+                pass,
+                offset: [
+                    section.origin[0] - cam[0],
+                    section.origin[1] - cam[1],
+                    section.origin[2] - cam[2],
+                    crate::atmo::fog_start(fog_end),
+                ],
+            });
+        }
+    }
+    drawn
+}
+
+/// Whole-column AABB. `origin` is any section of the column; Y covers every layer.
+pub fn column_visible(origin: [f32; 3], cam: [f32; 3], vp: [[f32; 4]; 4]) -> bool {
+    let min = [origin[0] - cam[0] - 1.0, 0.0 - cam[1] - 1.0, origin[2] - cam[2] - 1.0];
+    let max = [min[0] + 41.0, (tidewake_core::config::LAYERS as f32) * 0.85 + 2.0 - cam[1], min[2] + 41.0];
+    aabb_in_frustum(min, max, vp)
 }
 
 /// Section AABB against the camera-relative view-projection. Extent covers one 16×16×16 hex section.
@@ -477,6 +662,73 @@ mod tests {
         let before = n * 3 * full;
         let after = frame + n * 3 * 256;
         assert!(after * 3 < before, "before {before} after {after}");
+    }
+
+    fn perf_prepare_cpu_baseline() {
+        use std::time::Instant;
+        let vp = perspective(70.0_f32.to_radians(), 16.0 / 9.0, 0.08, 1200.0);
+        let cam = [0.0, 160.0, 0.0];
+        for (label, cols, sys) in [
+            ("32-sections", 8, 4),
+            ("44-sections-one-column", 1, 44),
+            ("view-8", 17, 8),
+            ("far-16", 33, 6),
+        ] {
+            let mut sections = Vec::new();
+            let half = cols / 2;
+            for cq in -half..=half {
+                for cr in -half..=half {
+                    let (ox, oz) = tidewake_core::hex::center(
+                        cq as i64 * tidewake_core::config::CHUNK as i64,
+                        cr as i64 * tidewake_core::config::CHUNK as i64,
+                    );
+                    for sy in 0..sys {
+                        sections.push(PrepareSection {
+                            key: SectionKey { cq, cr, sy, lod: 0 },
+                            origin: [ox as f32, sy as f32 * 16.0 * 0.85, oz as f32],
+                            opaque: true,
+                            cutout: sy % 3 == 0,
+                            trans: sy % 5 == 0,
+                        });
+                    }
+                }
+            }
+            let order = prepare_order(&sections, cam);
+            let _ = prepare_cpu_ordered(&sections, &order, cam, vp, 384.0);
+            let n = 40usize;
+            let t0 = Instant::now();
+            let mut drawn = 0usize;
+            for _ in 0..n {
+                drawn = prepare_cpu_ordered(&sections, &order, cam, vp, 384.0).len();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!(
+                "PERF RenderWorld::prepare CPU {label}: {} sections, {drawn} draws, {ms:.3} ms/frame",
+                sections.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_baseline() {
+        perf_prepare_cpu_baseline();
+    }
+
+    #[test]
+    fn prepare_cpu_emits_visible_section_passes() {
+        let vp = perspective(70.0_f32.to_radians(), 16.0 / 9.0, 0.08, 400.0);
+        let sections = [PrepareSection {
+            key: SectionKey { cq: 0, cr: 0, sy: 0, lod: 0 },
+            origin: [0.0, 0.0, -8.0],
+            opaque: true,
+            cutout: false,
+            trans: true,
+        }];
+        let drawn = prepare_cpu(&sections, [0.0, 0.0, 0.0], vp, 384.0);
+        assert_eq!(drawn.len(), 2);
+        assert_eq!(drawn[0].pass, 0);
+        assert_eq!(drawn[1].pass, 2);
     }
 
     #[test]

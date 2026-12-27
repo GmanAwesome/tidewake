@@ -58,8 +58,9 @@ pub const REACH: f64 = 8.0;
 pub const VERSION: &str = "2.1";
 
 pub const TOP_MIN: i32 = CLOUD_SEA + 12;
-/// Classic v6 column ceiling. Kept at the 1.4.6 value so recorded Python
-/// samples still match; mid-sky and high-sky islands are stamped afterwards.
-pub const TOP_MAX_V6: i32 = 482;
-/// Classic sky-tier altitude ceiling. Mid-sky and high-sky strata use `HIGH_SKY_HI`.
-pub const ALT_HI: f64 = 470.0;
+/// v6 column ceiling. Classic Python samples stay below this; skerries and
+/// high columns may continue up through the 704-layer sky.
+pub const TOP_MAX_V6: i32 = 698;
+/// Sky-tier altitude ceiling. Islands keep the same stacked look and continue
+/// through the high sky instead of stopping near layer 470.
+pub const ALT_HI: f64 = 690.0;

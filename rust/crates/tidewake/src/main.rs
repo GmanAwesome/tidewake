@@ -5,6 +5,14 @@
 
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+/// Ask Windows Optimus / PowerXpress laptops to run Tidewake on the discrete GPU.
+#[cfg(target_os = "windows")]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(target_os = "windows")]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod audio;
 mod figure;
 mod game;
@@ -67,8 +75,13 @@ impl ApplicationHandler for App {
         };
         match RenderWorld::new(Arc::clone(&window)) {
             Ok(gpu) => {
-                log::info!("Tidewake {VERSION} ({})", gpu.adapter_name());
-                self.game = Some(Game::boot());
+                let label = gpu.adapter_label();
+                log::info!("Tidewake {VERSION} ({label})");
+                println!("Tidewake {VERSION} GPU {label}");
+                let mut game = Game::boot();
+                game.gpu_label = label.clone();
+                game.profile.gpu = label;
+                self.game = Some(game);
                 self.gpu = Some(gpu);
                 self.window = Some(window);
             }
@@ -224,7 +237,7 @@ impl ApplicationHandler for App {
                         }
                         KeyCode::F1 if down && game.screen == Screen::Play => game.hide_hud = !game.hide_hud,
                         KeyCode::F2 if down => self.want_shot = true,
-                        KeyCode::F3 if down && game.screen == Screen::Play => game.show_debug = !game.show_debug,
+                        KeyCode::F3 if down => game.show_debug = !game.show_debug,
                         KeyCode::F4 if down && matches!(game.screen, Screen::Play | Screen::Admin) => {
                             game.set_dev(!game.dev);
                         }
@@ -452,10 +465,13 @@ impl ApplicationHandler for App {
                 world.set_sky(sky);
                 world.set_clouds(clouds);
                 if let Some(game) = self.game.as_ref() {
-                    world.set_fog_end(tidewake_core::stream::fog_end(
-                        game.prefs.view_distance,
-                        game.prefs.far_distance,
-                    ));
+                    let (view, far) = if game.menu_world {
+                        (game.prefs.view_distance.min(6), game.prefs.far_distance.max(game.prefs.view_distance.min(6)).min(10))
+                    } else {
+                        (game.prefs.view_distance, game.prefs.far_distance)
+                    };
+                    world.set_fog_end(tidewake_core::stream::fog_end(view, far));
+                    world.set_profile(game.show_debug);
                 }
                 for icon in &icons {
                     world.draw_icon(icon.id, icon.x * icon_scale, icon.y * icon_scale, icon.w * icon_scale, icon.h * icon_scale);
@@ -520,6 +536,24 @@ impl ApplicationHandler for App {
                     log::error!("render failed: {err}");
                     event_loop.exit();
                     return;
+                }
+                if let (Some(game), Some(world)) = (self.game.as_mut(), self.gpu.as_ref()) {
+                    if game.show_debug {
+                        let mut sample = game.profile.clone();
+                        sample.gpu = game.gpu_label.clone();
+                        sample.fps = game.shown_fps;
+                        sample.frame_ms = self.last_draw.elapsed().as_secs_f32() * 1000.0;
+                        sample.columns = game.chunks.len() as u32;
+                        sample.sections = world.sections_drawn as u32;
+                        sample.draws = world.draw_calls as u32;
+                        sample.render_prepare = world.prepare_ms;
+                        sample.draw_opaque = world.draw_opaque_ms;
+                        sample.draw_trans = world.draw_trans_ms;
+                        sample.clouds_post = world.clouds_post_ms;
+                        sample.ui = world.ui_ms;
+                        sample.present = world.present_ms;
+                        game.profile.record(&sample);
+                    }
                 }
                 let fullscreen = self.game.as_ref().is_some_and(|g| g.prefs.fullscreen);
                 let now_full = window.fullscreen().is_some();

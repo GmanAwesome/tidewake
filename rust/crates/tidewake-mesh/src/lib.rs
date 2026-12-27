@@ -470,6 +470,8 @@ pub fn stamp_sky_span(snap: &mut tidewake_core::stream::PaddedSnapshot, sample: 
     pack::fill_sky_span(snap, sample);
 }
 
+pub use pack::{fill_sky_span_cached, SkyBits};
+
 pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) -> MeshData {
     let mut data = pack::build(snap, lod);
     let any = !data.packed_opaque.idx.is_empty()

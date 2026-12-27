@@ -229,6 +229,13 @@ pub struct UiModel {
     pub hotbar_label: f32,
     /// 0..1 cloud-surge veil after a void fall. Clamped before drawing.
     pub void_rescue_veil: f32,
+    /// F3 profiler. Empty when the overlay is hidden.
+    pub gpu_label: String,
+    pub frame_ms: f32,
+    pub loaded_columns: u32,
+    pub visible_sections: u32,
+    pub draw_calls: u32,
+    pub phase_ms: [f32; 9],
 }
 
 /// Player preferences, matching the 1.4.6 settings screen. World-shape sliders stay on `Settings`.
@@ -793,9 +800,6 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                         ui.text(1, &model.toast_sub, fw * 0.5, ty + 40.0, 12.0, [0.50, 0.47, 0.60, a], true);
                     }
                 }
-                if model.show_debug {
-                    draw_debug(ui, model);
-                }
                 if !model.look_hint.is_empty() {
                     ui.text(2, &model.look_hint, fw * 0.5, fh * 0.5 - 64.0, 13.0, [1.0, 0.92, 0.8, 1.0], true);
                 }
@@ -814,6 +818,9 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
                 ui.text(1, &format!("/{cmd}"), 32.0, fh - 80.0, 16.0, ink, false);
             }
         }
+    }
+    if model.show_debug {
+        draw_debug(ui, model);
     }
 }
 
@@ -1549,11 +1556,22 @@ fn draw_dev_overlay(ui: &mut Writer, model: &UiModel, fw: f32, by: f32) {
 
 fn draw_debug(ui: &mut Writer, model: &UiModel) {
     let [x, y, z] = model.eye;
+    let gpu = if model.gpu_label.is_empty() { "GPU pending" } else { model.gpu_label.as_str() };
     let lines = [
-        format!("{}   {:.0} fps", model.version, model.shown_fps),
+        format!("{}   {:.0} fps   {:.2} ms", model.version, model.shown_fps, model.frame_ms),
+        gpu.to_string(),
         format!("position  x {x:.2}   y {y:.2}   z {z:.2}"),
         format!("cell  q {}  r {}  layer {}   chunk {} {}", model.cell[0], model.cell[1], model.cell[2], model.chunk[0], model.chunk[1]),
         format!("realm  {}   fly {:.0}{}", model.biome, model.fly_speed, if model.dev { "   DEV" } else { "" }),
+        format!("columns {}   sections {}   draws {}", model.loaded_columns, model.visible_sections, model.draw_calls),
+        format!(
+            "drain {:.2}  beacons {:.2}  remesh {:.2}  prepare {:.2}",
+            model.phase_ms[0], model.phase_ms[1], model.phase_ms[2], model.phase_ms[3]
+        ),
+        format!(
+            "opaque {:.2}  trans {:.2}  clouds {:.2}  ui {:.2}  present {:.2}",
+            model.phase_ms[4], model.phase_ms[5], model.phase_ms[6], model.phase_ms[7], model.phase_ms[8]
+        ),
     ];
     let mut top = 72.0;
     for ln in &lines {
@@ -1937,6 +1955,12 @@ mod tests {
             mine_prog: 0.0,
             hotbar_label: 0.0,
             void_rescue_veil: 0.0,
+            gpu_label: String::new(),
+            frame_ms: 0.0,
+            loaded_columns: 0,
+            visible_sections: 0,
+            draw_calls: 0,
+            phase_ms: [0.0; 9],
         }
     }
 

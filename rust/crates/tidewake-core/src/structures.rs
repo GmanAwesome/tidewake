@@ -130,7 +130,7 @@ fn grand_site(gen: &Generator, rq: i32, rr: i32) -> Option<Site> {
             if blocked {
                 continue;
             }
-            let y = (ref_top + rng.randint(18, 70)).clamp(crate::config::CLOUD_SEA + 60, crate::config::CLASSIC_LAYERS - 90);
+            let y = (ref_top + rng.randint(18, 70)).clamp(crate::config::CLOUD_SEA + 60, crate::config::HIGH_SKY_HI - 16);
             return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: true, seed });
         }
         return None;
@@ -168,10 +168,10 @@ fn grand_site(gen: &Generator, rq: i32, rr: i32) -> Option<Site> {
             continue;
         }
         let y = median_i32(&tops);
-        if kind.name == "megaspire" && y > crate::config::CLASSIC_LAYERS - 150 {
+        if kind.name == "megaspire" && y > crate::config::HIGH_SKY_HI - 150 {
             continue;
         }
-        if kind.name == "world_tree" && y > crate::config::CLASSIC_LAYERS - 140 {
+        if kind.name == "world_tree" && y > crate::config::HIGH_SKY_HI - 140 {
             continue;
         }
         return Some(Site { kind: kind.name, q, r, y, footprint: kind.footprint, sky: false, seed });
@@ -511,7 +511,7 @@ mod tests {
         let want = [
             (-1, 0, Some(("watchtower", -197i64, 60i64, 384i32, 93454979795313u64))),
             (-1, 2, Some(("hot_air_balloon", -146, 512, 120, 157560964299357))),
-            (0, 0, Some(("floating_fortress", 169, 45, 410, 233790472110676))),
+            (0, 0, Some(("floating_fortress", 169, 45, 484, 233790472110676))),
             (0, 2, Some(("colossus", 29, 556, 351, 97673031731446))),
             (1, 2, Some(("hot_air_balloon", 290, 567, 236, 17350678070007))),
             (2, -1, Some(("sky_city", 566, -58, 266, 179419818816197))),

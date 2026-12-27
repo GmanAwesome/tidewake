@@ -7,7 +7,7 @@ mod atmo;
 mod icons;
 mod packed;
 mod world;
-pub use world::{Atmosphere, RenderWorld, SectionKey};
+pub use world::{prepare_cpu, Atmosphere, PrepareSection, PreparedDraw, RenderWorld, SectionKey};
 
 /// Finite reversed-Z perspective for wgpu clip space `[0, 1]`.
 /// Near maps to `1.0`, far maps to `0.0`.
@@ -171,6 +171,7 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     adapter_name: String,
+    adapter_backend: String,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     depth: wgpu::TextureView,
@@ -223,7 +224,11 @@ impl Gpu {
             force_fallback_adapter: false,
         }))
         .ok_or_else(|| "no graphics adapter".to_string())?;
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let adapter_name = info.name;
+        let adapter_backend = format!("{:?}", info.backend);
+        println!("Tidewake GPU adapter: {adapter_name} ({adapter_backend})");
+        log::info!("Tidewake GPU adapter: {adapter_name} ({adapter_backend})");
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("tidewake"),
@@ -399,6 +404,7 @@ impl Gpu {
             queue,
             config,
             adapter_name,
+            adapter_backend,
             pipeline,
             layout,
             depth,
@@ -510,6 +516,14 @@ impl Gpu {
         &self.adapter_name
     }
 
+    pub fn adapter_backend(&self) -> &str {
+        &self.adapter_backend
+    }
+
+    pub fn adapter_label(&self) -> String {
+        format!("{} ({})", self.adapter_name, self.adapter_backend)
+    }
+
     pub fn aspect(&self) -> f32 {
         self.config.width as f32 / self.config.height.max(1) as f32
     }
@@ -584,6 +598,21 @@ impl Gpu {
     pub fn write_packed_section(&self, slot: u32, uni: &SectionUni) {
         let offset = slot as u64 * self.sect_align as u64;
         self.queue.write_buffer(&self.pack_sect, offset, bytemuck::bytes_of(uni));
+    }
+
+    /// One upload for every packed section slot written this frame.
+    pub fn write_packed_sections(&self, unis: &[SectionUni]) {
+        if unis.is_empty() {
+            return;
+        }
+        let align = self.sect_align as usize;
+        let mut bytes = vec![0u8; unis.len() * align];
+        for (i, uni) in unis.iter().enumerate() {
+            let src = bytemuck::bytes_of(uni);
+            let at = i * align;
+            bytes[at..at + src.len()].copy_from_slice(src);
+        }
+        self.queue.write_buffer(&self.pack_sect, 0, &bytes);
     }
 
     pub fn sect_align(&self) -> u32 {
