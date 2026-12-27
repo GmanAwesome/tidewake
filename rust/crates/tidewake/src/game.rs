@@ -1015,14 +1015,8 @@ impl Game {
     }
 
     fn stream_radii(&self) -> (i32, i32) {
-        if self.menu_world {
-            let view = self.prefs.view_distance.min(6).max(VIEW_DISTANCE_MIN);
-            let far = self.prefs.far_distance.max(view).min(10);
-            (view, far)
-        } else {
-            let view = self.prefs.view_distance;
-            (view, self.prefs.far_distance.max(view))
-        }
+        let view = self.prefs.view_distance;
+        (view, self.prefs.far_distance.max(view))
     }
 
     fn profile_clock(&self) -> Option<Instant> {
