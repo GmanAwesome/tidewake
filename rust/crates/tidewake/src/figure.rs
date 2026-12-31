@@ -20,6 +20,7 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         creature_pose(kind, pose)
     };
     apply_body_tells(kind, pose, &mut mesh);
+    apply_head_look(kind, pose.head_yaw_offset, &mut mesh);
     let s: f32 = match kind {
         "brute" => 1.7,
         "skywhale" => 3.4,
@@ -36,6 +37,38 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         }
     }
     mesh
+}
+
+/// Rotate only head/neck vertices so a glance never yaws the whole body.
+fn apply_head_look(kind: &str, head_yaw: f32, mesh: &mut CpuMesh) {
+    if head_yaw.abs() < 1e-4 {
+        return;
+    }
+    let (y0, z_cut) = match kind {
+        "woolhop" => (0.52, -0.18),
+        "pebblebeak" => (0.46, -0.08),
+        "mossback" | "mossturtle" => (0.14, -0.38),
+        "gloomling" | "brute" => (0.50, -0.08),
+        "skywhale" => (0.28, -1.05),
+        "fairy" => (0.08, 0.04),
+        "skyjelly" => (0.48, 0.20),
+        "cloudray" => (0.10, -0.48),
+        "crystalbeetle" => (0.12, -0.08),
+        "islekit" => (0.20, -0.10),
+        "guide" => (1.02, 0.22),
+        _ => (0.50, -0.10),
+    };
+    let (s, c) = (head_yaw.sin(), head_yaw.cos());
+    for v in &mut mesh.verts {
+        if v.pos[1] >= y0 && v.pos[2] <= z_cut {
+            let (x, z) = (v.pos[0], v.pos[2]);
+            v.pos[0] = x * c - z * s;
+            v.pos[2] = x * s + z * c;
+            let (nx, nz) = (v.nrm[0], v.nrm[2]);
+            v.nrm[0] = nx * c - nz * s;
+            v.nrm[2] = nx * s + nz * c;
+        }
+    }
 }
 
 fn apply_body_tells(kind: &str, pose: &MobPose, mesh: &mut CpuMesh) {
@@ -347,11 +380,12 @@ pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh
     place_posed(mesh, yaw, 0.0, 0.0, feet, cam)
 }
 
-/// Yaw, then bank-roll around the facing axis, then a small head-look yaw.
+/// Yaw, then bank-roll around the facing axis. Head look is applied on the mesh, not here.
 pub fn place_posed(mesh: &CpuMesh, yaw: f32, bank_roll: f32, head_yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
+    let _ = head_yaw;
     // yaw 0 looks along -z, which is the face. Matches Python `models.rot_matrix`
     // (yaw about Y with the sign flipped so positive yaw turns toward +x).
-    let ang = yaw + head_yaw * 0.35;
+    let ang = yaw;
     let (s, c) = (ang.sin(), ang.cos());
     let (rs, rc) = (bank_roll.sin(), bank_roll.cos());
     let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
