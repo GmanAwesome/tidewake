@@ -10,6 +10,8 @@ use crate::materials::{self, id};
 use crate::mobs::Mob;
 use crate::player::Cells;
 
+pub mod control;
+
 /// Held duskberries. Matches `craft::BERRIES`.
 pub const ITEM_BERRIES: u16 = 266;
 /// Held skywheat grain. Matches `craft::WHEAT`.
@@ -124,7 +126,7 @@ pub struct AiParams {
 const fn params(species: Species) -> AiParams {
     match species {
         Species::Woolhop => AiParams {
-            cruise_speed: 1.6, flee_speed: 3.4, turn_rate: 6.0, hop_vy: 5.6,
+            cruise_speed: 1.6, flee_speed: 3.4, turn_rate: 6.0, hop_vy: 3.5,
             cliff_probe: 1.8, cliff_drop: 2.2, shy: 5.0, notice: 10.0,
         },
         Species::Pebblebeak => AiParams {
@@ -327,6 +329,10 @@ pub fn think<W: Cells + ?Sized>(
         Species::Guide => guide(mob, dt, sense),
     };
 
+    if mob.species.ground() && !drive.freeze {
+        let cruise = drive.speed.max(mob.species.params().cruise_speed * 0.4);
+        control::apply_controls(world, mob, &mut drive, cruise);
+    }
     if mob.species.ground() && !drive.freeze && mob.on_ground {
         apply_ground_safeguards(mob, dt, world, &mut drive);
     }
@@ -346,6 +352,17 @@ fn decay_tells(mob: &mut Mob, dt: f32) {
     mob.cliff_hold = (mob.cliff_hold - dt).max(0.0);
     mob.interest_hold = (mob.interest_hold - dt).max(0.0);
     mob.flock_hold = (mob.flock_hold - dt).max(0.0);
+    mob.jump_cd = (mob.jump_cd - dt).max(0.0);
+    mob.hop_cd = (mob.hop_cd - dt).max(0.0);
+}
+
+fn set_dest(mob: &mut Mob, x: f64, z: f64) {
+    mob.dest = Some((x, z));
+}
+
+fn dest_along(mob: &Mob, yaw: f32, dist: f64) -> (f64, f64) {
+    let (fx, fz) = facing(yaw);
+    (mob.x + fx * dist, mob.z + fz * dist)
 }
 
 fn face(mob: &mut Mob, yaw: f32) {
@@ -381,34 +398,42 @@ fn woolhop<W: Cells + ?Sized>(
             enter(mob, BehaviorState::Flee, 1.4 + rand01(mob.id, mob.tick, 1) * 0.8);
             roll_on_enter(mob, 2);
             mob.panic = mob.panic.max(1.2);
+            mob.startle_hopped = false;
         }
     }
 
     if mob.behavior_state == BehaviorState::Flee {
         let away = yaw_toward(sense.px, sense.pz, mob.x, mob.z)
             + (mob.ai_roll - 0.5) * 0.7;
-        if mob.on_ground && mob.state_timer > 0.0 {
-            return hop_drive(mob, away, p.flee_speed);
-        }
+        let (dx, dz) = dest_along(mob, away, 6.0);
+        set_dest(mob, dx, dz);
         if mob.state_timer <= 0.0 {
-            enter(mob, BehaviorState::Graze, 0.8);
+            enter(mob, BehaviorState::Graze, 1.2);
+            mob.startle_hopped = false;
         }
-        return hop_drive(mob, away, p.flee_speed);
+        let mut drive = Drive::ground(away, p.flee_speed);
+        if !mob.startle_hopped && mob.on_ground {
+            drive.vertical = Vertical::Launch(p.hop_vy);
+            mob.startle_hopped = true;
+            mob.hop_cd = 5.0;
+        }
+        return drive;
     }
 
     if sense.holds_treat() && dist < 9.0 {
         let toward = yaw_toward(mob.x, mob.z, sense.px, sense.pz);
         if dist > 1.6 {
-            if mob.behavior_state != BehaviorState::Hop {
-                enter(mob, BehaviorState::Hop, 0.55);
-            }
-            return hop_drive(mob, toward, p.cruise_speed * 1.15);
+            enter(mob, BehaviorState::Cruise, 0.6);
+            set_dest(mob, sense.px, sense.pz);
+            return Drive::ground(toward, p.cruise_speed * 1.15);
         }
+        mob.dest = None;
         enter(mob, BehaviorState::Graze, 0.7);
         return Drive::ground(toward, 0.0).with_look(toward);
     }
 
-    if let Some((cx, cz, n)) = herd_centroid(mob, herd, Species::Woolhop, 11.0) {
+    let herd_near = herd_centroid(mob, herd, Species::Woolhop, 11.0);
+    if let Some((cx, cz, n)) = herd_near {
         if n >= 1 {
             if mob.flock_hold <= 0.0 {
                 mob.flock_x = cx;
@@ -416,47 +441,68 @@ fn woolhop<W: Cells + ?Sized>(
                 mob.flock_hold = 0.85;
             }
             let spread = (mob.x - mob.flock_x).hypot(mob.z - mob.flock_z);
-            if spread > 4.5 && mob.behavior_state != BehaviorState::Hop {
-                enter(mob, BehaviorState::Flock, 0.9);
+            if spread > 4.5 && mob.behavior_state != BehaviorState::Flock {
+                enter(mob, BehaviorState::Flock, 1.4);
             }
             if spread < 3.2 && mob.behavior_state == BehaviorState::Flock {
-                enter(mob, BehaviorState::Hop, 0.5);
+                enter(mob, BehaviorState::Graze, 1.6);
+                mob.dest = None;
             }
             if mob.behavior_state == BehaviorState::Flock {
-                let toward = yaw_toward(mob.x, mob.z, mob.flock_x, mob.flock_z);
+                set_dest(mob, mob.flock_x, mob.flock_z);
                 if mob.state_timer <= 0.0 {
-                    enter(mob, BehaviorState::Hop, 0.5);
+                    enter(mob, BehaviorState::Cruise, 1.2);
                 }
-                return hop_drive(mob, toward, p.cruise_speed);
+                return Drive::ground(yaw_toward(mob.x, mob.z, mob.flock_x, mob.flock_z), p.cruise_speed);
             }
         }
     }
 
+    let happy = sense.dusk < 0.35
+        && on_graze(world, mob)
+        && herd_near.map(|(_, _, n)| n >= 1).unwrap_or(false)
+        && mob.hop_cd <= 0.0
+        && mob.on_ground
+        && matches!(mob.behavior_state, BehaviorState::Graze | BehaviorState::Idle);
+
     match mob.behavior_state {
-        BehaviorState::Hop => {
-            if mob.on_ground && mob.vy.abs() < 0.2 && mob.state_timer < 0.35 {
+        BehaviorState::Cruise | BehaviorState::Hop => {
+            if mob.dest.is_none() || control::arrived(mob, mob.dest.unwrap()) || mob.state_timer <= 0.0 {
                 let graze = on_graze(world, mob) && rand01(mob.id, mob.tick, 3) < 0.55;
                 if graze {
-                    enter(mob, BehaviorState::Graze, 0.9 + rand01(mob.id, mob.tick, 4) * 1.1);
+                    enter(mob, BehaviorState::Graze, 1.4 + rand01(mob.id, mob.tick, 4) * 1.6);
                 } else {
-                    enter(mob, BehaviorState::Idle, 0.12 + rand01(mob.id, mob.tick, 5) * 0.18);
+                    enter(mob, BehaviorState::Idle, 0.8 + rand01(mob.id, mob.tick, 5) * 1.4);
                 }
+                mob.dest = None;
+                Drive::ground(mob.desired_yaw, 0.0)
+            } else {
+                Drive::ground(mob.desired_yaw, p.cruise_speed)
             }
-            hop_drive(mob, mob.desired_yaw, p.cruise_speed)
         }
         BehaviorState::Graze | BehaviorState::Idle => {
+            if happy {
+                mob.hop_cd = 5.0 + rand01(mob.id, mob.tick, 42) * 3.0;
+                let mut drive = Drive::ground(mob.desired_yaw, 0.0);
+                drive.vertical = Vertical::Launch(p.hop_vy);
+                return drive;
+            }
             if mob.state_timer <= 0.0 {
                 let turn = (rand01(mob.id, mob.tick, 6) - 0.5) * 1.8;
                 face(mob, mob.desired_yaw + turn);
                 tether_yaw(mob);
-                enter(mob, BehaviorState::Hop, 0.55);
+                enter(mob, BehaviorState::Cruise, 1.6 + rand01(mob.id, mob.tick, 43) * 1.8);
+                let (dx, dz) = dest_along(mob, mob.desired_yaw, 2.4 + rand01(mob.id, mob.tick, 44) as f64 * 2.2);
+                set_dest(mob, dx, dz);
             }
             let _ = dt;
             Drive::ground(mob.desired_yaw, 0.0)
         }
         _ => {
-            enter(mob, BehaviorState::Hop, 0.55);
-            hop_drive(mob, mob.desired_yaw, p.cruise_speed)
+            enter(mob, BehaviorState::Cruise, 1.8);
+            let (dx, dz) = dest_along(mob, mob.desired_yaw, 3.0);
+            set_dest(mob, dx, dz);
+            Drive::ground(mob.desired_yaw, p.cruise_speed)
         }
     }
 }
@@ -1226,7 +1272,7 @@ fn cliff_ahead<W: Cells + ?Sized>(world: &W, mob: &Mob, yaw: f32, probe: f64, dr
     false
 }
 
-fn support_y<W: Cells + ?Sized>(world: &W, x: f64, z: f64, from_y: f64) -> Option<f64> {
+pub(crate) fn support_y<W: Cells + ?Sized>(world: &W, x: f64, z: f64, from_y: f64) -> Option<f64> {
     let (q, r) = cell_at(x, z);
     if !world.column_loaded(q, r) {
         return None;

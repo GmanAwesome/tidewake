@@ -87,6 +87,12 @@ pub struct Mob {
     /// Islekit orbit: 0 unset, 1 hold ring, 2 close in, 3 back out.
     pub orbit_mode: u8,
     pub world_seed: u64,
+    /// Optional MoveControl destination in world xz.
+    pub dest: Option<(f64, f64)>,
+    pub jump_cd: f32,
+    pub hop_cd: f32,
+    /// True after the single startle hop of this scare.
+    pub startle_hopped: bool,
 }
 
 /// Interpolated pose the renderer reads. Animation phases travel with xyz so
@@ -199,6 +205,7 @@ impl Mob {
             cliff_hold: 0.0, cliff_heading: yaw, unstuck_sign: 0.0, ai_roll: 0.5,
             interest_x: x, interest_z: z, interest_hold: 0.0,
             flock_x: x, flock_z: z, flock_hold: 0.0, orbit_mode: 0, world_seed: 0,
+            dest: None, jump_cd: 0.0, hop_cd: 1.5, startle_hopped: false,
         }
     }
 
@@ -817,25 +824,39 @@ mod tests {
     }
 
     #[test]
-    fn woolhop_hop_draws_an_arc() {
+    fn woolhop_walks_and_can_still_leave_the_ground() {
         let world = Floor;
         let surface = 48.0 * LAYER;
         let mut m = Mob::new("woolhop", 0.0, surface + 0.001, 0.0, 0.0);
         m.id = 11;
         m.on_ground = true;
-        m.behavior_state = BehaviorState::Hop;
-        m.state_timer = 0.55;
+        m.behavior_state = BehaviorState::Cruise;
+        m.state_timer = 1.6;
+        m.dest = Some((3.0, 0.0));
+        let mut walked = false;
+        for _ in 0..40 {
+            m.update(1.0 / 60.0, &world, 80.0, surface, 80.0, 0.0, true);
+            if m.walking {
+                walked = true;
+            }
+        }
+        assert!(walked, "woolhop never walked");
+        // A startle hop still leaves the turf, with a smaller apex than the old bound.
+        m.behavior_state = BehaviorState::Idle;
+        m.panic = 1.2;
+        m.startle_hopped = false;
         let mut peak: f64 = m.y;
         let mut left = false;
         for _ in 0..40 {
-            m.update(1.0 / 60.0, &world, 80.0, surface, 80.0, 0.0, true);
+            m.update(1.0 / 60.0, &world, 1.0, surface, 0.0, 0.0, true);
             peak = peak.max(m.y);
             if !m.on_ground {
                 left = true;
             }
         }
-        assert!(left, "woolhop never left the turf");
-        assert!(peak > surface + 0.25, "hop apex {peak} vs surface {surface}");
+        assert!(left, "startled woolhop never left the turf");
+        assert!(peak > surface + 0.18, "hop apex {peak} vs surface {surface}");
+        assert!(peak < surface + 0.45, "startle hop too tall: {peak}");
     }
 
     #[test]
@@ -1128,6 +1149,37 @@ mod tests {
         fn get(&self, _q: i64, _r: i64, y: i32) -> u8 {
             if y == 40 { id::TURF } else { 0 }
         }
+    }
+
+    #[test]
+    fn woolhop_wander_jump_rate_print() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut hop = Mob::new("woolhop", 0.0, surface + 0.001, 0.0, 0.0);
+        hop.id = 11;
+        hop.on_ground = true;
+        let mut jumps = 0u32;
+        let mut was_ground = true;
+        let mut double = 0u32;
+        let mut since_land = 99.0f32;
+        for _ in 0..600 {
+            hop.update(1.0 / 60.0, &world, 80.0, surface, 80.0, 0.0, true);
+            if was_ground && !hop.on_ground {
+                jumps += 1;
+                if since_land < 0.12 {
+                    double += 1;
+                }
+            }
+            if hop.on_ground {
+                since_land += 1.0 / 60.0;
+            } else {
+                since_land = 0.0;
+            }
+            was_ground = hop.on_ground;
+        }
+        println!("STEP2 woolhop jumps={jumps} jumps_per_s={:.3} double={double}", jumps as f32 / 10.0);
+        assert!(jumps as f32 / 10.0 < 0.3, "jumps/s {}", jumps as f32 / 10.0);
+        assert_eq!(double, 0);
     }
 
     /// Island top at layer 45 (surface 46), then a 5-layer drop for q > 1.
