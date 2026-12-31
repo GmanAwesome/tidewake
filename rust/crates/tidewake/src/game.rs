@@ -543,13 +543,29 @@ impl Game {
     }
 
     pub(crate) fn write_save(&mut self) {
-        if self.save.tutorial {
+        self.write_save_in(&save::skies_dir());
+    }
+
+    /// Write the live sky. Tutorial skies and the title-backdrop world never touch disk.
+    pub(crate) fn write_save_in(&mut self, dir: &std::path::Path) {
+        if self.save.tutorial || self.menu_world {
             return;
         }
         self.store_player_in_save();
-        if let Err(err) = save::write(&save::skies_dir(), &self.save) {
+        if let Err(err) = save::write(dir, &self.save) {
             log::warn!("could not save: {err}");
         }
+    }
+
+    /// Play, and every overlay drawn over the live sky. Settings counts only when
+    /// it was opened from an in-world screen such as Pause.
+    pub(crate) fn in_world(&self) -> bool {
+        self.screen.is_world() || (self.screen == Screen::Settings && self.menu_from.is_world())
+    }
+
+    /// Title, skies, new sky, and settings opened from those menus.
+    pub(crate) fn menu_backdrop(&self) -> bool {
+        menu_backdrop_screen(self.screen, self.menu_from)
     }
 
     fn pin_camera(&mut self) {
@@ -592,7 +608,7 @@ impl Game {
 
     pub(crate) fn step(&mut self, world: &mut RenderWorld, dt: f32) {
         self.toast_left = (self.toast_left - dt).max(0.0);
-        let playing = self.screen.is_world();
+        let playing = self.in_world();
         let atmo = tide::atmosphere(self.time);
         let (water, under) = if playing { self.ear_context() } else { (false, 0.0) };
         let music_ctx = PlayCtx {
@@ -607,13 +623,13 @@ impl Game {
         if let Some(music) = self.music.as_mut() {
             music.tick(music_ctx, music_volume, dt);
         }
-        let menu = matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings);
+        let menu = wants_menu_world(self.screen, self.menu_from);
         if menu {
             self.ensure_menu_world();
             self.time += dt;
             self.cam.yaw += dt * 0.12;
             self.player.yaw = self.cam.yaw;
-        } else if !self.screen.is_world() {
+        } else if !self.in_world() {
             world.set_held_item(&[], &[]);
             return;
         } else {
@@ -1131,7 +1147,7 @@ impl Game {
     }
 
     pub(crate) fn ensure_menu_world(&mut self) {
-        if self.menu_world {
+        if self.in_world() || self.menu_world {
             return;
         }
         self.forget_world();
@@ -2366,7 +2382,7 @@ impl Game {
         };
         let yaw = self.player.yaw;
         let pitch = self.player.pitch;
-        if matches!(self.screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings) {
+        if self.menu_backdrop() {
             return (self.cam.x, self.cam.y, self.cam.z, self.cam.yaw, self.cam.pitch);
         }
         let mut ey = ey;
@@ -2641,6 +2657,24 @@ fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
     (yaw.sin() * cp, pitch.sin(), -yaw.cos() * cp)
 }
 
+/// True when this screen is drawn over the live sky the player is in.
+/// Settings counts only when it was opened from an in-world screen such as Pause.
+pub(crate) fn in_world_screen(screen: Screen, menu_from: Screen) -> bool {
+    screen.is_world() || (screen == Screen::Settings && menu_from.is_world())
+}
+
+/// Title, skies, new sky, and settings opened from those menus.
+pub(crate) fn menu_backdrop_screen(screen: Screen, menu_from: Screen) -> bool {
+    matches!(screen, Screen::Title | Screen::Skies | Screen::NewSky)
+        || (screen == Screen::Settings && !in_world_screen(screen, menu_from))
+}
+
+/// Whether the next step should swap in the title-backdrop sky.
+/// Pure so tests can drive the same decision `Game::step` uses.
+pub(crate) fn wants_menu_world(screen: Screen, menu_from: Screen) -> bool {
+    menu_backdrop_screen(screen, menu_from)
+}
+
 
 #[cfg(test)]
 mod music_world {
@@ -2848,6 +2882,151 @@ mod music_world {
             assert!((now - last).abs() < 0.02, "bob jumped {last} -> {now}");
             last = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_world {
+    use super::{in_world_screen, wants_menu_world, Game, Screen};
+    use tidewake_core::chunk::Chunk;
+    use tidewake_core::hex::{cell_at, chunk_of};
+    use tidewake_core::materials::id;
+    use tidewake_core::save::{self, Slot};
+    use tidewake_ui::UiAction;
+
+    fn temp_skies(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tidewake-settings-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp skies dir");
+        dir
+    }
+
+    fn run_transition(game: &mut Game) {
+        if wants_menu_world(game.screen, game.menu_from) {
+            game.ensure_menu_world();
+        }
+    }
+
+    fn load_blank_around_player(game: &mut Game) {
+        let (q, r) = cell_at(game.player.x, game.player.z);
+        let (cq, cr) = chunk_of(q, r);
+        for dq in -1..=1 {
+            for dr in -1..=1 {
+                game.insert_ready((cq + dq, cr + dr), Chunk::blank(cq + dq, cr + dr));
+            }
+        }
+        game.screen = Screen::Play;
+    }
+
+    #[test]
+    fn settings_from_pause_keeps_the_live_sky() {
+        assert!(!Screen::Settings.is_world());
+        assert!(in_world_screen(Screen::Settings, Screen::Pause));
+        assert!(!wants_menu_world(Screen::Settings, Screen::Pause));
+        assert!(wants_menu_world(Screen::Settings, Screen::Title));
+
+        let dir = temp_skies("pause");
+        let mut game = Game::boot();
+        game.begin(false, 7);
+        load_blank_around_player(&mut game);
+        game.write_save_in(&dir);
+
+        let (q, r) = cell_at(game.player.x, game.player.z);
+        game.set_cell(q, r, 20, id::STONE, 0);
+        game.save.ensure_inv();
+        let _ = game.save.give(id::STONE as u16, 5);
+        game.drops.spawn_toss(Slot::stack(id::STONE as u16, 1), game.player.x, game.player.y + 1.2, game.player.z, 0.0, 0.0, 0.0);
+
+        let seed = game.gen.seed;
+        let save_name = game.save.name.clone();
+        let save_seed = game.save.seed;
+        let pos = (game.player.x, game.player.y, game.player.z);
+        let facing = (game.player.yaw, game.player.pitch);
+        let prev_feet = game.prev_feet;
+        let chunks: Vec<(i32, i32)> = {
+            let mut keys: Vec<_> = game.chunks.keys().copied().collect();
+            keys.sort();
+            keys
+        };
+        let drops = game.drops.len();
+        let world_version = game.world_version;
+        let stone = game.save.count_item(id::STONE as u16);
+
+        game.screen = Screen::Pause;
+        game.apply_ui(UiAction::OpenSettings);
+        assert_eq!(game.screen, Screen::Settings);
+        assert_eq!(game.menu_from, Screen::Pause);
+        assert!(game.in_world());
+        assert!(!game.menu_backdrop());
+        run_transition(&mut game);
+        game.apply_ui(UiAction::CloseMenu);
+
+        assert_eq!(game.screen, Screen::Pause);
+        assert_eq!(game.gen.seed, seed);
+        assert_eq!(game.save.name, save_name);
+        assert_eq!(game.save.seed, save_seed);
+        assert_eq!((game.player.x, game.player.y, game.player.z), pos);
+        assert_eq!((game.player.yaw, game.player.pitch), facing);
+        assert_eq!(game.prev_feet, prev_feet);
+        let mut after: Vec<(i32, i32)> = game.chunks.keys().copied().collect();
+        after.sort();
+        assert_eq!(after, chunks);
+        assert_eq!(game.drops.len(), drops);
+        assert_eq!(game.world_version, world_version);
+        assert!(!game.menu_world);
+
+        // Save & Leave writes through `write_save`; tests pass the directory so they
+        // do not depend on the process-global `TIDEWAKE_DATA`.
+        game.write_save_in(&dir);
+        let saved = save::read(&dir, &save_name).expect("save json");
+        assert!((saved.x - pos.0).abs() < 1e-9);
+        assert!((saved.y - pos.1).abs() < 1e-9);
+        assert!((saved.z - pos.2).abs() < 1e-9);
+        assert!(saved.edits.iter().any(|e| e.q == q && e.r == r && e.y == 20 && e.mat == id::STONE));
+        assert_eq!(saved.count_item(id::STONE as u16), stone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_from_title_still_loads_the_seed_eleven_backdrop() {
+        let mut game = Game::boot();
+        game.screen = Screen::Title;
+        game.menu_from = Screen::Title;
+        game.apply_ui(UiAction::OpenSettings);
+        assert_eq!(game.screen, Screen::Settings);
+        assert!(!game.in_world());
+        assert!(game.menu_backdrop());
+        run_transition(&mut game);
+        game.apply_ui(UiAction::CloseMenu);
+        assert_eq!(game.screen, Screen::Title);
+        assert!(game.menu_world);
+        assert_eq!(game.gen.seed, 11);
+        run_transition(&mut game);
+        assert!(game.menu_world);
+        assert_eq!(game.gen.seed, 11);
+    }
+
+    #[test]
+    fn write_save_leaves_the_file_alone_when_the_backdrop_is_forced() {
+        let dir = temp_skies("backdrop");
+        let mut game = Game::boot();
+        game.begin(false, 7);
+        game.screen = Screen::Play;
+        game.write_save_in(&dir);
+        let path = dir.join(format!("{}.json", game.save.name));
+        let before = std::fs::read(&path).expect("saved sky");
+
+        game.menu_world = true;
+        game.player.x += 12.0;
+        game.player.y += 3.0;
+        game.player.z -= 4.0;
+        game.write_save_in(&dir);
+        let after = std::fs::read(&path).expect("saved sky");
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

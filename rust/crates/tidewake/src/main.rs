@@ -380,7 +380,8 @@ impl ApplicationHandler for App {
                             tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() }
                         };
                         let mut mobs = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
-                        let show_mobs = matches!(game.screen, Screen::Play | Screen::Pause);
+                        let show_mobs = matches!(game.screen, Screen::Play | Screen::Pause)
+                            || (game.screen == Screen::Settings && game.in_world());
                         if show_mobs {
                             let (_, _, _, yaw, _) = game.view_cam();
                             let (fx, _, fz) = (yaw.sin() as f64, 0.0, -yaw.cos() as f64);
@@ -423,7 +424,7 @@ impl ApplicationHandler for App {
                 let mut fx_cpu = tidewake_mesh::CpuMesh { verts: Vec::new(), idx: Vec::new() };
                 {
                     let game = self.game.as_ref().unwrap();
-                    if game.screen.is_world() && game.screen != Screen::Loading {
+                    if game.in_world() && game.screen != Screen::Loading {
                         let (cx, cy, cz, _, _) = game.view_cam();
                         let cam = [cx, cy, cz];
                         let player = (game.player.x, game.player.y, game.player.z);
@@ -445,7 +446,7 @@ impl ApplicationHandler for App {
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
                 let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;
-                let playing = !matches!(screen, Screen::Title | Screen::Skies | Screen::NewSky | Screen::Settings)
+                let playing = self.game.as_ref().unwrap().in_world()
                     || self.game.as_ref().unwrap().menu_world;
                 let playing = playing && screen != Screen::Loading;
                 let atmo = tide::atmosphere(self.game.as_ref().unwrap().time);
@@ -644,7 +645,7 @@ fn grab_play_cursor(window: &Window) -> bool {
 }
 
 fn frame_pace(game: &Game) -> Option<std::time::Duration> {
-    let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.screen.is_world() {
+    let lim = if game.prefs.fps_limit == 0 && !game.prefs.vsync && !game.in_world() {
         60
     } else {
         game.prefs.fps_limit
