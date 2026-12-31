@@ -93,6 +93,10 @@ pub struct Mob {
     pub hop_cd: f32,
     /// True after the single startle hop of this scare.
     pub startle_hopped: bool,
+    pub persona: crate::mob_ai::Persona,
+    pub fidget: Option<crate::mob_ai::Fidget>,
+    pub fidget_timer: f32,
+    pub fidget_hold: f32,
 }
 
 /// Interpolated pose the renderer reads. Animation phases travel with xyz so
@@ -113,6 +117,12 @@ pub struct MobPose {
     pub state_timer: f32,
     pub behavior_state: BehaviorState,
     pub walking: bool,
+    pub size_mul: f32,
+    pub tint_value: f32,
+    pub tint_hue: f32,
+    pub gait_mul: f32,
+    pub bob_mul: f32,
+    pub anim_phase: f32,
 }
 
 impl MobPose {
@@ -122,6 +132,8 @@ impl MobPose {
             squash: mob.squash, bank_roll: mob.bank_roll, head_yaw_offset: mob.head_yaw_offset,
             wing_phase: mob.wing_phase, tuck_amount: mob.tuck_amount, pulse_phase: mob.pulse_phase,
             state_timer: mob.state_timer, behavior_state: mob.behavior_state, walking: mob.walking,
+            size_mul: mob.persona.size_mul, tint_value: mob.persona.tint_value, tint_hue: mob.persona.tint_hue,
+            gait_mul: mob.persona.gait_mul, bob_mul: mob.persona.bob_mul, anim_phase: mob.persona.anim_phase,
         }
     }
 
@@ -142,6 +154,8 @@ impl MobPose {
             state_timer: a.state_timer + (b.state_timer - a.state_timer) * t,
             behavior_state: b.behavior_state,
             walking: b.walking,
+            size_mul: b.size_mul, tint_value: b.tint_value, tint_hue: b.tint_hue,
+            gait_mul: b.gait_mul, bob_mul: b.bob_mul, anim_phase: b.anim_phase,
         }
     }
 }
@@ -206,6 +220,8 @@ impl Mob {
             interest_x: x, interest_z: z, interest_hold: 0.0,
             flock_x: x, flock_z: z, flock_hold: 0.0, orbit_mode: 0, world_seed: 0,
             dest: None, jump_cd: 0.0, hop_cd: 1.5, startle_hopped: false,
+            persona: crate::mob_ai::Persona::from_seed(0, 0, species),
+            fidget: None, fidget_timer: 2.0, fidget_hold: 0.0,
         }
     }
 
@@ -284,7 +300,7 @@ impl Mob {
     }
 
     fn turn_rate(&self) -> f32 {
-        self.species.params().turn_rate
+        self.species.params().turn_rate * self.persona.turn_mul
     }
 
     fn steer_body(&mut self, dt: f32, desired: f32, look: f32) {
@@ -687,6 +703,7 @@ pub struct MobStore {
     next_id: u64,
     prev: HashMap<u64, MobPose>,
     render: HashMap<u64, MobPose>,
+    pub world_seed: u64,
 }
 
 impl Deref for MobStore {
@@ -722,6 +739,16 @@ impl MobStore {
             self.next_id = self.next_id.max(mob.id.wrapping_add(1).max(1));
         }
         mob.refresh_chunk();
+        mob.world_seed = self.world_seed;
+        mob.persona = crate::mob_ai::Persona::from_seed(self.world_seed, mob.id, mob.species);
+        mob.seed = (mob.persona.seed as f32 / u64::MAX as f32).clamp(0.05, 0.95);
+        mob.yaw = crate::mob_ai::Persona::spawn_yaw(self.world_seed, mob.id);
+        mob.desired_yaw = mob.yaw;
+        mob.look_yaw = mob.yaw;
+        let idle = crate::mob_ai::Persona::spawn_idle(self.world_seed, mob.id) * mob.persona.idle_mul;
+        mob.state_timer = idle;
+        mob.think = idle;
+        mob.fidget_timer = 2.0 + idle;
         let id = mob.id;
         self.mobs.push(mob);
         id
@@ -772,6 +799,7 @@ impl MobStore {
             x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, t: 0.0, squash: 1.0, bank_roll: 0.0,
             head_yaw_offset: 0.0, wing_phase: 0.0, tuck_amount: 0.0, pulse_phase: 0.0,
             state_timer: 0.0, behavior_state: BehaviorState::Idle, walking: false,
+            size_mul: 1.0, tint_value: 0.0, tint_hue: 0.0, gait_mul: 1.0, bob_mul: 1.0, anim_phase: 0.0,
         })
     }
 
@@ -787,6 +815,10 @@ impl MobStore {
             fleeing: m.behavior_state == BehaviorState::Flee || m.panic > 0.0,
         }).collect();
         for mob in &mut self.mobs {
+            if mob.world_seed != self.world_seed {
+                mob.world_seed = self.world_seed;
+                mob.persona = crate::mob_ai::Persona::from_seed(self.world_seed, mob.id, mob.species);
+            }
             mob.update_with(dt, world, sense, &herd);
         }
         separate_mobs(&mut self.mobs, world, dt);

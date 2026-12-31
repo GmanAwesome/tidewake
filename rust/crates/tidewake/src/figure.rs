@@ -21,6 +21,7 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
     };
     apply_body_tells(kind, pose, &mut mesh);
     apply_head_look(kind, pose.head_yaw_offset, &mut mesh);
+    apply_persona_look(pose, &mut mesh);
     let s: f32 = match kind {
         "brute" => 1.7,
         "skywhale" => 3.4,
@@ -28,7 +29,7 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         "skyjelly" => 1.35,
         "cloudray" => 2.1,
         _ => 1.0,
-    };
+    } * pose.size_mul;
     if (s - 1.0).abs() > 0.001 {
         for v in &mut mesh.verts {
             v.pos[0] *= s;
@@ -37,6 +38,16 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         }
     }
     mesh
+}
+
+fn apply_persona_look(pose: &MobPose, mesh: &mut CpuMesh) {
+    let value = 1.0 + pose.tint_value;
+    let hue = pose.tint_hue;
+    for v in &mut mesh.verts {
+        v.col[0] = (v.col[0] * value + hue).clamp(0.05, 1.0);
+        v.col[1] = (v.col[1] * value).clamp(0.05, 1.0);
+        v.col[2] = (v.col[2] * value - hue * 0.6).clamp(0.05, 1.0);
+    }
 }
 
 /// Rotate only head/neck vertices so a glance never yaws the whole body.
@@ -155,9 +166,9 @@ pub fn guide(color: [f32; 3], time: f32) -> CpuMesh {
 }
 
 fn creature_pose(kind: &str, pose: &MobPose) -> CpuMesh {
-    let time = pose.t;
+    let time = pose.t * pose.gait_mul + pose.anim_phase;
     let walking = pose.walking;
-    let swing = if walking { (time * 9.0).sin() * 0.09 } else { 0.0 };
+    let swing = if walking { (time * 9.0).sin() * 0.09 * pose.bob_mul } else { 0.0 };
     let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
     match kind {
         "woolhop" => woolhop(&mut mesh, swing, walking, time),
@@ -186,7 +197,7 @@ fn creature_pose(kind: &str, pose: &MobPose) -> CpuMesh {
 fn woolhop(mesh: &mut CpuMesh, swing: f32, walking: bool, time: f32) {
     let fluff = [0.99, 0.95, 0.90];
     let face = [0.40, 0.32, 0.36];
-    let bob = if walking { (time * 9.0).sin().abs() * 0.025 } else { 0.0 };
+    let bob = if walking { (time * 9.0).sin().abs() * 0.025 } else { 0.0 }; // 2.5 cm walk bob
     let legs = [(-0.22, -0.25, swing), (0.22, -0.25, -swing), (-0.22, 0.25, -swing), (0.22, 0.25, swing)];
     for (x, z, s) in legs {
         prisms(mesh, &[x], &[z], s.max(0.0), 0.36 + s, 0.08, face, face);
@@ -525,6 +536,7 @@ mod tests {
                 x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, t: 0.2, squash: 1.0, bank_roll: 0.0,
                 head_yaw_offset: 0.0, wing_phase: 1.8, tuck_amount: 0.0, pulse_phase: 0.1,
                 state_timer: 0.0, behavior_state: BehaviorState::Idle, walking,
+                size_mul: 1.0, tint_value: 0.0, tint_hue: 0.0, gait_mul: 1.0, bob_mul: 1.0, anim_phase: 0.0,
             };
             mob_mesh_pose(kind, None, &pose)
         };

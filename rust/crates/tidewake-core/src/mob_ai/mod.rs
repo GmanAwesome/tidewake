@@ -11,6 +11,9 @@ use crate::mobs::Mob;
 use crate::player::Cells;
 
 pub mod control;
+pub mod persona;
+
+pub use persona::{Fidget, Persona, Quirk};
 
 /// Held duskberries. Matches `craft::BERRIES`.
 pub const ITEM_BERRIES: u16 = 266;
@@ -259,14 +262,23 @@ impl Drive {
 
 /// Deterministic 0..1 sample from `(id, tick, salt)`.
 pub fn rand01(id: u64, tick: u32, salt: u32) -> f32 {
-    let mut z = id
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    rand_seeded(0, id, tick, salt)
+}
+
+/// Same mixer as [`rand01`], with the sky seed folded in.
+pub fn rand_seeded(world_seed: u64, id: u64, tick: u32, salt: u32) -> f32 {
+    let mut z = world_seed.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (tick as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
         ^ (salt as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     ((z >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn rng(mob: &Mob, salt: u32) -> f32 {
+    rand_seeded(mob.world_seed, mob.id, mob.tick, salt)
 }
 
 pub fn yaw_toward(from_x: f64, from_z: f64, to_x: f64, to_z: f64) -> f32 {
@@ -309,9 +321,11 @@ pub fn think<W: Cells + ?Sized>(
     sense: &MobSense,
     herd: &[HerdMate],
 ) -> Drive {
+    ensure_persona(mob);
     mob.tick = mob.tick.wrapping_add(1);
     mob.state_timer = (mob.state_timer - dt).max(0.0);
     decay_tells(mob, dt);
+    tick_fidget(mob, dt);
 
     let mut drive = match mob.species {
         Species::Woolhop => woolhop(mob, dt, world, sense, herd),
@@ -339,10 +353,70 @@ pub fn think<W: Cells + ?Sized>(
     if mob.species.flying() {
         apply_flier_clearance(mob, world, &mut drive);
     }
+    if !drive.freeze {
+        drive.speed *= mob.persona.speed_mul;
+    }
     paint_tells(mob, dt, &drive);
+    apply_fidget_tells(mob, &mut drive);
     mob.desired_yaw = drive.yaw;
     mob.look_yaw = drive.look;
     drive
+}
+
+fn ensure_persona(mob: &mut Mob) {
+    let want = persona::Persona::from_seed(mob.world_seed, mob.id, mob.species);
+    if mob.persona.seed != want.seed {
+        mob.persona = want;
+        mob.seed = ((want.seed >> 40) as f32) / ((1u32 << 24) as f32);
+        if mob.seed < 0.05 {
+            mob.seed = 0.05;
+        }
+    }
+}
+
+fn tick_fidget(mob: &mut Mob, dt: f32) {
+    mob.fidget_hold = (mob.fidget_hold - dt).max(0.0);
+    if mob.fidget_hold <= 0.0 {
+        mob.fidget = None;
+    }
+    let idle = matches!(
+        mob.behavior_state,
+        BehaviorState::Idle | BehaviorState::Graze | BehaviorState::Perch
+    );
+    if !idle {
+        return;
+    }
+    mob.fidget_timer -= dt;
+    if mob.fidget_timer <= 0.0 {
+        let next = persona::pick_fidget(mob.species, mob.persona.seed, mob.tick, mob.fidget);
+        mob.fidget = Some(next);
+        mob.fidget_hold = 0.45 + rng(mob, 90) * 0.55;
+        mob.fidget_timer = 2.0 + rng(mob, 91) * 4.0;
+    }
+}
+
+fn apply_fidget_tells(mob: &mut Mob, drive: &mut Drive) {
+    let Some(fidget) = mob.fidget else { return };
+    if mob.fidget_hold <= 0.0 {
+        return;
+    }
+    match fidget {
+        persona::Fidget::HeadShake => {
+            drive.look = wrap_yaw(mob.yaw + (mob.t * 14.0).sin() * 0.45);
+        }
+        persona::Fidget::LookAround => {
+            drive.look = wrap_yaw(mob.yaw + (mob.t * 1.6 + mob.persona.anim_phase).sin() * 0.7);
+        }
+        persona::Fidget::Sniff => {
+            mob.squash = 0.96;
+        }
+        persona::Fidget::Sit | persona::Fidget::Lie => {
+            mob.squash = if matches!(fidget, persona::Fidget::Lie) { 0.78 } else { 0.88 };
+        }
+        persona::Fidget::EarFlick | persona::Fidget::TailSwish => {
+            mob.wing_phase += 0.2;
+        }
+    }
 }
 
 fn decay_tells(mob: &mut Mob, dt: f32) {
@@ -370,14 +444,19 @@ fn face(mob: &mut Mob, yaw: f32) {
 }
 
 fn roll_on_enter(mob: &mut Mob, salt: u32) -> f32 {
-    let r = rand01(mob.id, mob.tick, salt);
+    let r = rng(mob, salt);
     mob.ai_roll = r;
     r
 }
 
 fn enter(mob: &mut Mob, state: BehaviorState, duration: f32) {
     mob.behavior_state = state;
-    mob.state_timer = duration.max(0.05);
+    let scale = if matches!(state, BehaviorState::Idle | BehaviorState::Graze | BehaviorState::Perch) {
+        mob.persona.idle_mul
+    } else {
+        1.0
+    };
+    mob.state_timer = (duration * scale).max(0.05);
     mob.think = mob.state_timer;
 }
 
@@ -395,7 +474,7 @@ fn woolhop<W: Cells + ?Sized>(
     });
     if (dist < p.shy as f64 && (sense.sprinting || sense.player_speed > 5.0)) || spooked_friend || mob.panic > 0.0 {
         if mob.behavior_state != BehaviorState::Flee {
-            enter(mob, BehaviorState::Flee, 1.4 + rand01(mob.id, mob.tick, 1) * 0.8);
+            enter(mob, BehaviorState::Flee, 1.4 + rng(mob, 1) * 0.8);
             roll_on_enter(mob, 2);
             mob.panic = mob.panic.max(1.2);
             mob.startle_hopped = false;
@@ -468,11 +547,11 @@ fn woolhop<W: Cells + ?Sized>(
     match mob.behavior_state {
         BehaviorState::Cruise | BehaviorState::Hop => {
             if mob.dest.is_none() || control::arrived(mob, mob.dest.unwrap()) || mob.state_timer <= 0.0 {
-                let graze = on_graze(world, mob) && rand01(mob.id, mob.tick, 3) < 0.55;
+                let graze = on_graze(world, mob) && rng(mob, 3) < 0.55;
                 if graze {
-                    enter(mob, BehaviorState::Graze, 1.4 + rand01(mob.id, mob.tick, 4) * 1.6);
+                    enter(mob, BehaviorState::Graze, 1.4 + rng(mob, 4) * 1.6);
                 } else {
-                    enter(mob, BehaviorState::Idle, 0.8 + rand01(mob.id, mob.tick, 5) * 1.4);
+                    enter(mob, BehaviorState::Idle, 0.8 + rng(mob, 5) * 1.4);
                 }
                 mob.dest = None;
                 Drive::ground(mob.desired_yaw, 0.0)
@@ -482,17 +561,17 @@ fn woolhop<W: Cells + ?Sized>(
         }
         BehaviorState::Graze | BehaviorState::Idle => {
             if happy {
-                mob.hop_cd = 5.0 + rand01(mob.id, mob.tick, 42) * 3.0;
+                mob.hop_cd = 5.0 + rng(mob, 42) * 3.0;
                 let mut drive = Drive::ground(mob.desired_yaw, 0.0);
                 drive.vertical = Vertical::Launch(p.hop_vy);
                 return drive;
             }
             if mob.state_timer <= 0.0 {
-                let turn = (rand01(mob.id, mob.tick, 6) - 0.5) * 1.8;
+                let turn = (rng(mob, 6) - 0.5) * 1.8;
                 face(mob, mob.desired_yaw + turn);
                 tether_yaw(mob);
-                enter(mob, BehaviorState::Cruise, 1.6 + rand01(mob.id, mob.tick, 43) * 1.8);
-                let (dx, dz) = dest_along(mob, mob.desired_yaw, 2.4 + rand01(mob.id, mob.tick, 44) as f64 * 2.2);
+                enter(mob, BehaviorState::Cruise, 1.6 + rng(mob, 43) * 1.8);
+                let (dx, dz) = dest_along(mob, mob.desired_yaw, 2.4 + rng(mob, 44) as f64 * 2.2);
                 set_dest(mob, dx, dz);
             }
             let _ = dt;
@@ -556,8 +635,8 @@ fn pebblebeak<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobS
             let peck = ((mob.t * 14.0).sin()).max(0.0);
             mob.squash = 1.0 - 0.08 * peck;
             if mob.state_timer <= 0.0 {
-                enter(mob, BehaviorState::Dart, 1.0 + rand01(mob.id, mob.tick, 7) * 1.0);
-                let turn = (rand01(mob.id, mob.tick, 8) - 0.5) * 2.2;
+                enter(mob, BehaviorState::Dart, 1.0 + rng(mob, 7) * 1.0);
+                let turn = (rng(mob, 8) - 0.5) * 2.2;
                 face(mob, mob.desired_yaw + turn);
                 tether_yaw(mob);
             }
@@ -565,10 +644,10 @@ fn pebblebeak<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobS
         }
         BehaviorState::Idle => {
             if mob.state_timer <= 0.0 {
-                if on_graze(world, mob) || rand01(mob.id, mob.tick, 9) < 0.6 {
-                    enter(mob, BehaviorState::Graze, 0.7 + rand01(mob.id, mob.tick, 10) * 0.4);
+                if on_graze(world, mob) || rng(mob, 9) < 0.6 {
+                    enter(mob, BehaviorState::Graze, 0.7 + rng(mob, 10) * 0.4);
                 } else {
-                    enter(mob, BehaviorState::Dart, 1.0 + rand01(mob.id, mob.tick, 11));
+                    enter(mob, BehaviorState::Dart, 1.0 + rng(mob, 11));
                 }
             }
             Drive::ground(mob.desired_yaw, 0.0)
@@ -595,8 +674,8 @@ fn mossback<W: Cells + ?Sized>(mob: &mut Mob, _dt: f32, world: &W, sense: &MobSe
     match mob.behavior_state {
         BehaviorState::Graze | BehaviorState::Idle | BehaviorState::Perch => {
             if mob.state_timer <= 0.0 {
-                enter(mob, BehaviorState::Cruise, 3.5 + rand01(mob.id, mob.tick, 12) * 2.5);
-                let turn = (rand01(mob.id, mob.tick, 13) - 0.5) * 1.2;
+                enter(mob, BehaviorState::Cruise, 3.5 + rng(mob, 12) * 2.5);
+                let turn = (rng(mob, 13) - 0.5) * 1.2;
                 face(mob, mob.desired_yaw + turn);
                 tether_yaw(mob);
             }
@@ -604,7 +683,7 @@ fn mossback<W: Cells + ?Sized>(mob: &mut Mob, _dt: f32, world: &W, sense: &MobSe
         }
         _ => {
             if mob.state_timer <= 0.0 {
-                let pause = if restful { 5.0 } else { 2.8 } + rand01(mob.id, mob.tick, 14) * 3.0;
+                let pause = if restful { 5.0 } else { 2.8 } + rng(mob, 14) * 3.0;
                 enter(mob, if restful { BehaviorState::Perch } else { BehaviorState::Idle }, pause);
             }
             Drive::ground(mob.desired_yaw, p.cruise_speed).with_look(look)
@@ -640,11 +719,11 @@ fn mossturtle<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobS
         return Drive::ground(mob.desired_yaw, p.cruise_speed);
     }
     if mob.state_timer <= 0.0 {
-        if rand01(mob.id, mob.tick, 15) < 0.45 {
-            enter(mob, BehaviorState::Idle, 2.2 + rand01(mob.id, mob.tick, 16) * 2.0);
+        if rng(mob, 15) < 0.45 {
+            enter(mob, BehaviorState::Idle, 2.2 + rng(mob, 16) * 2.0);
         } else {
-            enter(mob, BehaviorState::Cruise, 2.0 + rand01(mob.id, mob.tick, 17) * 2.0);
-            let turn = (rand01(mob.id, mob.tick, 18) - 0.5) * 1.4;
+            enter(mob, BehaviorState::Cruise, 2.0 + rng(mob, 17) * 2.0);
+            let turn = (rng(mob, 18) - 0.5) * 1.4;
             face(mob, mob.desired_yaw + turn);
             tether_yaw(mob);
         }
@@ -680,9 +759,9 @@ fn crystalbeetle<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &M
                 mob.wing_phase += dt * 6.0;
             }
             if mob.state_timer <= 0.0 {
-                enter(mob, BehaviorState::Dart, 0.35 + rand01(mob.id, mob.tick, 19) * 0.45);
-                let step = if rand01(mob.id, mob.tick, 20) < 0.5 { HEX60 } else { -HEX60 };
-                let turn = if rand01(mob.id, mob.tick, 21) < 0.35 { 0.0 } else { step };
+                enter(mob, BehaviorState::Dart, 0.35 + rng(mob, 19) * 0.45);
+                let step = if rng(mob, 20) < 0.5 { HEX60 } else { -HEX60 };
+                let turn = if rng(mob, 21) < 0.35 { 0.0 } else { step };
                 face(mob, snap_hex_yaw(mob.desired_yaw + turn));
                 tether_yaw(mob);
                 face(mob, snap_hex_yaw(mob.desired_yaw));
@@ -693,7 +772,7 @@ fn crystalbeetle<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &M
             face(mob, snap_hex_yaw(mob.desired_yaw));
             mob.wing_phase += dt * 18.0;
             if mob.state_timer <= 0.0 {
-                let pause = if shine { 0.9 } else { 0.28 } + rand01(mob.id, mob.tick, 22) * 0.4;
+                let pause = if shine { 0.9 } else { 0.28 } + rng(mob, 22) * 0.4;
                 enter(mob, if shine { BehaviorState::Perch } else { BehaviorState::Idle }, pause);
             }
             Drive::ground(mob.desired_yaw, p.cruise_speed * 1.2)
@@ -755,8 +834,8 @@ fn islekit(mob: &mut Mob, dt: f32, sense: &MobSense) -> Drive {
         return Drive::ground(ring, p.cruise_speed * 0.75);
     }
     if mob.state_timer <= 0.0 {
-        enter(mob, BehaviorState::Idle, 0.6 + rand01(mob.id, mob.tick, 23));
-        let turn = (rand01(mob.id, mob.tick, 24) - 0.5) * 1.6;
+        enter(mob, BehaviorState::Idle, 0.6 + rng(mob, 23));
+        let turn = (rng(mob, 24) - 0.5) * 1.6;
         face(mob, mob.desired_yaw + turn);
         tether_yaw(mob);
     }
@@ -792,8 +871,8 @@ fn gloomling<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobSe
         return Drive::ground(weave, p.cruise_speed);
     }
     if mob.state_timer <= 0.0 {
-        enter(mob, BehaviorState::Cruise, 2.0 + rand01(mob.id, mob.tick, 25) * 2.0);
-        face(mob, rand01(mob.id, mob.tick, 26) * TAU);
+        enter(mob, BehaviorState::Cruise, 2.0 + rng(mob, 25) * 2.0);
+        face(mob, rng(mob, 26) * TAU);
         roll_on_enter(mob, 27);
         tether_yaw(mob);
     }
@@ -837,8 +916,8 @@ fn brute(mob: &mut Mob, _dt: f32, sense: &MobSense) -> Drive {
                 return Drive::ground(toward, p.cruise_speed);
             }
             if mob.state_timer <= 0.0 {
-                enter(mob, BehaviorState::Idle, 1.6 + rand01(mob.id, mob.tick, 28) * 1.8);
-                face(mob, rand01(mob.id, mob.tick, 29) * TAU);
+                enter(mob, BehaviorState::Idle, 1.6 + rng(mob, 28) * 1.8);
+                face(mob, rng(mob, 29) * TAU);
             }
             let speed = if mob.behavior_state == BehaviorState::Idle { 0.0 } else { p.cruise_speed * 0.4 };
             Drive::ground(mob.desired_yaw, speed)
@@ -852,15 +931,15 @@ fn skywhale<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _sense: &MobSe
         enter(mob, BehaviorState::Cruise, 8.0);
     }
     if mob.state_timer <= 0.0 {
-        let breach = rand01(mob.id, mob.tick, 30) < 0.22;
-        enter(mob, if breach { BehaviorState::Circle } else { BehaviorState::Cruise }, 7.0 + rand01(mob.id, mob.tick, 31) * 8.0);
-        let turn = (rand01(mob.id, mob.tick, 32) - 0.5) * 1.1;
+        let breach = rng(mob, 30) < 0.22;
+        enter(mob, if breach { BehaviorState::Circle } else { BehaviorState::Cruise }, 7.0 + rng(mob, 31) * 8.0);
+        let turn = (rng(mob, 32) - 0.5) * 1.1;
         face(mob, mob.desired_yaw + turn);
         if breach {
             mob.cruise_y += 4.5;
         } else {
             mob.cruise_y = (CLOUD_SEA as f64 * LAYER + 8.0)
-                .max(mob.cruise_y + (rand01(mob.id, mob.tick, 33) as f64 - 0.5) * 4.0);
+                .max(mob.cruise_y + (rng(mob, 33) as f64 - 0.5) * 4.0);
         }
     }
     let swell = (mob.t * 0.18).sin() as f64 * 1.4;
@@ -887,21 +966,22 @@ fn cloudray<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _sense: &MobSe
         enter(mob, BehaviorState::Circle, 6.0);
     }
     let (hx, _, hz) = mob.home;
-    let a = 9.0;
-    let w = 0.55;
-    let t = mob.t as f64;
-    // Figure-eight: x = a sin(wt), z = a sin(wt) cos(wt)
+    let a = 6.5 + mob.persona.wander_radius as f64 * 0.28;
+    let w = 0.42 + mob.persona.speed_mul as f64 * 0.12;
+    let t = mob.t as f64 + mob.persona.anim_phase as f64;
+    let hand = mob.persona.handedness as f64;
+    // Figure-eight: x = a sin(wt), z = a sin(wt) cos(wt), mirrored by handedness.
     let tx = hx + a * (w * t).sin();
-    let tz = hz + a * (w * t).sin() * (w * t).cos();
+    let tz = hz + hand * a * (w * t).sin() * (w * t).cos();
     let want = yaw_toward(mob.x, mob.z, tx, tz);
     let yaw_rate = ang_delta(mob.yaw, want) / dt.max(1e-3);
     mob.bank_roll = (yaw_rate * 0.08).clamp(-0.7, 0.7);
     mob.wing_phase = mob.t * 1.8;
     if mob.state_timer <= 0.0 {
-        let swoop = rand01(mob.id, mob.tick, 34) < 0.5;
-        enter(mob, if swoop { BehaviorState::Cruise } else { BehaviorState::Circle }, 3.5 + rand01(mob.id, mob.tick, 35) * 3.0);
+        let swoop = rng(mob, 34) < 0.5;
+        enter(mob, if swoop { BehaviorState::Cruise } else { BehaviorState::Circle }, 3.5 + rng(mob, 35) * 3.0);
         let ridge = island_top(world, mob.x, mob.z).unwrap_or(mob.home.1);
-        mob.cruise_y = if swoop { ridge + 2.4 } else { ridge + 8.0 + rand01(mob.id, mob.tick, 36) as f64 * 4.0 };
+        mob.cruise_y = if swoop { ridge + 2.4 } else { ridge + 8.0 + rng(mob, 36) as f64 * 4.0 };
     }
     let bob = (mob.t * 0.55).sin() as f64 * 0.8;
     Drive {
@@ -944,8 +1024,8 @@ fn skyjelly<W: Cells + ?Sized>(
         let dist = (mob.x - sx).hypot(mob.z - sz);
         speed *= (dist / 2.0).clamp(0.15, 1.0) as f32;
     } else if mob.state_timer <= 0.0 {
-        enter(mob, BehaviorState::Pulse, 2.0 + rand01(mob.id, mob.tick, 37) * 2.0);
-        face(mob, mob.desired_yaw + (rand01(mob.id, mob.tick, 38) - 0.5) * 1.6);
+        enter(mob, BehaviorState::Pulse, 2.0 + rng(mob, 37) * 2.0);
+        face(mob, mob.desired_yaw + (rng(mob, 38) - 0.5) * 1.6);
         let (hx, _, hz) = mob.home;
         if (mob.x - hx).hypot(mob.z - hz) > 14.0 {
             face(mob, yaw_toward(mob.x, mob.z, hx, hz));
@@ -971,9 +1051,10 @@ fn fairy<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobSense)
     if (sense.holds_glimmer() || linger_bloom) && dist < 9.0 {
         enter(mob, BehaviorState::Orbit, 1.2);
         let head_y = sense.py + 1.55;
-        let ang = mob.t * 2.4 + mob.seed * TAU;
-        let tx = sense.px + (ang.cos() as f64) * 0.55;
-        let tz = sense.pz + (ang.sin() as f64) * 0.55;
+        let ang = mob.t * 2.4 * mob.persona.gait_mul + mob.persona.anim_phase;
+        let rad = 0.42 + mob.persona.curiosity as f64 * 0.28;
+        let tx = sense.px + (ang.cos() as f64) * rad * mob.persona.handedness as f64;
+        let tz = sense.pz + (ang.sin() as f64) * rad;
         let yaw = yaw_toward(mob.x, mob.z, tx, tz);
         let dist_t = (mob.x - tx).hypot(mob.z - tz);
         let speed = p.cruise_speed * 1.25 * (dist_t / 0.7).clamp(0.18, 1.0) as f32;
@@ -990,9 +1071,11 @@ fn fairy<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobSense)
     } else {
         mob.home
     };
-    let t = mob.t as f64;
-    let tx = hx + 1.6 * (t * 1.7).sin();
-    let tz = hz + 1.6 * (t * 1.7).sin() * (t * 1.7).cos();
+    let t = mob.t as f64 + mob.persona.anim_phase as f64;
+    let rad = 1.15 + mob.persona.wander_radius as f64 * 0.06;
+    let hand = mob.persona.handedness as f64;
+    let tx = hx + rad * (t * 1.7).sin();
+    let tz = hz + hand * rad * (t * 1.7).sin() * (t * 1.7).cos();
     let yaw = yaw_toward(mob.x, mob.z, tx, tz);
     let dist_t = (mob.x - tx).hypot(mob.z - tz);
     enter(mob, BehaviorState::Circle, 0.8);
@@ -1038,7 +1121,7 @@ fn apply_ground_safeguards<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W,
             drive.look = safe;
             drive.speed *= 0.35;
             mob.cliff_heading = safe;
-            mob.cliff_hold = 0.55 + rand01(mob.id, mob.tick, 41) * 0.45;
+            mob.cliff_hold = 0.55 + rng(mob, 41) * 0.45;
             face(mob, safe);
         } else {
             drive.speed = 0.0;
@@ -1056,7 +1139,7 @@ fn apply_ground_safeguards<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W,
     }
     if mob.stuck_timer > 0.32 {
         if mob.unstuck_sign == 0.0 {
-            mob.unstuck_sign = if rand01(mob.id, mob.tick, 40) < 0.5 { 1.0 } else { -1.0 };
+            mob.unstuck_sign = if rng(mob, 40) < 0.5 { 1.0 } else { -1.0 };
         }
         drive.yaw = wrap_yaw(mob.desired_yaw + HEX60 * mob.unstuck_sign);
         drive.look = drive.yaw;
@@ -1234,7 +1317,7 @@ fn orbit_yaw(mob: &mut Mob, px: f64, pz: f64, radius: f64, dt: f32) -> f32 {
         3 => (mob.x + dx / dist, mob.z + dz / dist),
         2 => (px + dx / dist * radius, pz + dz / dist * radius),
         _ => {
-            let side = 1.0;
+            let side = mob.persona.handedness as f64;
             (-dz / dist * side, dx / dist * side)
         }
     };
@@ -1250,7 +1333,7 @@ fn flank_point(mob: &Mob, sense: &MobSense, side: f64) -> (f64, f64) {
     let dx = sense.px - mob.x;
     let dz = sense.pz - mob.z;
     let len = dx.hypot(dz).max(0.2);
-    let sign = if mob.id % 2 == 0 { 1.0 } else { -1.0 };
+    let sign = mob.persona.handedness as f64;
     (sense.px + (-dz / len) * side * sign, sense.pz + (dx / len) * side * sign)
 }
 

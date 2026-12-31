@@ -560,6 +560,7 @@ impl Game {
 
     pub(crate) fn tick_gloom(&mut self, dt: f32) {
         let dusk = tide::atmosphere(self.time).dusk;
+        self.mobs.world_seed = self.save.seed as u64;
         self.despawn_mobs();
         if !self.prefs.creatures {
             return;
@@ -586,6 +587,7 @@ impl Game {
     }
 
     pub(crate) fn replenish_tutorial(&mut self) {
+        self.mobs.world_seed = self.save.seed as u64;
         let have: std::collections::HashSet<usize> = self.mobs.iter().filter_map(|m| m.tut_id).collect();
         for (i, (kind, q, r, hover, tether)) in lesson::cast().into_iter().enumerate() {
             if have.contains(&i) {
@@ -1308,6 +1310,7 @@ impl Game {
         } else {
             self.player.y
         };
+        self.mobs.world_seed = self.save.seed as u64;
         self.mobs.push(tidewake_core::mobs::Mob::new(kind, x, y, z, 0.4));
         self.toast(format!("Spawned {kind}"), "", 2.0);
     }
