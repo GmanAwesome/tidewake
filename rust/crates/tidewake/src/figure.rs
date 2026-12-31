@@ -20,6 +20,8 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         creature_pose(kind, pose)
     };
     apply_body_tells(kind, pose, &mut mesh);
+    apply_head_look(kind, pose.head_yaw_offset, &mut mesh);
+    apply_persona_look(pose, &mut mesh);
     let s: f32 = match kind {
         "brute" => 1.7,
         "skywhale" => 3.4,
@@ -27,7 +29,7 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         "skyjelly" => 1.35,
         "cloudray" => 2.1,
         _ => 1.0,
-    };
+    } * pose.size_mul;
     if (s - 1.0).abs() > 0.001 {
         for v in &mut mesh.verts {
             v.pos[0] *= s;
@@ -36,6 +38,48 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         }
     }
     mesh
+}
+
+fn apply_persona_look(pose: &MobPose, mesh: &mut CpuMesh) {
+    let value = 1.0 + pose.tint_value;
+    let hue = pose.tint_hue;
+    for v in &mut mesh.verts {
+        v.col[0] = (v.col[0] * value + hue).clamp(0.05, 1.0);
+        v.col[1] = (v.col[1] * value).clamp(0.05, 1.0);
+        v.col[2] = (v.col[2] * value - hue * 0.6).clamp(0.05, 1.0);
+    }
+}
+
+/// Rotate only head/neck vertices so a glance never yaws the whole body.
+fn apply_head_look(kind: &str, head_yaw: f32, mesh: &mut CpuMesh) {
+    if head_yaw.abs() < 1e-4 {
+        return;
+    }
+    let (y0, z_cut) = match kind {
+        "woolhop" => (0.52, -0.18),
+        "pebblebeak" => (0.46, -0.08),
+        "mossback" | "mossturtle" => (0.14, -0.38),
+        "gloomling" | "brute" => (0.50, -0.08),
+        "skywhale" => (0.28, -1.05),
+        "fairy" => (0.08, 0.04),
+        "skyjelly" => (0.48, 0.20),
+        "cloudray" => (0.10, -0.48),
+        "crystalbeetle" => (0.12, -0.08),
+        "islekit" => (0.20, -0.10),
+        "guide" => (1.02, 0.22),
+        _ => (0.50, -0.10),
+    };
+    let (s, c) = (head_yaw.sin(), head_yaw.cos());
+    for v in &mut mesh.verts {
+        if v.pos[1] >= y0 && v.pos[2] <= z_cut {
+            let (x, z) = (v.pos[0], v.pos[2]);
+            v.pos[0] = x * c - z * s;
+            v.pos[2] = x * s + z * c;
+            let (nx, nz) = (v.nrm[0], v.nrm[2]);
+            v.nrm[0] = nx * c - nz * s;
+            v.nrm[2] = nx * s + nz * c;
+        }
+    }
 }
 
 fn apply_body_tells(kind: &str, pose: &MobPose, mesh: &mut CpuMesh) {
@@ -122,12 +166,12 @@ pub fn guide(color: [f32; 3], time: f32) -> CpuMesh {
 }
 
 fn creature_pose(kind: &str, pose: &MobPose) -> CpuMesh {
-    let time = pose.t;
+    let time = pose.t * pose.gait_mul + pose.anim_phase;
     let walking = pose.walking;
-    let swing = if walking { (time * 9.0).sin() * 0.09 } else { 0.0 };
+    let swing = if walking { (time * 9.0).sin() * 0.09 * pose.bob_mul } else { 0.0 };
     let mut mesh = CpuMesh { verts: Vec::new(), idx: Vec::new() };
     match kind {
-        "woolhop" => woolhop(&mut mesh, swing),
+        "woolhop" => woolhop(&mut mesh, swing, walking, time),
         "pebblebeak" => pebblebeak(&mut mesh, time, walking, pose),
         "mossback" => mossback(&mut mesh, swing, [0.46, 0.68, 0.42], [0.72, 0.66, 0.50], false, pose.head_yaw_offset),
         "mossturtle" => mossback(&mut mesh, swing, [0.40, 0.62, 0.38], [0.74, 0.68, 0.50], true, pose.head_yaw_offset),
@@ -145,23 +189,24 @@ fn creature_pose(kind: &str, pose: &MobPose) -> CpuMesh {
         "crystalbeetle" => beetle(&mut mesh, time, walking, pose.wing_phase),
         "islekit" => islekit(&mut mesh, time, walking, pose),
         "guide" => return guide(guide_color("Willow"), time),
-        _ => woolhop(&mut mesh, swing),
+        _ => woolhop(&mut mesh, swing, walking, time),
     }
     mesh
 }
 
-fn woolhop(mesh: &mut CpuMesh, swing: f32) {
+fn woolhop(mesh: &mut CpuMesh, swing: f32, walking: bool, time: f32) {
     let fluff = [0.99, 0.95, 0.90];
     let face = [0.40, 0.32, 0.36];
+    let bob = if walking { (time * 9.0).sin().abs() * 0.025 } else { 0.0 }; // 2.5 cm walk bob
     let legs = [(-0.22, -0.25, swing), (0.22, -0.25, -swing), (-0.22, 0.25, -swing), (0.22, 0.25, swing)];
     for (x, z, s) in legs {
         prisms(mesh, &[x], &[z], s.max(0.0), 0.36 + s, 0.08, face, face);
     }
-    prisms(mesh, &[0.0], &[0.02], 0.32, 0.86, 0.50, fluff, scale(fluff, 0.92));
-    prisms(mesh, &[0.0], &[0.02], 0.86, 0.96, 0.36, fluff, scale(fluff, 0.92));
-    prisms(mesh, &[0.0], &[-0.52], 0.58, 0.98, 0.22, face, face);
-    prisms(mesh, &[0.0], &[-0.48], 0.98, 1.06, 0.18, fluff, fluff);
-    prisms(mesh, &[-0.1, 0.1], &[-0.71, -0.71], 0.80, 0.86, 0.035, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
+    prisms(mesh, &[0.0], &[0.02], 0.32 + bob, 0.86 + bob, 0.50, fluff, scale(fluff, 0.92));
+    prisms(mesh, &[0.0], &[0.02], 0.86 + bob, 0.96 + bob, 0.36, fluff, scale(fluff, 0.92));
+    prisms(mesh, &[0.0], &[-0.52], 0.58 + bob, 0.98 + bob, 0.22, face, face);
+    prisms(mesh, &[0.0], &[-0.48], 0.98 + bob, 1.06 + bob, 0.18, fluff, fluff);
+    prisms(mesh, &[-0.1, 0.1], &[-0.71, -0.71], 0.80 + bob, 0.86 + bob, 0.035, [0.1, 0.1, 0.1], [0.1, 0.1, 0.1]);
 }
 
 fn pebblebeak(mesh: &mut CpuMesh, time: f32, walking: bool, pose: &MobPose) {
@@ -347,11 +392,12 @@ pub fn place(mesh: &CpuMesh, yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh
     place_posed(mesh, yaw, 0.0, 0.0, feet, cam)
 }
 
-/// Yaw, then bank-roll around the facing axis, then a small head-look yaw.
+/// Yaw, then bank-roll around the facing axis. Head look is applied on the mesh, not here.
 pub fn place_posed(mesh: &CpuMesh, yaw: f32, bank_roll: f32, head_yaw: f32, feet: [f64; 3], cam: [f64; 3]) -> CpuMesh {
+    let _ = head_yaw;
     // yaw 0 looks along -z, which is the face. Matches Python `models.rot_matrix`
     // (yaw about Y with the sign flipped so positive yaw turns toward +x).
-    let ang = yaw + head_yaw * 0.35;
+    let ang = yaw;
     let (s, c) = (ang.sin(), ang.cos());
     let (rs, rc) = (bank_roll.sin(), bank_roll.cos());
     let mut out = CpuMesh { verts: Vec::with_capacity(mesh.verts.len()), idx: mesh.idx.clone() };
@@ -490,6 +536,7 @@ mod tests {
                 x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, t: 0.2, squash: 1.0, bank_roll: 0.0,
                 head_yaw_offset: 0.0, wing_phase: 1.8, tuck_amount: 0.0, pulse_phase: 0.1,
                 state_timer: 0.0, behavior_state: BehaviorState::Idle, walking,
+                size_mul: 1.0, tint_value: 0.0, tint_hue: 0.0, gait_mul: 1.0, bob_mul: 1.0, anim_phase: 0.0,
             };
             mob_mesh_pose(kind, None, &pose)
         };

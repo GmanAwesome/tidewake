@@ -1,0 +1,139 @@
+//! woolhop movement.
+
+use crate::mobs::Mob;
+use crate::player::Cells;
+
+use super::super::*;
+
+pub(crate) fn woolhop<W: Cells + ?Sized>(
+    mob: &mut Mob,
+    dt: f32,
+    world: &W,
+    sense: &MobSense,
+    herd: &[HerdMate],
+) -> Drive {
+    let p = mob.species.params();
+    let dist = player_dist(mob, sense);
+    let spooked_friend = herd.iter().any(|m| {
+        m.id != mob.id && m.species == Species::Woolhop && m.fleeing && (m.x - mob.x).hypot(m.z - mob.z) < 8.0
+    });
+    if (dist < p.shy as f64 && (sense.sprinting || sense.player_speed > 5.0)) || spooked_friend || mob.panic > 0.0 {
+        if mob.behavior_state != BehaviorState::Flee {
+            enter(mob, BehaviorState::Flee, 1.4 + rng(mob, 1) * 0.8);
+            roll_on_enter(mob, 2);
+            mob.panic = mob.panic.max(1.2);
+            mob.startle_hopped = false;
+        }
+    }
+
+    if mob.behavior_state == BehaviorState::Flee {
+        let away = yaw_toward(sense.px, sense.pz, mob.x, mob.z)
+            + (mob.ai_roll - 0.5) * 0.7;
+        let (dx, dz) = dest_along(mob, away, 6.0);
+        set_dest(mob, dx, dz);
+        if mob.state_timer <= 0.0 {
+            enter(mob, BehaviorState::Graze, 1.2);
+            mob.startle_hopped = false;
+        }
+        let mut drive = Drive::ground(away, p.flee_speed);
+        if !mob.startle_hopped && mob.on_ground {
+            drive.vertical = Vertical::Launch(p.hop_vy);
+            mob.startle_hopped = true;
+            mob.hop_cd = 5.0;
+        }
+        return drive;
+    }
+
+    if sense.holds_treat() && dist < 9.0 {
+        let toward = yaw_toward(mob.x, mob.z, sense.px, sense.pz);
+        if dist > 1.6 {
+            enter(mob, BehaviorState::Cruise, 0.6);
+            set_dest(mob, sense.px, sense.pz);
+            return Drive::ground(toward, p.cruise_speed * 1.15);
+        }
+        mob.dest = None;
+        enter(mob, BehaviorState::Graze, 0.7);
+        return Drive::ground(toward, 0.0).with_look(toward);
+    }
+
+    let herd_near = herd_centroid(mob, herd, Species::Woolhop, 11.0);
+    if let Some((cx, cz, n)) = herd_near {
+        if n >= 1 && mob.persona.sociability > 0.42 {
+            if mob.flock_hold <= 0.0 {
+                mob.flock_x = cx;
+                mob.flock_z = cz;
+                mob.flock_hold = 0.85;
+            }
+            let spread = (mob.x - mob.flock_x).hypot(mob.z - mob.flock_z);
+            if spread > 4.5 && mob.behavior_state != BehaviorState::Flock {
+                enter(mob, BehaviorState::Flock, 1.4);
+            }
+            if spread < 3.2 && mob.behavior_state == BehaviorState::Flock {
+                enter(mob, BehaviorState::Graze, 1.6);
+                mob.dest = None;
+            }
+            if mob.behavior_state == BehaviorState::Flock {
+                set_dest(mob, mob.flock_x, mob.flock_z);
+                if mob.state_timer <= 0.0 {
+                    enter(mob, BehaviorState::Cruise, 1.2);
+                }
+                return Drive::ground(yaw_toward(mob.x, mob.z, mob.flock_x, mob.flock_z), p.cruise_speed);
+            }
+        }
+    }
+
+    let happy = sense.dusk < 0.35
+        && on_graze(world, mob)
+        && herd_near.map(|(_, _, n)| n >= 1).unwrap_or(false)
+        && mob.hop_cd <= 0.0
+        && mob.on_ground
+        && matches!(mob.behavior_state, BehaviorState::Graze | BehaviorState::Idle);
+
+    match mob.behavior_state {
+        BehaviorState::Cruise | BehaviorState::Hop => {
+            if mob.dest.is_none() || control::arrived(mob, mob.dest.unwrap()) || mob.state_timer <= 0.0 {
+                let graze = on_graze(world, mob) && rng(mob, 3) < 0.55;
+                let grazer = matches!(mob.persona.quirk, crate::mob_ai::Quirk::Grazer);
+                let wander = matches!(mob.persona.quirk, crate::mob_ai::Quirk::Wanderer);
+                if graze || grazer {
+                    enter(mob, BehaviorState::Graze, if grazer { 3.2 } else { 1.4 } + rng(mob, 4) * 1.6);
+                } else {
+                    enter(mob, BehaviorState::Idle, if wander { 0.35 } else { 1.1 } + rng(mob, 5) * 1.2);
+                }
+                mob.dest = None;
+                Drive::ground(mob.desired_yaw, 0.0)
+            } else {
+                Drive::ground(mob.desired_yaw, p.cruise_speed)
+            }
+        }
+        BehaviorState::Graze | BehaviorState::Idle => {
+            if happy {
+                mob.hop_cd = 5.0 + rng(mob, 42) * 3.0;
+                let mut drive = Drive::ground(mob.desired_yaw, 0.0);
+                drive.vertical = Vertical::Launch(p.hop_vy);
+                return drive;
+            }
+            if mob.state_timer <= 0.0 {
+                let turn = (rng(mob, 6) - 0.5) * 1.8;
+                face(mob, mob.desired_yaw + turn);
+                tether_yaw(mob);
+                let wander = matches!(mob.persona.quirk, crate::mob_ai::Quirk::Wanderer);
+                let grazer = matches!(mob.persona.quirk, crate::mob_ai::Quirk::Grazer);
+                let cruise = if wander { 2.8 } else if grazer { 0.9 } else { 1.6 } + rng(mob, 43) * 1.2;
+                enter(mob, BehaviorState::Cruise, cruise);
+                let reach = if wander { 5.5 } else { 1.6 } + mob.persona.wander_radius as f64 * 0.25;
+                let (dx, dz) = dest_along(mob, mob.desired_yaw, reach + rng(mob, 44) as f64 * 1.4);
+                set_dest(mob, dx, dz);
+            }
+            let _ = dt;
+            Drive::ground(mob.desired_yaw, 0.0)
+        }
+        _ => {
+            enter(mob, BehaviorState::Cruise, 1.8);
+            let (dx, dz) = dest_along(mob, mob.desired_yaw, 3.0);
+            set_dest(mob, dx, dz);
+            Drive::ground(mob.desired_yaw, p.cruise_speed)
+        }
+    }
+}
+
