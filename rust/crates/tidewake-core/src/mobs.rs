@@ -97,6 +97,8 @@ pub struct Mob {
     pub fidget: Option<crate::mob_ai::Fidget>,
     pub fidget_timer: f32,
     pub fidget_hold: f32,
+    pub goal_move: Option<crate::mob_ai::goals::GoalId>,
+    pub goal_look: Option<crate::mob_ai::goals::GoalId>,
 }
 
 /// Interpolated pose the renderer reads. Animation phases travel with xyz so
@@ -222,6 +224,7 @@ impl Mob {
             dest: None, jump_cd: 0.0, hop_cd: 1.5, startle_hopped: false,
             persona: crate::mob_ai::Persona::from_seed(0, 0, species),
             fidget: None, fidget_timer: 2.0, fidget_hold: 0.0,
+            goal_move: None, goal_look: None,
         }
     }
 
@@ -1183,8 +1186,59 @@ mod tests {
         }
     }
 
+    fn yaw_metrics(kind: &'static str, world: &impl Cells, x: f64, y: f64, z: f64, yaw: f32, secs: f32) -> (u32, f32) {
+        let mut m = Mob::new(kind, x, y, z, yaw);
+        m.id = 17;
+        m.on_ground = true;
+        m.world_seed = 99;
+        m.persona = crate::mob_ai::Persona::from_seed(99, 17, m.species);
+        let dt = 1.0 / 60.0;
+        let steps = (secs / dt) as i32;
+        let mut last_sign = 0i32;
+        let mut last_flip_t = -10.0f32;
+        let mut flips = 0u32;
+        let mut max_rate = 0.0f32;
+        let mut t = 0.0f32;
+        let mut prev = m.yaw;
+        for _ in 0..steps {
+            m.update(dt, world, 80.0, y, 80.0, 0.15, true);
+            let d = mob_ai::ang_delta(prev, m.yaw);
+            max_rate = max_rate.max(d.abs() / dt);
+            if d.abs() > 10.0f32.to_radians() {
+                let sign = if d > 0.0 { 1 } else { -1 };
+                if last_sign != 0 && sign != last_sign && t - last_flip_t <= 0.5 {
+                    flips += 1;
+                }
+                last_sign = sign;
+                last_flip_t = t;
+            }
+            prev = m.yaw;
+            t += dt;
+        }
+        (flips, max_rate)
+    }
+
     #[test]
-    fn woolhop_wander_jump_rate_print() {
+    fn ground_mobs_do_not_shake_yaw_on_flat_or_cliff() {
+        let floor = Floor;
+        let cliff = Cliff;
+        let surface = 48.0 * LAYER;
+        let cliff_y = 46.0 * LAYER;
+        for kind in ["woolhop", "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit", "gloomling", "brute"] {
+            let species = Species::from_kind(kind);
+            let persona = crate::mob_ai::Persona::from_seed(99, 17, species);
+            let limit = species.params().turn_rate * persona.turn_mul + 0.05;
+            let (flat_flips, flat_rate) = yaw_metrics(kind, &floor, 0.0, surface + 0.001, 0.0, 0.3, 10.0);
+            let (cliff_flips, cliff_rate) = yaw_metrics(kind, &cliff, 0.0, cliff_y + 0.001, 0.0, std::f32::consts::FRAC_PI_2, 10.0);
+            assert_eq!(flat_flips, 0, "{kind} flat yaw flips {flat_flips}");
+            assert_eq!(cliff_flips, 0, "{kind} cliff yaw flips {cliff_flips}");
+            assert!(flat_rate <= limit, "{kind} flat yaw rate {flat_rate} > {limit}");
+            assert!(cliff_rate <= limit, "{kind} cliff yaw rate {cliff_rate} > {limit}");
+        }
+    }
+
+    #[test]
+    fn woolhop_wanders_with_few_hops_and_no_double_hop() {
         let world = Floor;
         let surface = 48.0 * LAYER;
         let mut hop = Mob::new("woolhop", 0.0, surface + 0.001, 0.0, 0.0);
@@ -1209,9 +1263,85 @@ mod tests {
             }
             was_ground = hop.on_ground;
         }
-        println!("STEP2 woolhop jumps={jumps} jumps_per_s={:.3} double={double}", jumps as f32 / 10.0);
         assert!(jumps as f32 / 10.0 < 0.3, "jumps/s {}", jumps as f32 / 10.0);
-        assert_eq!(double, 0);
+        assert_eq!(double, 0, "woolhop double-hopped on landing");
+    }
+
+    fn coeff_var(values: &[f32]) -> f32 {
+        let n = values.len() as f32;
+        let mean = values.iter().sum::<f32>() / n;
+        if mean.abs() < 1e-6 {
+            return 0.0;
+        }
+        let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+        var.sqrt() / mean.abs()
+    }
+
+    #[test]
+    fn eight_woolhops_diverge_over_two_minutes() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut store = MobStore::new();
+        store.world_seed = 42;
+        for i in 0..8 {
+            let mut m = Mob::new("woolhop", (i as f64) * 1.4, surface + 0.001, 0.0, 0.0);
+            m.on_ground = true;
+            store.push(m);
+        }
+        let dt = 1.0 / 20.0;
+        let steps = (120.0 / dt) as i32;
+        let mut speeds = vec![0.0f32; 8];
+        let mut idle = vec![0.0f32; 8];
+        let mut turns = vec![0.0f32; 8];
+        let mut prev_yaw = vec![0.0f32; 8];
+        for (i, mob) in store.iter().enumerate() {
+            prev_yaw[i] = mob.yaw;
+        }
+        for _ in 0..steps {
+            store.update_all(dt, &world, &MobSense::at(80.0, surface, 80.0, 0.1, true));
+            for (i, mob) in store.iter().enumerate() {
+                speeds[i] += mob.vx.hypot(mob.vz) as f32;
+                if !mob.walking {
+                    idle[i] += 1.0;
+                }
+                if mob_ai::ang_delta(prev_yaw[i], mob.yaw).abs() > 0.08 {
+                    turns[i] += 1.0;
+                }
+                prev_yaw[i] = mob.yaw;
+            }
+        }
+        for i in 0..8 {
+            speeds[i] /= steps as f32;
+            idle[i] /= steps as f32;
+            turns[i] /= 120.0;
+        }
+        let cv_speed = coeff_var(&speeds);
+        let cv_idle = coeff_var(&idle);
+        let cv_turn = coeff_var(&turns);
+        assert!(cv_speed >= 0.15, "speed CV {cv_speed} speeds {speeds:?}");
+        assert!(cv_idle >= 0.15, "idle CV {cv_idle} idle {idle:?}");
+        assert!(cv_turn >= 0.15, "turn CV {cv_turn} turns {turns:?}");
+    }
+
+    #[test]
+    fn same_world_seed_replays_identically() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let run = || {
+            let mut store = MobStore::new();
+            store.world_seed = 7;
+            for i in 0..3 {
+                let mut m = Mob::new("pebblebeak", i as f64 * 2.0, surface + 0.001, 0.5, 0.2);
+                m.on_ground = true;
+                store.push(m);
+            }
+            let sense = MobSense::at(12.0, surface, 4.0, 0.2, true);
+            for _ in 0..180 {
+                store.update_all(1.0 / 60.0, &world, &sense);
+            }
+            store.iter().map(|m| (m.id, m.x, m.z, m.yaw, m.behavior_state, m.tick)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(), run());
     }
 
     /// Island top at layer 45 (surface 46), then a 5-layer drop for q > 1.

@@ -8,7 +8,8 @@ use crate::hex::cell_at;
 use crate::mobs::Mob;
 use crate::player::Cells;
 
-use super::{facing, support_y, yaw_toward, Drive, Vertical};
+use super::nav::support_y;
+use super::{facing, yaw_toward, Drive, Vertical};
 
 const ARRIVE_M: f64 = 0.55;
 const STEP_PROBE: f64 = 0.95;
