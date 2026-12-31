@@ -206,6 +206,10 @@ pub(crate) struct Game {
     pub(crate) hide_hud: bool,
     pub(crate) pool: pool::Pool,
     pub(crate) queued: std::collections::HashSet<(i32, i32)>,
+    /// Columns that currently have meshes uploaded to the GPU.
+    pub(crate) drawn_columns: std::collections::HashSet<(i32, i32)>,
+    /// Last `(view, far)` the streamer applied. `None` until the first tick.
+    last_stream_radii: Option<(i32, i32)>,
     pub(crate) world_version: u64,
     pub(crate) edit_version: u64,
     pub(crate) cache: tidewake_core::cache::ChunkCache,
@@ -374,6 +378,8 @@ impl Game {
             hide_hud: false,
             pool: pool::Pool::new(),
             queued: std::collections::HashSet::new(),
+            drawn_columns: std::collections::HashSet::new(),
+            last_stream_radii: None,
             world_version: 1,
             edit_version: 0,
             cache: tidewake_core::cache::ChunkCache::new(256),
@@ -804,6 +810,7 @@ impl Game {
 
         if self.drop_sections {
             world.clear_sections();
+            self.drawn_columns.clear();
             self.drop_sections = false;
         }
         if self.pinned_cam.is_some() {
@@ -816,8 +823,37 @@ impl Game {
             self.profile.rebuild_beacons = 0.0;
         }
         let t_drain = self.profile_clock();
-        self.poll_jobs();
+        self.stream_tick(Some(world));
         self.note_phase(|p| p.chunk_drain = t_drain.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0));
+
+        self.fps_t += dt;
+        self.fps_n += 1;
+        if self.fps_t >= 0.5 {
+            self.shown_fps = self.fps_n as f32 / self.fps_t;
+            self.fps_t = 0.0;
+            self.fps_n = 0;
+        }
+        if self.screen == Screen::Loading && self.load_err.is_none() {
+            let ready = self.chunks.keys().filter(|(a, b)| (a - cq).abs().max((b - cr).abs()) <= 2).count();
+            self.load_frac = (ready as f32 / 25.0).clamp(0.0, 1.0);
+            if ready >= 25 && std::env::var("TIDEWAKE_HOLD").ok().as_deref() != Some("loading") {
+                if self.fresh_sky {
+                    self.settle_new_sky_spawn();
+                    self.fresh_sky = false;
+                }
+                self.load_frac = 1.0;
+                self.screen = Screen::Play;
+                log::info!("sky ready, walking");
+            }
+        }
+    }
+
+    /// Load, unload, and remesh columns for the current camera and radii.
+    /// `world` is absent in tests that have no GPU window.
+    pub(crate) fn stream_tick(&mut self, mut world: Option<&mut RenderWorld>) {
+        self.poll_jobs();
+        self.apply_stream_radii(world.as_deref_mut());
+        let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let (view, far) = self.stream_radii();
         let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z, view, far);
         let mut made = 0;
@@ -848,11 +884,7 @@ impl Game {
                 > tidewake_core::stream::keep_radius(far)
         }).collect();
         for key in &gone {
-            if let Some(slot) = self.chunks.remove(key) {
-                self.drop_column_beacons(*key);
-                self.cache.insert(slot.cpu);
-                world.remove_column(key.0, key.1);
-            }
+            self.unload_column(*key, world.as_deref_mut());
         }
         if !gone.is_empty() {
             self.despawn_mobs();
@@ -883,7 +915,7 @@ impl Game {
                             slot.dirty = true;
                             slot.pending.clear();
                         }
-                    } else {
+                    } else if let Some(world) = world.as_deref_mut() {
                         self.upload_sections(world, key, lod, &ready, replace);
                         if replace {
                             if let Some(slot) = self.chunks.get_mut(&key) {
@@ -891,6 +923,8 @@ impl Game {
                             }
                         }
                         uploaded += 1;
+                    } else if let Some(slot) = self.chunks.get_mut(&key) {
+                        slot.ready = Some((edit, ready, replace));
                     }
                 }
             }
@@ -937,25 +971,55 @@ impl Game {
                 slot.dirty = !slot.pending.is_empty();
             }
         }
+    }
 
-        self.fps_t += dt;
-        self.fps_n += 1;
-        if self.fps_t >= 0.5 {
-            self.shown_fps = self.fps_n as f32 / self.fps_t;
-            self.fps_t = 0.0;
-            self.fps_n = 0;
+    /// When detail or far distance changes, drop columns past the new keep
+    /// radius, ignore pending work outside the new load radius, and remesh
+    /// any column whose LOD flag no longer matches.
+    fn apply_stream_radii(&mut self, world: Option<&mut RenderWorld>) {
+        let radii = self.stream_radii();
+        if self.last_stream_radii == Some(radii) {
+            return;
         }
-        if self.screen == Screen::Loading && self.load_err.is_none() {
-            let ready = self.chunks.keys().filter(|(a, b)| (a - cq).abs().max((b - cr).abs()) <= 2).count();
-            self.load_frac = (ready as f32 / 25.0).clamp(0.0, 1.0);
-            if ready >= 25 && std::env::var("TIDEWAKE_HOLD").ok().as_deref() != Some("loading") {
-                if self.fresh_sky {
-                    self.settle_new_sky_spawn();
-                    self.fresh_sky = false;
-                }
-                self.load_frac = 1.0;
-                self.screen = Screen::Play;
-                log::info!("sky ready, walking");
+        self.last_stream_radii = Some(radii);
+        let (view, far) = radii;
+        let keep = tidewake_core::stream::keep_radius(far);
+        let load = tidewake_core::stream::load_radius(far);
+        let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
+            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z) > keep
+        }).collect();
+        let mut world = world;
+        for key in &gone {
+            self.unload_column(*key, world.as_deref_mut());
+        }
+        if !gone.is_empty() {
+            self.despawn_mobs();
+        }
+        self.queued.retain(|key| {
+            self.chunks.contains_key(key)
+                || tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z) <= load
+        });
+        let queued = self.queued.clone();
+        let loaded: std::collections::HashSet<(i32, i32)> = self.chunks.keys().copied().collect();
+        self.pool.retain_queued(|key| loaded.contains(&key) || queued.contains(&key));
+        for (key, slot) in self.chunks.iter_mut() {
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
+            if slot.lod != lod {
+                slot.lod = lod;
+                slot.dirty = true;
+                slot.pending.clear();
+                slot.ready = None;
+            }
+        }
+    }
+
+    fn unload_column(&mut self, key: (i32, i32), world: Option<&mut RenderWorld>) {
+        if let Some(slot) = self.chunks.remove(&key) {
+            self.drop_column_beacons(key);
+            self.cache.insert(slot.cpu);
+            self.drawn_columns.remove(&key);
+            if let Some(world) = world {
+                world.remove_column(key.0, key.1);
             }
         }
     }
@@ -963,6 +1027,8 @@ impl Game {
     pub(crate) fn forget_world(&mut self) {
         self.chunks.clear();
         self.queued.clear();
+        self.drawn_columns.clear();
+        self.last_stream_radii = None;
         self.cache.clear();
         self.world_version = self.world_version.wrapping_add(1);
         self.edit_version = self.edit_version.wrapping_add(1);
@@ -2244,6 +2310,11 @@ impl Game {
             }
             match job.result {
                 Ok(pool::Built::Column { mut chunk }) => {
+                    let (_, far) = self.stream_radii();
+                    let dist = tidewake_core::stream::column_distance(job.key.0, job.key.1, self.cam.x, self.cam.z);
+                    if dist > tidewake_core::stream::load_radius(far) {
+                        continue;
+                    }
                     self.save.apply_edits(&mut chunk);
                     self.insert_ready(job.key, chunk);
                     // The worker meshed this column against air, which emits vertical
@@ -2442,6 +2513,7 @@ impl Game {
                 world.upsert_section(section, offset, data);
             }
         }
+        self.drawn_columns.insert(key);
         if let Some(slot) = self.chunks.get_mut(&key) {
             slot.lod = lod;
             let neighbors_changed = slot.mesh_stamp != slot.snap_stamp;
@@ -3027,6 +3099,93 @@ mod settings_world {
         let after = std::fs::read(&path).expect("saved sky");
         assert_eq!(before, after);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stream_radii {
+    use super::{Game, Screen};
+    use tidewake_core::chunk::Chunk;
+    use tidewake_core::stream::{column_distance, is_lod, keep_radius};
+
+    fn place_column(game: &mut Game, key: (i32, i32), view: i32) {
+        game.insert_ready(key, Chunk::blank(key.0, key.1));
+        if let Some(slot) = game.chunks.get_mut(&key) {
+            slot.dirty = false;
+            slot.ready = None;
+            slot.pending.clear();
+            slot.lod = is_lod(key.0, key.1, game.cam.x, game.cam.z, view);
+        }
+        game.drawn_columns.insert(key);
+    }
+
+    fn fill_view(game: &mut Game, far: i32) {
+        // A 45-chunk disk is thousands of 704-layer columns. Place the columns a
+        // load at that radius would keep: the near field, the LOD band, and a
+        // ring past the later keep radius of 8.
+        let samples = [
+            (0, 0),
+            (1, 0),
+            (6, 0),
+            (8, -10),
+            (9, 0),
+            (12, 0),
+            (20, 0),
+            (30, 4),
+            (0, 40),
+        ];
+        for key in samples {
+            if column_distance(key.0, key.1, game.cam.x, game.cam.z) <= keep_radius(far) {
+                place_column(game, key, game.prefs.view_distance);
+            }
+        }
+        for slot in game.chunks.values_mut() {
+            slot.dirty = false;
+            slot.ready = None;
+            slot.pending.clear();
+        }
+        game.queued.insert((30, 4));
+    }
+
+    #[test]
+    fn lowering_view_and_far_from_45_to_8_unloads_and_relods() {
+        let mut game = Game::boot();
+        game.cam.x = 0.0;
+        game.cam.z = 0.0;
+        game.prefs.view_distance = 45;
+        game.prefs.far_distance = 45;
+        fill_view(&mut game, 45);
+        game.stream_tick(None);
+        assert!(game.chunks.contains_key(&(20, 0)), "far column from the 45 load should still be present");
+        assert!(game.drawn_columns.contains(&(20, 0)));
+
+        game.screen = Screen::Settings;
+        game.menu_from = Screen::Pause;
+        game.prefs.view_distance = 8;
+        game.prefs.far_distance = 8;
+        assert!(game.in_world(), "in-world Settings must keep streaming the live sky");
+        game.stream_tick(None);
+
+        let keep = keep_radius(8);
+        for key in game.chunks.keys() {
+            let dist = column_distance(key.0, key.1, game.cam.x, game.cam.z);
+            assert!(dist <= keep, "loaded column {key:?} dist {dist} beyond keep {keep}");
+        }
+        for key in &game.drawn_columns {
+            let dist = column_distance(key.0, key.1, game.cam.x, game.cam.z);
+            assert!(dist <= keep, "drawn column {key:?} dist {dist} beyond keep {keep}");
+        }
+        for (key, slot) in &game.chunks {
+            let want = is_lod(key.0, key.1, game.cam.x, game.cam.z, 8);
+            assert_eq!(slot.lod, want, "column {key:?} lod {} want {want}", slot.lod);
+        }
+        for key in &game.queued {
+            let dist = column_distance(key.0, key.1, game.cam.x, game.cam.z);
+            assert!(
+                dist <= tidewake_core::stream::load_radius(8) || dist <= keep,
+                "queued column {key:?} dist {dist} still pending after shrink"
+            );
+        }
     }
 }
 

@@ -127,6 +127,14 @@ impl Pool {
     pub fn drain(&self) -> Vec<Finished> {
         std::mem::take(&mut *self.shared.done.lock().unwrap())
     }
+
+    /// Drop queued work the streamer no longer wants. In-flight jobs still finish
+    /// and are ignored later if their column is out of range.
+    pub fn retain_queued(&self, keep: impl Fn((i32, i32)) -> bool) {
+        let mut q = self.shared.queue.lock().unwrap();
+        let kept: BinaryHeap<Order> = std::mem::take(&mut *q).into_iter().filter(|order| keep(order.key)).collect();
+        *q = kept;
+    }
 }
 
 impl Drop for Pool {
