@@ -33,9 +33,16 @@ use crate::sfx::{self, Cue};
 const EYE_FALLBACK: f64 = EYE;
 
 const GEN_PER_FRAME: usize = 2;
+/// Far columns use the coarse generator, so the ring can fill faster than detail.
+const LOD_GEN_PER_FRAME: usize = 6;
 const UPLOAD_PER_FRAME: usize = 3;
+/// LOD meshes are cheap run-length prisms; upload a few whole far columns each frame.
+const LOD_UPLOAD_PER_FRAME: usize = 6;
 /// Section snapshots built on the main thread each frame. Nearest first.
 const REMESH_PER_FRAME: usize = 4;
+/// Whole far columns remeshed per frame. A 1000-layer column holds many sections,
+/// so the near 4-section cap would leave the LOD band empty for a long time.
+const LOD_REMESH_COLUMNS: usize = 3;
 const FAR_CAP: i32 = FAR_DISTANCE_MAX;
 
 pub(crate) struct Keys {
@@ -211,6 +218,9 @@ pub(crate) struct Game {
     pub(crate) queued: std::collections::HashSet<(i32, i32)>,
     /// Columns that currently have meshes uploaded to the GPU.
     pub(crate) drawn_columns: std::collections::HashSet<(i32, i32)>,
+    /// Headless stand-in for GPU sections so tests can count uploaded LOD meshes.
+    /// `(opaque, cutout, translucent)`.
+    pub(crate) cpu_sections: HashMap<tidewake_render::SectionKey, (bool, bool, bool)>,
     /// Last `(view, far)` the streamer applied. `None` until the first tick.
     last_stream_radii: Option<(i32, i32)>,
     pub(crate) world_version: u64,
@@ -391,6 +401,7 @@ impl Game {
             pool: pool::Pool::new(),
             queued: std::collections::HashSet::new(),
             drawn_columns: std::collections::HashSet::new(),
+            cpu_sections: HashMap::new(),
             last_stream_radii: None,
             world_version: 1,
             edit_version: 0,
@@ -913,6 +924,7 @@ impl Game {
         if self.drop_sections {
             world.clear_sections();
             self.drawn_columns.clear();
+            self.cpu_sections.clear();
             self.drop_sections = false;
         }
         if self.pinned_cam.is_some() {
@@ -967,28 +979,53 @@ impl Game {
             }
         }
         let mut made = 0;
+        let mut made_lod = 0;
         for key in &want {
             if self.load_err.is_some() {
                 break;
             }
-            if self.chunks.contains_key(key) || self.queued.contains(key) {
+            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
+            if let Some(slot) = self.chunks.get(key) {
+                // Walking into a coarse far column rebuilds the full detail mesh.
+                if !lod && slot.cpu.coarse && !self.queued.contains(key) && made < GEN_PER_FRAME {
+                    let dist = tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z);
+                    let tutorial = self.tutorial && !self.menu_world;
+                    let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
+                    self.pool.push(dist, *key, self.world_version, self.edit_version, tutorial, seed, self.settings, false);
+                    self.queued.insert(*key);
+                    made += 1;
+                }
                 continue;
             }
-            if made >= GEN_PER_FRAME {
-                break;
+            if self.queued.contains(key) {
+                continue;
+            }
+            if lod {
+                if made_lod >= LOD_GEN_PER_FRAME {
+                    continue;
+                }
+            } else if made >= GEN_PER_FRAME {
+                continue;
             }
             if let Some(mut cpu) = self.cache.clone_of(key.0, key.1) {
-                self.save.apply_edits(&mut cpu);
-                self.insert_ready(*key, cpu);
-                continue;
+                if cpu.coarse && !lod {
+                    // Cached far voxels are missing caves and trees. Rebuild detail.
+                } else {
+                    self.save.apply_edits(&mut cpu);
+                    self.insert_ready(*key, cpu);
+                    continue;
+                }
             }
             let dist = tidewake_core::stream::column_distance(key.0, key.1, self.cam.x, self.cam.z);
-            let lod = tidewake_core::stream::is_lod(key.0, key.1, self.cam.x, self.cam.z, view);
             let tutorial = self.tutorial && !self.menu_world;
             let seed = if self.menu_world { self.gen.seed } else { self.save.seed };
             self.pool.push(dist, *key, self.world_version, self.edit_version, tutorial, seed, self.settings, lod);
             self.queued.insert(*key);
-            made += 1;
+            if lod {
+                made_lod += 1;
+            } else {
+                made += 1;
+            }
         }
         let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
             !self.rescue_pins.contains(k)
@@ -1003,7 +1040,9 @@ impl Game {
         }
 
         let mut uploaded = 0;
+        let mut uploaded_lod = 0;
         let mut snaps_left = REMESH_PER_FRAME;
+        let mut lod_cols_left = LOD_REMESH_COLUMNS;
         let mut keys: Vec<(f64, (i32, i32))> = self
             .chunks
             .iter()
@@ -1020,34 +1059,46 @@ impl Game {
                     slot.pending.clear();
                 }
             }
-            if uploaded < UPLOAD_PER_FRAME {
+            let upload_cap = if lod { uploaded_lod < LOD_UPLOAD_PER_FRAME } else { uploaded < UPLOAD_PER_FRAME };
+            if upload_cap {
                 if let Some((edit, ready, replace)) = self.chunks.get_mut(&key).and_then(|s| s.ready.take()) {
                     if edit != self.edit_version {
                         if let Some(slot) = self.chunks.get_mut(&key) {
                             slot.dirty = true;
                             slot.pending.clear();
                         }
-                    } else if let Some(world) = world.as_deref_mut() {
-                        self.upload_sections(world, key, lod, &ready, replace);
+                    } else {
+                        self.upload_sections(world.as_deref_mut(), key, lod, &ready, replace);
                         if replace {
                             if let Some(slot) = self.chunks.get_mut(&key) {
                                 slot.dirty = true;
                             }
                         }
-                        uploaded += 1;
-                    } else if let Some(slot) = self.chunks.get_mut(&key) {
-                        slot.ready = Some((edit, ready, replace));
+                        if lod {
+                            uploaded_lod += 1;
+                        } else {
+                            uploaded += 1;
+                        }
                     }
                 }
             }
-            if snaps_left == 0 || self.queued.contains(&key) {
+            if self.queued.contains(&key) {
+                continue;
+            }
+            if lod {
+                if lod_cols_left == 0 {
+                    continue;
+                }
+            } else if snaps_left == 0 {
                 continue;
             }
             let Some(slot) = self.chunks.get(&key) else { continue };
             if !slot.dirty {
                 continue;
             }
-            if !self.mesh_neighbors_ready(key) {
+            // Near water needs neighbour columns so pool edges do not keep a skirt.
+            // Far columns can mesh as soon as they exist; a later neighbour arrival remeshes.
+            if !lod && !self.mesh_neighbors_ready(key) {
                 continue;
             }
             if slot.pending.is_empty() {
@@ -1058,7 +1109,8 @@ impl Game {
                     slot.pending = sys;
                 }
             }
-            let take = snaps_left.min(self.chunks.get(&key).map(|s| s.pending.len()).unwrap_or(0));
+            let pending_n = self.chunks.get(&key).map(|s| s.pending.len()).unwrap_or(0);
+            let take = if lod { pending_n } else { snaps_left.min(pending_n) };
             if take == 0 {
                 if let Some(slot) = self.chunks.get_mut(&key) {
                     slot.dirty = false;
@@ -1066,7 +1118,11 @@ impl Game {
                 continue;
             }
             let batch: Vec<i32> = self.chunks.get_mut(&key).map(|s| s.pending.drain(..take).collect()).unwrap_or_default();
-            snaps_left -= batch.len();
+            if lod {
+                lod_cols_left -= 1;
+            } else {
+                snaps_left -= batch.len();
+            }
             let t_snap = self.profile_clock();
             let snaps = self.section_snaps(key, lod, &batch);
             if let Some(t) = t_snap {
@@ -1131,6 +1187,7 @@ impl Game {
             self.drop_column_beacons(key);
             self.cache.insert(slot.cpu);
             self.drawn_columns.remove(&key);
+            self.cpu_sections.retain(|sec, _| sec.cq != key.0 || sec.cr != key.1);
             if let Some(world) = world {
                 world.remove_column(key.0, key.1);
             }
@@ -1141,6 +1198,7 @@ impl Game {
         self.chunks.clear();
         self.queued.clear();
         self.drawn_columns.clear();
+        self.cpu_sections.clear();
         self.last_stream_radii = None;
         self.cache.clear();
         self.world_version = self.world_version.wrapping_add(1);
@@ -2764,14 +2822,27 @@ impl Game {
         }
     }
 
-    pub(crate) fn upload_sections(&mut self, world: &mut RenderWorld, key: (i32, i32), lod: bool, parts: &[(i32, tidewake_mesh::MeshData)], replace: bool) {
+    pub(crate) fn upload_sections(
+        &mut self,
+        mut world: Option<&mut RenderWorld>,
+        key: (i32, i32),
+        lod: bool,
+        parts: &[(i32, tidewake_mesh::MeshData)],
+        replace: bool,
+    ) {
         let lod_u = u8::from(lod);
         if replace {
-            world.remove_lod(key.0, key.1, lod_u);
+            self.cpu_sections.retain(|sec, _| sec.cq != key.0 || sec.cr != key.1 || sec.lod != lod_u);
+            if let Some(world) = world.as_deref_mut() {
+                world.remove_lod(key.0, key.1, lod_u);
+            }
         }
         let pending_done = self.chunks.get(&key).map(|s| s.pending.is_empty()).unwrap_or(true);
         if pending_done {
-            world.remove_lod(key.0, key.1, 1 - lod_u);
+            self.cpu_sections.retain(|sec, _| sec.cq != key.0 || sec.cr != key.1 || sec.lod != 1 - lod_u);
+            if let Some(world) = world.as_deref_mut() {
+                world.remove_lod(key.0, key.1, 1 - lod_u);
+            }
         }
         let q0 = key.0 as i64 * CHUNK as i64;
         let r0 = key.1 as i64 * CHUNK as i64;
@@ -2783,9 +2854,22 @@ impl Game {
                 && data.packed_translucent.idx.is_empty();
             let section = SectionKey { cq: key.0, cr: key.1, sy: *sy, lod: lod_u };
             if empty {
-                world.remove_section(section);
+                self.cpu_sections.remove(&section);
+                if let Some(world) = world.as_deref_mut() {
+                    world.remove_section(section);
+                }
             } else {
-                world.upsert_section(section, offset, data);
+                self.cpu_sections.insert(
+                    section,
+                    (
+                        !data.packed_opaque.idx.is_empty(),
+                        !data.packed_cutout.idx.is_empty(),
+                        !data.packed_translucent.idx.is_empty(),
+                    ),
+                );
+                if let Some(world) = world.as_deref_mut() {
+                    world.upsert_section(section, offset, data);
+                }
             }
         }
         self.drawn_columns.insert(key);
@@ -3473,6 +3557,143 @@ mod settings_world {
         let after = std::fs::read(&path).expect("saved sky");
         assert_eq!(before, after);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod far_lod {
+    use super::{Game, Screen};
+    use tidewake_core::stream::{columns_in_view, is_lod};
+    use tidewake_render::{prepare_cpu, PrepareSection};
+
+    fn mesh_nonempty(flags: (bool, bool, bool)) -> bool {
+        flags.0 || flags.1 || flags.2
+    }
+
+    fn boot_stream(view: i32, far: i32) -> Game {
+        let mut game = Game::boot();
+        game.begin(false, 7);
+        game.screen = Screen::Play;
+        game.prefs.view_distance = view;
+        game.prefs.far_distance = far;
+        game.prefs.creatures = false;
+        game.player.x = 0.0;
+        game.player.y = 80.0;
+        game.player.z = 0.0;
+        game.player.yaw = 0.0;
+        game.player.pitch = -0.2;
+        game.render_feet = (0.0, 80.0, 0.0);
+        game.prev_feet = (0.0, 80.0, 0.0);
+        game.render_eye = game.player.eye_height();
+        game.prev_eye = game.render_eye;
+        game.sync_cam();
+        game
+    }
+
+    fn stream_until(game: &mut Game, secs: f32, done: impl Fn(&Game) -> bool) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs_f32() < secs {
+            game.stream_tick(None);
+            if done(game) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn lod_counts(game: &Game, view: i32, far: i32) -> (usize, usize, usize, usize, usize) {
+        let want = columns_in_view(0, 0, game.cam.x, game.cam.z, view, far);
+        let want_lod = want
+            .iter()
+            .filter(|(a, b)| is_lod(*a, *b, game.cam.x, game.cam.z, view))
+            .count();
+        let loaded_lod = game
+            .chunks
+            .keys()
+            .filter(|(a, b)| is_lod(*a, *b, game.cam.x, game.cam.z, view))
+            .count();
+        let meshed_lod = game
+            .cpu_sections
+            .iter()
+            .filter(|(key, flags)| key.lod == 1 && mesh_nonempty(**flags))
+            .count();
+        let mut sections = Vec::new();
+        for (key, flags) in &game.cpu_sections {
+            if !mesh_nonempty(*flags) {
+                continue;
+            }
+            let q0 = key.cq as i64 * tidewake_core::config::CHUNK as i64;
+            let r0 = key.cr as i64 * tidewake_core::config::CHUNK as i64;
+            let (ox, oz) = tidewake_core::hex::center(q0, r0);
+            sections.push(PrepareSection {
+                key: *key,
+                origin: tidewake_mesh::snap_section_origin(ox, key.sy as f64 * 16.0 * 0.85, oz),
+                opaque: flags.0,
+                cutout: flags.1,
+                trans: flags.2,
+            });
+        }
+        let (cam, vp, _) = game.camera(16.0 / 9.0);
+        let fog = tidewake_core::stream::fog_end(view, far);
+        let drawn = prepare_cpu(&sections, cam, vp, fog);
+        let drawn_lod = drawn.iter().filter(|d| d.key.lod == 1).count();
+        (want_lod, loaded_lod, meshed_lod, drawn_lod, game.chunks.len())
+    }
+
+    #[test]
+    fn far_lod_columns_mesh_and_draw_at_view8_far16() {
+        let mut game = boot_stream(8, 16);
+        stream_until(&mut game, 25.0, |g| {
+            let (_, loaded_lod, meshed_lod, drawn_lod, _) = lod_counts(g, 8, 16);
+            loaded_lod >= 450 && meshed_lod >= 800 && drawn_lod > 0
+        });
+        let (want_lod, loaded_lod, meshed_lod, drawn_lod, loaded) = lod_counts(&game, 8, 16);
+        assert!(
+            loaded_lod >= 450 && loaded_lod * 2 >= want_lod,
+            "LOD columns loaded {loaded_lod}/{want_lod} (total loaded {loaded}, meshed {meshed_lod}, drawn {drawn_lod})"
+        );
+        assert!(
+            meshed_lod >= 800,
+            "far LOD sections uploaded {meshed_lod}, loaded_lod {loaded_lod}"
+        );
+        assert!(drawn_lod > 0, "no LOD sections survived frustum/draw prepare");
+        let coarse = game.chunks.values().filter(|s| s.cpu.coarse).count();
+        assert!(coarse > 0, "far columns should use the coarse generator");
+        let near_full = game
+            .chunks
+            .iter()
+            .filter(|(k, s)| !is_lod(k.0, k.1, game.cam.x, game.cam.z, 8) && !s.cpu.coarse)
+            .count();
+        assert!(near_full > 50, "detail columns stayed coarse: {near_full}");
+    }
+
+    #[test]
+    fn raising_far_distance_loads_and_meshes_more_lod() {
+        let mut near = boot_stream(8, 16);
+        let mut wide = boot_stream(8, 32);
+        stream_until(&mut near, 18.0, |g| {
+            let (_, loaded_lod, meshed, _, _) = lod_counts(g, 8, 16);
+            loaded_lod >= 450 && meshed >= 800
+        });
+        stream_until(&mut wide, 22.0, |g| g.chunks.len() > near.chunks.len() + 200);
+        let (_, _, meshed16, drawn16, loaded16) = lod_counts(&near, 8, 16);
+        let (want32, loaded_lod32, meshed32, drawn32, loaded32) = lod_counts(&wide, 8, 32);
+        assert!(
+            loaded32 > loaded16,
+            "far 32 should keep more columns than far 16: {loaded32} vs {loaded16}"
+        );
+        assert!(
+            loaded_lod32 > 400,
+            "far 32 LOD columns loaded {loaded_lod32}/{want32}"
+        );
+        assert!(
+            meshed32 > meshed16,
+            "far 32 should mesh more LOD sections than far 16: {meshed32} vs {meshed16}"
+        );
+        assert!(drawn16 > 0 && drawn32 > 0, "LOD draws far16={drawn16} far32={drawn32}");
+        let fog16 = tidewake_core::stream::fog_end(8, 16);
+        let fog32 = tidewake_core::stream::fog_end(8, 32);
+        assert!(fog32 > fog16 + 100.0, "fog end should grow with far distance");
     }
 }
 
