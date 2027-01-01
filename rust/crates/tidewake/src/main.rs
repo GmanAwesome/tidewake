@@ -16,6 +16,7 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 mod audio;
 mod figure;
 mod game;
+mod icon;
 mod play;
 mod music;
 mod pool;
@@ -62,9 +63,12 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(format!("Tidewake {VERSION}"))
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        if let Some(icon) = icon::load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
