@@ -579,7 +579,7 @@ impl Game {
         }
         self.try_spawn_flyers(dusk);
         if dusk > 0.55 && self.prefs.dusk_critters {
-            let hostile = self.mobs.iter().filter(|m| m.hostile && m.alive).count();
+            let hostile = self.mobs.iter().filter(|m| m.hostile && m.alive && m.hp > 0.0).count();
             if hostile < 6 {
                 self.try_spawn_hostile();
             }
@@ -679,10 +679,10 @@ impl Game {
         if self.mobs.len() >= tidewake_core::mobs::GLOBAL_CAP {
             return;
         }
-        let whales = self.mobs.iter().filter(|m| m.kind == "skywhale").count();
-        let fairies = self.mobs.iter().filter(|m| m.kind == "fairy").count();
-        let jellies = self.mobs.iter().filter(|m| m.kind == "skyjelly").count();
-        let rays = self.mobs.iter().filter(|m| m.kind == "cloudray").count();
+        let whales = self.mobs.iter().filter(|m| m.kind == "skywhale" && m.alive && m.hp > 0.0).count();
+        let fairies = self.mobs.iter().filter(|m| m.kind == "fairy" && m.alive && m.hp > 0.0).count();
+        let jellies = self.mobs.iter().filter(|m| m.kind == "skyjelly" && m.alive && m.hp > 0.0).count();
+        let rays = self.mobs.iter().filter(|m| m.kind == "cloudray" && m.alive && m.hp > 0.0).count();
         if whales < 2 {
             self.spawn_flyer("skywhale", 32.0, 70.0, 10.0, 20.0);
         }
@@ -773,6 +773,18 @@ impl Game {
     pub(crate) fn refresh_look(&mut self) {
         self.look_hint.clear();
         let ((ex, ey, ez), (dx, dy, dz)) = self.aim();
+        if let tidewake_core::combat::AimHit::Mob { id, .. } =
+            tidewake_core::combat::select_aim(self, &self.mobs, ex, ey, ez, dx, dy, dz, self.reach())
+        {
+            if let Some(mob) = self.mobs.iter().find(|m| m.id == id) {
+                let mut name = mob.kind.to_string();
+                if let Some(first) = name.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                self.look_hint = format!("{name}  {:.0}/{:.0}", mob.hp.max(0.0), mob.max_hp);
+            }
+            return;
+        }
         let (hit, _) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
         let Some((q, r, y)) = hit else { return };
         if self.get(q, r, y) != id::DORMANT_SPIRE {
@@ -1699,6 +1711,69 @@ mod tests {
             }
             assert!(game.save.stats.mined >= 1);
         }
+    }
+
+    #[test]
+    fn left_click_hits_a_woolhop_and_does_not_mine_the_block_behind() {
+        let mut game = survival_mine_world(0);
+        game.set_cell(0, 0, 10, id::TURF, 0);
+        let (x, z) = tidewake_core::hex::center(0, 0);
+        game.player = tidewake_core::player::Player::at_feet(x, 11.0 * tidewake_core::config::LAYER, z + 2.4);
+        game.player.yaw = 0.0;
+        game.player.pitch = -0.18;
+        game.sync_cam();
+        let mut hop = tidewake_core::mobs::Mob::new("woolhop", x, 11.0 * tidewake_core::config::LAYER, z, 0.0);
+        hop.on_ground = true;
+        let id = game.mobs.push(hop);
+        let hp0 = game.mobs.iter().find(|m| m.id == id).unwrap().hp;
+        game.dig(1.0 / 60.0);
+        let hop = game.mobs.iter().find(|m| m.id == id).unwrap();
+        assert!(hop.hp < hp0, "left-click did not damage the woolhop, hp {}", hop.hp);
+        assert!(hop.hurt > 0.0, "woolhop should flash red");
+        assert_eq!(game.get(0, 0, 10), id::TURF, "the block behind the mob was mined");
+        let hp1 = hop.hp;
+        game.dig(1.0 / 60.0);
+        let hop = game.mobs.iter().find(|m| m.id == id).unwrap();
+        assert!((hop.hp - hp1).abs() < 1e-5, "spam click ignored the attack cooldown");
+    }
+
+    #[test]
+    fn hold_to_mine_still_breaks_a_block_when_no_mob_is_nearer() {
+        let mut game = survival_mine_world(0);
+        game.set_cell(0, 0, 10, id::TURF, 0);
+        hold_mine_until_broken(&mut game, 0, 0, 10);
+    }
+
+    #[test]
+    fn killing_a_woolhop_spawns_fluff_and_raw_hopmeat() {
+        let mut game = survival_mine_world(277);
+        game.set_cell(0, 0, 10, id::TURF, 0);
+        let (x, z) = tidewake_core::hex::center(0, 0);
+        game.player = tidewake_core::player::Player::at_feet(x, 11.0 * tidewake_core::config::LAYER, z + 2.4);
+        game.player.yaw = 0.0;
+        game.player.pitch = -0.18;
+        game.sync_cam();
+        game.dev = true;
+        let mut hop = tidewake_core::mobs::Mob::new("woolhop", x, 11.0 * tidewake_core::config::LAYER, z, 0.0);
+        hop.on_ground = true;
+        let id = game.mobs.push(hop);
+        game.dig(1.0 / 60.0);
+        {
+            let hop = game.mobs.iter().find(|m| m.id == id).unwrap();
+            assert!(hop.hp <= 0.0, "dev strike should kill, hp {}", hop.hp);
+            assert!(hop.dying());
+        }
+        for _ in 0..40 {
+            let mut mobs = std::mem::take(&mut game.mobs);
+            let sense = tidewake_core::mobs::MobSense::at(x, 11.0 * tidewake_core::config::LAYER, z + 2.2, 0.1, true);
+            mobs.update_all(1.0 / 60.0, &game, &sense);
+            game.mobs = mobs;
+            game.harvest_mob_drops();
+            game.despawn_mobs();
+        }
+        assert!(game.mobs.iter().all(|m| m.id != id), "dead woolhop stayed in the world");
+        assert!(game.drops.items.iter().any(|d| d.id == 261), "fluff missing");
+        assert!(game.drops.items.iter().any(|d| d.id == 267), "raw hopmeat missing");
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub const GLOBAL_CAP: usize = 32;
 const DESPAWN_M: f64 = 70.0;
 const WHALE_DESPAWN_M: f64 = 140.0;
 
+#[derive(Clone)]
 pub struct Mob {
     pub id: u64,
     pub chunk: (i32, i32),
@@ -42,6 +43,7 @@ pub struct Mob {
     pub vy: f64,
     pub vz: f64,
     pub hp: f32,
+    pub max_hp: f32,
     pub speed: f32,
     pub radius: f32,
     pub height: f32,
@@ -53,6 +55,14 @@ pub struct Mob {
     pub t: f32,
     pub fade: f32,
     pub panic: f32,
+    /// Remaining red hurt flash, seconds.
+    pub hurt: f32,
+    /// Remaining hit immunity, seconds.
+    pub invuln: f32,
+    /// Seconds into the death tip-over. 0 while living.
+    pub death_t: f32,
+    /// Set when the death animation finishes so the game can spawn drops once.
+    pub drops_ready: bool,
     pub seed: f32,
     pub home: (f64, f64, f64),
     pub cruise_y: f64,
@@ -130,6 +140,9 @@ pub struct MobPose {
     pub gait_mul: f32,
     pub bob_mul: f32,
     pub anim_phase: f32,
+    pub hurt: f32,
+    pub death_t: f32,
+    pub fade: f32,
 }
 
 impl MobPose {
@@ -141,6 +154,7 @@ impl MobPose {
             state_timer: mob.state_timer, behavior_state: mob.behavior_state, walking: mob.walking,
             size_mul: mob.persona.size_mul, tint_value: mob.persona.tint_value, tint_hue: mob.persona.tint_hue,
             gait_mul: mob.persona.gait_mul, bob_mul: mob.persona.bob_mul, anim_phase: mob.persona.anim_phase,
+            hurt: mob.hurt, death_t: mob.death_t, fade: mob.fade,
         }
     }
 
@@ -163,6 +177,9 @@ impl MobPose {
             walking: b.walking,
             size_mul: b.size_mul, tint_value: b.tint_value, tint_hue: b.tint_hue,
             gait_mul: b.gait_mul, bob_mul: b.bob_mul, anim_phase: b.anim_phase,
+            hurt: a.hurt + (b.hurt - a.hurt) * t,
+            death_t: a.death_t + (b.death_t - a.death_t) * t,
+            fade: a.fade + (b.fade - a.fade) * t,
         }
     }
 }
@@ -216,9 +233,10 @@ impl Mob {
             id: 0,
             chunk: chunk_of(q, r),
             kind, species, x, y, z, yaw, desired_yaw: yaw, look_yaw: yaw,
-            vx: 0.0, vy: 0.0, vz: 0.0, hp, speed, radius, height,
+            vx: 0.0, vy: 0.0, vz: 0.0, hp, max_hp: hp, speed, radius, height,
             scale: scale_of(kind), hostile, think: 0.4, walking: false, on_ground: true,
-            t: 0.0, fade: 1.0, panic: 0.0, seed: 0.37, home: (x, y, z), cruise_y: y,
+            t: 0.0, fade: 1.0, panic: 0.0, hurt: 0.0, invuln: 0.0, death_t: 0.0, drops_ready: false,
+            seed: 0.37, home: (x, y, z), cruise_y: y,
             tether: None, tut_id: None, alive: true, name: None, line: None,
             behavior_state: BehaviorState::Idle, state_timer: 0.4,
             bank_roll: 0.0, squash: 1.0, head_yaw_offset: 0.0, wing_phase: 0.0,
@@ -235,12 +253,61 @@ impl Mob {
         }
     }
 
+    /// True while the body can still be struck.
+    pub fn hittable(&self) -> bool {
+        self.alive && self.hp > 0.0 && self.name.is_none() && self.kind != "guide"
+    }
+
+    /// True after hp hits 0 and before the body is removed.
+    pub fn dying(&self) -> bool {
+        self.alive && self.hp <= 0.0
+    }
+
     /// Apply a hit: soak shell-hide, start a 3–5 s panic, and drop at 0 hp.
     pub fn hurt(&mut self, amount: f32) {
-        if !self.alive {
+        if !self.alive || self.hp <= 0.0 {
             return;
         }
+        self.apply_damage(amount);
+        if self.hp > 0.0 {
+            self.start_panic();
+        }
+    }
+
+    /// Player strike: damage, red flash, knockback, half-second immunity, panic.
+    pub fn hurt_from(&mut self, amount: f32, from_x: f64, from_z: f64) {
+        if !self.hittable() || self.invuln > 0.0 {
+            return;
+        }
+        self.apply_damage(amount);
+        self.hurt = crate::combat::HURT_FLASH;
+        self.invuln = crate::combat::INVULN_SECS;
+        let dx = self.x - from_x;
+        let dz = self.z - from_z;
+        let d = dx.hypot(dz).max(1e-4);
+        self.vx += dx / d * 5.0;
+        self.vz += dz / d * 5.0;
+        self.vy = 4.5;
+        if self.hp > 0.0 {
+            self.start_panic();
+        }
+    }
+
+    fn apply_damage(&mut self, amount: f32) {
         self.hp -= amount * mob_ai::damage_scale(self);
+        if self.hp <= 0.0 {
+            self.hp = 0.0;
+            self.death_t = 0.0;
+            self.drops_ready = false;
+            self.vx *= 0.35;
+            self.vz *= 0.35;
+        }
+    }
+
+    fn start_panic(&mut self) {
+        if self.hostile {
+            return;
+        }
         let span = 3.0 + crate::mob_ai::rand_seeded(self.world_seed, self.id, self.tick, 70) * 2.0;
         self.panic = self.panic.max(span);
         self.behavior_state = BehaviorState::Flee;
@@ -249,8 +316,21 @@ impl Mob {
             self.behavior_state = BehaviorState::ShellHide;
             self.state_timer = 1.8;
         }
-        if self.hp <= 0.0 {
+    }
+
+    /// Advance the tip-over. Marks `drops_ready` on the last frame.
+    pub fn tick_death(&mut self, dt: f32) {
+        if self.hp > 0.0 {
+            return;
+        }
+        self.death_t += dt;
+        let u = (self.death_t / crate::combat::DEATH_SECS).clamp(0.0, 1.0);
+        self.bank_roll = u * 1.35;
+        self.fade = (1.0 - u).max(0.0);
+        self.hurt = self.hurt.max(0.12);
+        if self.death_t >= crate::combat::DEATH_SECS {
             self.alive = false;
+            self.drops_ready = true;
         }
     }
 
@@ -289,6 +369,12 @@ impl Mob {
         self.refresh_chunk();
         if !neighbors_loaded(world, self.chunk) {
             // Unloaded columns read as air. Freeze until the 3×3 is in memory.
+            return;
+        }
+        self.hurt = (self.hurt - dt).max(0.0);
+        self.invuln = (self.invuln - dt).max(0.0);
+        if self.hp <= 0.0 {
+            self.tick_death(dt);
             return;
         }
         self.t += dt;
@@ -654,6 +740,9 @@ pub fn should_despawn<W: Cells + ?Sized>(mob: &Mob, world: &W, px: f64, pz: f64)
     if !mob.alive {
         return true;
     }
+    if mob.hp <= 0.0 {
+        return false;
+    }
     if mob.y < CLOUD_SEA as f64 * LAYER - 4.0 {
         return true;
     }
@@ -689,11 +778,11 @@ fn separate_mobs<W: Cells + ?Sized>(mobs: &mut [Mob], world: &W, dt: f32) {
     }
     let mut push = vec![(0.0f64, 0.0f64); n];
     for i in 0..n {
-        if !mobs[i].alive {
+        if !mobs[i].alive || mobs[i].hp <= 0.0 {
             continue;
         }
         for j in (i + 1)..n {
-            if !mobs[j].alive {
+            if !mobs[j].alive || mobs[j].hp <= 0.0 {
                 continue;
             }
             let dx = mobs[j].x - mobs[i].x;
@@ -719,7 +808,7 @@ fn separate_mobs<W: Cells + ?Sized>(mobs: &mut [Mob], world: &W, dt: f32) {
     }
     let k = (10.0 * dt as f64).min(1.0);
     for i in 0..n {
-        if !mobs[i].alive {
+        if !mobs[i].alive || mobs[i].hp <= 0.0 {
             continue;
         }
         let nx = mobs[i].x + push[i].0 * k;
@@ -835,19 +924,20 @@ impl MobStore {
             head_yaw_offset: 0.0, wing_phase: 0.0, tuck_amount: 0.0, pulse_phase: 0.0,
             state_timer: 0.0, behavior_state: BehaviorState::Idle, walking: false,
             size_mul: 1.0, tint_value: 0.0, tint_hue: 0.0, gait_mul: 1.0, bob_mul: 1.0, anim_phase: 0.0,
+            hurt: 0.0, death_t: 0.0, fade: 1.0,
         })
     }
 
     /// Tick every living body with herd snapshots so woolhops and skyjellies
     /// can cohere without mixing interpolation ids.
     pub fn update_all<W: Cells + ?Sized>(&mut self, dt: f32, world: &W, sense: &MobSense) {
-        let herd: Vec<HerdMate> = self.mobs.iter().filter(|m| m.alive).map(|m| HerdMate {
+        let herd: Vec<HerdMate> = self.mobs.iter().filter(|m| m.alive && m.hp > 0.0).map(|m| HerdMate {
             id: m.id,
             species: m.species,
             x: m.x,
             y: m.y,
             z: m.z,
-            fleeing: m.behavior_state == BehaviorState::Flee || m.panic > 0.0,
+            fleeing: m.hp > 0.0 && (m.behavior_state == BehaviorState::Flee || m.panic > 0.0),
         }).collect();
         for mob in &mut self.mobs {
             if mob.world_seed != self.world_seed {
@@ -860,7 +950,7 @@ impl MobStore {
     }
 
     pub fn ground_passive_count(&self) -> usize {
-        self.mobs.iter().filter(|m| m.alive && !m.hostile && !m.is_flying() && m.name.is_none()).count()
+        self.mobs.iter().filter(|m| m.alive && m.hp > 0.0 && !m.hostile && !m.is_flying() && m.name.is_none()).count()
     }
 }
 

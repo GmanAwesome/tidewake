@@ -32,6 +32,22 @@ pub fn raycast<W: Cells + ?Sized>(
     reach: f64,
     skip_water: bool,
 ) -> (Option<(i64, i64, i32)>, Option<(i64, i64, i32)>) {
+    let (hit, prev, _) = raycast_along(world, ox, oy, oz, dx, dy, dz, reach, skip_water);
+    (hit, prev)
+}
+
+/// Same march as [`raycast`], plus the distance along the look ray to the hit.
+pub fn raycast_along<W: Cells + ?Sized>(
+    world: &W,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    reach: f64,
+    skip_water: bool,
+) -> (Option<(i64, i64, i32)>, Option<(i64, i64, i32)>, Option<f64>) {
     let step = 0.05;
     let n = (reach / step) as i32;
     let mut prev = None;
@@ -39,7 +55,7 @@ pub fn raycast<W: Cells + ?Sized>(
     let mut x = ox;
     let mut y = oy;
     let mut z = oz;
-    for _ in 0..n {
+    for i in 0..n {
         x += dx * step;
         y += dy * step;
         z += dz * step;
@@ -51,12 +67,12 @@ pub fn raycast<W: Cells + ?Sized>(
         }
         let m = world.get(q, r, ly);
         if m != 0 && !(skip_water && m == materials::id::WATER) {
-            return (Some(cell), prev);
+            return (Some(cell), prev, Some((i as f64 + 1.0) * step));
         }
         prev = Some(cell);
         last = Some(cell);
     }
-    (None, None)
+    (None, None, None)
 }
 
 #[derive(Clone)]

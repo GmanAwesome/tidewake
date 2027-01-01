@@ -7,6 +7,7 @@ pub mod biomes;
 pub mod cache;
 pub mod chunk;
 pub mod columns;
+pub mod combat;
 pub mod config;
 pub mod farm;
 pub mod fish;
