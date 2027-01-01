@@ -33,7 +33,8 @@ pub(crate) fn brute(mob: &mut Mob, _dt: f32, sense: &MobSense) -> Drive {
             if dist < p.notice as f64 && !sense.peaceful {
                 let toward = yaw_toward(mob.x, mob.z, sense.px, sense.pz);
                 if dist < 4.6 && ang_delta(mob.yaw, toward).abs() < 0.55 {
-                    enter(mob, BehaviorState::Windup, 0.6);
+                    enter(mob, BehaviorState::Windup, 0.85);
+                    mob.squash = 0.84;
                     return Drive::ground(toward, 0.0);
                 }
                 enter(mob, BehaviorState::Stalk, 0.5);

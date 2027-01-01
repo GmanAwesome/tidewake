@@ -30,13 +30,13 @@ pub(crate) fn tick<W: Cells + ?Sized>(
         Species::Mossback => mossback::mossback(mob, dt, world, sense),
         Species::Mossturtle => mossturtle::mossturtle(mob, dt, world, sense),
         Species::Crystalbeetle => crystalbeetle::crystalbeetle(mob, dt, world, sense),
-        Species::Islekit => islekit::islekit(mob, dt, sense),
+        Species::Islekit => islekit::islekit(mob, dt, world, sense),
         Species::Gloomling => gloomling::gloomling(mob, dt, world, sense),
         Species::Brute => brute::brute(mob, dt, sense),
-        Species::Skywhale => skywhale::skywhale(mob, dt, world, sense),
-        Species::Cloudray => cloudray::cloudray(mob, dt, world, sense),
+        Species::Skywhale => skywhale::skywhale(mob, dt, world, sense, herd),
+        Species::Cloudray => cloudray::cloudray(mob, dt, world, sense, herd),
         Species::Skyjelly => skyjelly::skyjelly(mob, dt, world, sense, herd),
         Species::Fairy => fairy::fairy(mob, dt, world, sense),
-        Species::Guide => guide::guide(mob, dt, sense),
+        Species::Guide => guide::guide(mob, dt, world, sense, herd),
     }
 }

@@ -27,8 +27,15 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
     }
 
     if mob.behavior_state == BehaviorState::Flee {
-        let away = yaw_toward(sense.px, sense.pz, mob.x, mob.z)
-            + (mob.ai_roll - 0.5) * 0.7;
+        let away = if mob.panic > 2.0 {
+            if mob.panic_turn <= 0.0 {
+                mob.panic_yaw = rng(mob, 86) * TAU;
+                mob.panic_turn = 0.55;
+            }
+            mob.panic_yaw
+        } else {
+            yaw_toward(sense.px, sense.pz, mob.x, mob.z) + (mob.ai_roll - 0.5) * 0.7
+        };
         let (dx, dz) = dest_along(mob, away, 6.0);
         set_dest(mob, dx, dz);
         if mob.state_timer <= 0.0 {
@@ -60,6 +67,15 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
         mob.dest = None;
         enter(mob, BehaviorState::Graze, 0.7);
         return Drive::ground(toward, 0.0).with_look(toward);
+    }
+
+    if sense.raining && mob.behavior_state != BehaviorState::Flee && rng(mob, 87) < 0.01 {
+        enter(mob, BehaviorState::Sit, 0.7);
+        mob.wing_phase += 1.4;
+        return Drive::ground(mob.desired_yaw, 0.0);
+    }
+    if !sense.raining && mob.fidget == Some(crate::mob_ai::Fidget::HeadShake) && mob.behavior_state == BehaviorState::Idle {
+        mob.wing_phase += 0.8;
     }
 
     let herd_near = herd_centroid(mob, herd, Species::Woolhop, 11.0);
@@ -154,7 +170,6 @@ fn follower_tick(mob: &mut Mob, sense: &MobSense, dist: f64, cruise: f32) -> Opt
         return None;
     }
     if mob.interest_hold <= 0.0 {
-        // Cool-down lives in flock_hold only while interest_hold is idle and unused? Use ai window via tick.
         let ready = mob.tick % 47 == (mob.id % 47) as u32;
         if dist < 11.0 && dist > 2.2 && ready && rng(mob, 61) < 0.18 {
             mob.interest_hold = 6.5 + rng(mob, 62) * 4.0;

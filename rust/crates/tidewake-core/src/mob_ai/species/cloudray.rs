@@ -5,9 +5,9 @@ use crate::player::Cells;
 
 use super::super::*;
 
-pub(crate) fn cloudray<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _sense: &MobSense) -> Drive {
+pub(crate) fn cloudray<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _sense: &MobSense, herd: &[HerdMate]) -> Drive {
     let p = mob.species.params();
-    if !matches!(mob.behavior_state, BehaviorState::Circle | BehaviorState::Cruise | BehaviorState::Orbit) {
+    if !matches!(mob.behavior_state, BehaviorState::Circle | BehaviorState::Cruise | BehaviorState::Orbit | BehaviorState::Dart | BehaviorState::Sit) {
         enter(mob, BehaviorState::Circle, 6.0);
     }
     let (hx, _, hz) = mob.home;
@@ -23,8 +23,19 @@ pub(crate) fn cloudray<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _se
     mob.bank_roll = (yaw_rate * 0.08).clamp(-0.7, 0.7);
     mob.wing_phase = mob.t * 1.8;
     if mob.state_timer <= 0.0 {
-        let swoop = rng(mob, 34) < 0.5;
-        enter(mob, if swoop { BehaviorState::Cruise } else { BehaviorState::Circle }, 3.5 + rng(mob, 35) * 3.0);
+        let roll = rng(mob, 34);
+        let pair = herd.iter().any(|m| m.id != mob.id && m.species == Species::Cloudray && (m.x - mob.x).hypot(m.z - mob.z) < 16.0);
+        let next = if pair {
+            BehaviorState::Orbit
+        } else if roll < 0.34 {
+            BehaviorState::Dart
+        } else if roll < 0.67 {
+            BehaviorState::Cruise
+        } else {
+            BehaviorState::Circle
+        };
+        enter(mob, next, 3.5 + rng(mob, 35) * 3.0);
+        let swoop = matches!(mob.behavior_state, BehaviorState::Dart);
         let ridge = island_top(world, mob.x, mob.z).unwrap_or(mob.home.1);
         mob.cruise_y = if swoop { ridge + 2.4 } else { ridge + 8.0 + rng(mob, 36) as f64 * 4.0 };
     }

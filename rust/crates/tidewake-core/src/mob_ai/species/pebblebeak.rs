@@ -43,9 +43,12 @@ pub(crate) fn pebblebeak<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, s
             }
             Drive::ground(mob.desired_yaw, 0.0)
         }
-        BehaviorState::Idle => {
+        BehaviorState::Idle | BehaviorState::Sit => {
             if mob.state_timer <= 0.0 {
-                if on_graze(world, mob) || rng(mob, 9) < 0.6 {
+                if rng(mob, 88) < 0.18 {
+                    enter(mob, BehaviorState::Sit, 1.4 + rng(mob, 89));
+                    mob.squash = 0.9;
+                } else if on_graze(world, mob) || rng(mob, 9) < 0.6 {
                     enter(mob, BehaviorState::Graze, 0.7 + rng(mob, 10) * 0.4);
                 } else {
                     enter(mob, BehaviorState::Dart, 1.0 + rng(mob, 11));

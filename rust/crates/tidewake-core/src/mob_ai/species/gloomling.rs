@@ -20,6 +20,16 @@ pub(crate) fn gloomling<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, se
         let look = wrap_yaw(pace + (mob.t * 1.4).sin() * 0.4);
         return Drive::ground(pace, p.cruise_speed * 0.25).with_look(look);
     }
+    if (dist >= p.notice as f64 || sense.peaceful)
+        && sense.dusk > 0.4
+        && mob.state_timer <= 0.0
+        && mob.behavior_state != BehaviorState::Shelter
+        && rng(mob, 105) < 0.35
+    {
+        enter(mob, BehaviorState::Shelter, 1.6);
+        face(mob, rng(mob, 108) * TAU);
+        return Drive::ground(mob.desired_yaw, 0.0);
+    }
     if dist < p.notice as f64 && !sense.peaceful {
         let flank = flank_point(mob, sense, 2.8);
         if dist < 2.4 {
@@ -33,7 +43,14 @@ pub(crate) fn gloomling<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, se
         return Drive::ground(weave, p.cruise_speed);
     }
     if mob.state_timer <= 0.0 {
-        enter(mob, BehaviorState::Cruise, 2.0 + rng(mob, 25) * 2.0);
+        let next = if rng(mob, 106) < 0.22 {
+            BehaviorState::Idle
+        } else if rng(mob, 109) < 0.2 {
+            BehaviorState::Sit
+        } else {
+            BehaviorState::Cruise
+        };
+        enter(mob, next, 2.0 + rng(mob, 25) * 2.0);
         face(mob, rng(mob, 26) * TAU);
         roll_on_enter(mob, 27);
         tether_yaw(mob);

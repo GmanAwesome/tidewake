@@ -97,7 +97,7 @@ impl Species {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BehaviorState {
     Idle,
     Graze,
@@ -115,6 +115,12 @@ pub enum BehaviorState {
     Orbit,
     Cruise,
     Pulse,
+    Sleep,
+    Sit,
+    Shelter,
+    Social,
+    Bask,
+    Swim,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +204,7 @@ pub struct MobSense {
     pub held: u16,
     pub dusk: f32,
     pub peaceful: bool,
+    pub raining: bool,
 }
 
 impl MobSense {
@@ -210,6 +217,7 @@ impl MobSense {
             held: 0,
             dusk,
             peaceful,
+            raining: false,
         }
     }
 
@@ -330,6 +338,9 @@ pub fn think<W: Cells + ?Sized>(
     decay_tells(mob, dt);
     tick_fidget(mob, dt);
 
+    if mob.species.ground() && nav::in_water(world, mob) {
+        enter(mob, BehaviorState::Swim, 1.2);
+    }
     let mut drive = goals::select_and_tick(mob, dt, world, sense, herd);
 
     if mob.species.ground() && !drive.freeze {
@@ -418,6 +429,10 @@ pub(crate) fn decay_tells(mob: &mut Mob, dt: f32) {
     mob.flock_hold = (mob.flock_hold - dt).max(0.0);
     mob.jump_cd = (mob.jump_cd - dt).max(0.0);
     mob.hop_cd = (mob.hop_cd - dt).max(0.0);
+    mob.rest_cd = (mob.rest_cd - dt).max(0.0);
+    mob.social_cd = (mob.social_cd - dt).max(0.0);
+    mob.shelter_cd = (mob.shelter_cd - dt).max(0.0);
+    mob.panic_turn = (mob.panic_turn - dt).max(0.0);
 }
 
 pub(crate) fn set_dest(mob: &mut Mob, x: f64, z: f64) {
@@ -478,6 +493,8 @@ pub(crate) fn paint_tells(mob: &mut Mob, dt: f32, drive: &Drive) {
                 mob.squash = if mob.vy > 0.4 { 1.18 } else { 1.06 };
             } else if mob.behavior_state == BehaviorState::Graze {
                 mob.squash = 0.94;
+            } else if matches!(mob.behavior_state, BehaviorState::Sleep | BehaviorState::Sit) {
+                mob.squash = 0.78;
             }
         }
         Species::Pebblebeak => {
@@ -524,6 +541,11 @@ pub(crate) fn paint_tells(mob: &mut Mob, dt: f32, drive: &Drive) {
             mob.wing_phase = mob.t * 22.0;
         }
         _ => {}
+    }
+    if mob.species != Species::Woolhop
+        && matches!(mob.behavior_state, BehaviorState::Sleep | BehaviorState::Sit | BehaviorState::Bask)
+    {
+        mob.squash = if mob.behavior_state == BehaviorState::Sleep { 0.80 } else { 0.90 };
     }
 }
 
@@ -613,7 +635,8 @@ pub(crate) fn flank_point(mob: &Mob, sense: &MobSense, side: f64) -> (f64, f64) 
 
 
 pub(crate) use nav::{
-    committed_interest, island_top, near_crystal_or_ore, near_light, on_graze,
+    committed_interest, in_water, island_top, near_crystal_or_ore, near_flower, near_light,
+    near_tree, on_graze,
     on_moss_or_water,
 };
 
@@ -643,6 +666,7 @@ mod tests {
         assert!(Species::Skywhale.flying());
         assert!(Species::Woolhop.ground());
         assert!(!Species::Guide.ground());
+        assert!(!Species::Guide.flying());
         assert!(Species::Gloomling.hostile());
         assert!(Species::Brute.hostile());
         assert!(!Species::Woolhop.hostile());

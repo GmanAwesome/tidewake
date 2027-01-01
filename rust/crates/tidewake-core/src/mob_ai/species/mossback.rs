@@ -16,7 +16,20 @@ pub(crate) fn mossback<W: Cells + ?Sized>(mob: &mut Mob, _dt: f32, world: &W, se
         }
     }
     let restful = on_moss_or_water(world, mob);
+    if sense.dusk < 0.3 && on_graze(world, mob) && mob.behavior_state != BehaviorState::Bask && rng(mob, 90) < 0.01 {
+        enter(mob, BehaviorState::Bask, 5.0 + rng(mob, 91) * 4.0);
+    }
+    if near_tree(world, mob) && mob.behavior_state == BehaviorState::Idle && rng(mob, 92) < 0.02 {
+        enter(mob, BehaviorState::Sit, 1.6);
+        mob.squash = 0.92;
+    }
     match mob.behavior_state {
+        BehaviorState::Bask | BehaviorState::Sit => {
+            if mob.state_timer <= 0.0 {
+                enter(mob, BehaviorState::Idle, 1.2);
+            }
+            Drive::ground(mob.desired_yaw, 0.0).with_look(look)
+        }
         BehaviorState::Graze | BehaviorState::Idle | BehaviorState::Perch => {
             if mob.state_timer <= 0.0 {
                 enter(mob, BehaviorState::Cruise, 3.5 + rng(mob, 12) * 2.5);
