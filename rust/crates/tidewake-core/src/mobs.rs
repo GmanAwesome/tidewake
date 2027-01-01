@@ -328,7 +328,13 @@ impl Mob {
             return;
         }
         let (fx, fz) = mob_ai::facing(self.yaw);
-        let align = mob_ai::ang_delta(self.yaw, drive.yaw).cos().max(0.0);
+        // Grounded walking eases off while turning. Airborne climbs keep most of
+        // the commanded speed so a late yaw correction cannot stall the landing.
+        let align = if self.on_ground {
+            mob_ai::ang_delta(self.yaw, drive.yaw).cos().max(0.0)
+        } else {
+            mob_ai::ang_delta(self.yaw, drive.yaw).cos().max(0.55)
+        };
         let want = drive.speed * align;
         let k = (8.0 * dt as f64).min(1.0);
         self.vx += (fx * want as f64 - self.vx) * k;
@@ -1356,6 +1362,87 @@ mod tests {
                 0
             }
         }
+    }
+
+    /// Flat stone at layer 47 (surface 48), then a one-layer rise for q >= 2.
+    struct OneStep;
+    impl Cells for OneStep {
+        fn get(&self, q: i64, _r: i64, y: i32) -> u8 {
+            if (40..48).contains(&y) {
+                id::STONE
+            } else if y == 48 && q >= 2 {
+                id::STONE
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Same approach as [`OneStep`], but the wall is two layers tall.
+    struct TwoWall;
+    impl Cells for TwoWall {
+        fn get(&self, q: i64, _r: i64, y: i32) -> u8 {
+            if (40..48).contains(&y) {
+                id::STONE
+            } else if (y == 48 || y == 49) && q >= 2 {
+                id::STONE
+            } else {
+                0
+            }
+        }
+    }
+
+    fn walk_toward_step(kind: &'static str, world: &impl Cells, secs: f32) -> (Mob, f64) {
+        let surface = 48.0 * LAYER;
+        let mut m = Mob::new(kind, 0.0, surface + 0.001, 0.0, std::f32::consts::FRAC_PI_2);
+        m.id = 31;
+        m.on_ground = true;
+        m.yaw = std::f32::consts::FRAC_PI_2;
+        m.desired_yaw = m.yaw;
+        m.behavior_state = BehaviorState::Cruise;
+        m.state_timer = secs + 1.0;
+        m.dest = Some((6.0, 0.0));
+        let dt = 1.0 / 60.0;
+        let steps = (secs / dt) as i32;
+        let mut peak = m.y;
+        for _ in 0..steps {
+            m.dest = Some((6.0, 0.0));
+            m.update(dt, world, 80.0, surface, 80.0, 0.0, true);
+            peak = peak.max(m.y);
+        }
+        (m, peak)
+    }
+
+    #[test]
+    fn woolhop_climbs_a_one_layer_step() {
+        let world = OneStep;
+        let high = 49.0 * LAYER;
+        let (m, _) = walk_toward_step("woolhop", &world, 5.0);
+        assert!(m.on_ground, "woolhop still airborne at y {}", m.y);
+        assert!(m.y > high - 0.05, "woolhop stayed below the step: y {} high {high}", m.y);
+        assert!(m.x > 2.4, "woolhop never reached the ledge, x {}", m.x);
+    }
+
+    #[test]
+    fn mossback_climbs_a_one_layer_step_without_hop_vy() {
+        assert!(Species::from_kind("mossback").params().hop_vy < 0.1);
+        let world = OneStep;
+        let high = 49.0 * LAYER;
+        let (m, _) = walk_toward_step("mossback", &world, 6.0);
+        assert!(m.on_ground, "mossback still airborne at y {}", m.y);
+        assert!(m.y > high - 0.05, "mossback stayed below the step: y {} high {high}", m.y);
+        assert!(m.x > 2.4, "mossback never reached the ledge, x {}", m.x);
+    }
+
+    #[test]
+    fn two_layer_wall_is_not_climbed() {
+        let world = TwoWall;
+        let low = 48.0 * LAYER;
+        let (m, peak) = walk_toward_step("woolhop", &world, 5.0);
+        assert!(peak < low + LAYER * 0.55, "woolhop jumped a two-layer wall, peak {peak}");
+        assert!(m.y < low + 0.35, "woolhop climbed a two-layer wall to y {}", m.y);
+        let (q, _) = cell_at(m.x, m.z);
+        assert!(q < 2, "woolhop entered the two-layer wall at q={q} y={}", m.y);
     }
 
 }
