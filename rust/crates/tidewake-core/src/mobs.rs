@@ -1445,4 +1445,169 @@ mod tests {
         assert!(q < 2, "woolhop entered the two-layer wall at q={q} y={}", m.y);
     }
 
+    fn first_id(world_seed: u64, species: Species, follower: bool) -> u64 {
+        for id in 1..20_000 {
+            let p = crate::mob_ai::Persona::from_seed(world_seed, id, species);
+            if species != Species::Woolhop {
+                assert!(!p.follows_player, "{species:?} id {id} rolled follower");
+                return id;
+            }
+            if p.follows_player == follower {
+                return id;
+            }
+        }
+        panic!("no woolhop id with follows_player={follower}");
+    }
+
+    fn spawn_kind(kind: &'static str, id: u64, x: f64, y: f64, z: f64, seed: u64) -> Mob {
+        let mut m = Mob::new(kind, x, y, z, 0.2);
+        m.id = id;
+        m.on_ground = !m.is_flying();
+        m.world_seed = seed;
+        m.persona = crate::mob_ai::Persona::from_seed(seed, id, m.species);
+        m.home = (x, y, z);
+        m.cruise_y = y;
+        m
+    }
+
+    fn dist_xz(m: &Mob, px: f64, pz: f64) -> f64 {
+        (m.x - px).hypot(m.z - pz)
+    }
+
+    #[test]
+    fn follower_trait_is_rare_and_woolhop_only() {
+        let seed = 42u64;
+        let n = 10_000u64;
+        let mut wool = 0u32;
+        for id in 1..=n {
+            if crate::mob_ai::Persona::from_seed(seed, id, Species::Woolhop).follows_player {
+                wool += 1;
+            }
+            for kind in [
+                "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit", "gloomling",
+                "brute", "skywhale", "cloudray", "skyjelly", "fairy", "guide",
+            ] {
+                let s = Species::from_kind(kind);
+                assert!(
+                    !crate::mob_ai::Persona::from_seed(seed, id, s).follows_player,
+                    "{kind} id {id} rolled follower"
+                );
+            }
+        }
+        let share = wool as f32 / n as f32;
+        assert!((share - 0.05).abs() <= 0.01, "woolhop follower share {share} ({wool}/{n})");
+        let again = crate::mob_ai::Persona::from_seed(seed, 17, Species::Woolhop);
+        let replay = crate::mob_ai::Persona::from_seed(seed, 17, Species::Woolhop);
+        assert_eq!(again.follows_player, replay.follows_player);
+    }
+
+    fn no_approach_run(kind: &'static str, id: u64, treat: bool) {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let y = if matches!(kind, "skywhale" | "cloudray" | "skyjelly" | "fairy") {
+            surface + 8.0
+        } else {
+            surface + 0.001
+        };
+        let mut m = spawn_kind(kind, id, 0.0, y, 0.0, 11);
+        let px = 6.0;
+        let pz = 0.0;
+        let start = dist_xz(&m, px, pz);
+        let mut sense = MobSense::at(px, surface, pz, 0.12, true);
+        if treat {
+            sense.held = crate::mob_ai::ITEM_BERRIES;
+        }
+        let dt = 1.0 / 20.0;
+        let steps = (60.0 / dt) as i32;
+        let mut min_d = start;
+        let mut ang_acc = 0.0f64;
+        let mut prev_ang = (m.z - pz).atan2(m.x - px);
+        let mut dist_sum = 0.0;
+        let mut dist_sq = 0.0;
+        for _ in 0..steps {
+            m.update_with(dt, &world, &sense, &[]);
+            let d = dist_xz(&m, px, pz);
+            min_d = min_d.min(d);
+            dist_sum += d;
+            dist_sq += d * d;
+            let ang = (m.z - pz).atan2(m.x - px);
+            let mut da = ang - prev_ang;
+            if da > std::f64::consts::PI {
+                da -= std::f64::consts::TAU;
+            } else if da < -std::f64::consts::PI {
+                da += std::f64::consts::TAU;
+            }
+            ang_acc += da.abs();
+            prev_ang = ang;
+        }
+        let end = dist_xz(&m, px, pz);
+        let mean = dist_sum / steps as f64;
+        let var = (dist_sq / steps as f64 - mean * mean).max(0.0);
+        let std = var.sqrt();
+        assert!(
+            end + 0.55 >= start,
+            "{kind} id {id} treat={treat} ended closer: start {start:.2} end {end:.2} min {min_d:.2}"
+        );
+        assert!(
+            min_d + 0.55 >= start || start < 2.6,
+            "{kind} id {id} treat={treat} closed in: start {start:.2} min {min_d:.2}"
+        );
+        let circled = ang_acc > 4.0 * std::f64::consts::PI && std < 1.35 && mean > 3.0 && mean < 9.5;
+        assert!(!circled, "{kind} id {id} circled the player (arc {ang_acc:.2} std {std:.2} mean {mean:.2})");
+    }
+
+    #[test]
+    fn non_followers_never_approach_or_circle_the_player() {
+        let seed = 11u64;
+        let wool = first_id(seed, Species::Woolhop, false);
+        no_approach_run("woolhop", wool, false);
+        no_approach_run("woolhop", wool, true);
+        for kind in [
+            "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit", "skywhale",
+            "cloudray", "skyjelly", "fairy", "guide",
+        ] {
+            let id = first_id(seed, Species::from_kind(kind), false);
+            no_approach_run(kind, id, false);
+            no_approach_run(kind, id, true);
+        }
+    }
+
+    #[test]
+    fn follower_woolhop_trails_then_loses_interest_when_player_leaves() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let seed = 11u64;
+        let id = first_id(seed, Species::Woolhop, true);
+        let mut m = spawn_kind("woolhop", id, 0.0, surface + 0.001, 0.0, seed);
+        assert!(m.persona.follows_player);
+        let mut px = 6.0;
+        let pz = 0.0;
+        let dt = 1.0 / 20.0;
+        let mut held = false;
+        let mut hold_ok = 0u32;
+        for _ in 0..((45.0 / dt) as i32) {
+            let sense = MobSense::at(px, surface, pz, 0.12, true);
+            m.update_with(dt, &world, &sense, &[]);
+            let d = dist_xz(&m, px, pz);
+            if d <= 5.15 && d >= 2.35 {
+                hold_ok += 1;
+                held = true;
+            }
+        }
+        assert!(held, "follower never reached the 2.5-5 m band, dist {}", dist_xz(&m, px, pz));
+        assert!(hold_ok > 8, "follower did not hold the band, ticks {hold_ok}");
+        px = 28.0;
+        let leave = dist_xz(&m, px, pz);
+        for _ in 0..((20.0 / dt) as i32) {
+            let sense = MobSense::at(px, surface, pz, 0.12, true);
+            m.update_with(dt, &world, &sense, &[]);
+        }
+        let after = dist_xz(&m, px, pz);
+        assert!(
+            after + 0.4 >= leave.min(12.0) || after > 10.0,
+            "follower kept chasing after the player left: leave {leave:.2} after {after:.2}"
+        );
+        assert!(after > 8.0, "follower closed back in after the player moved far, dist {after:.2}");
+    }
+
 }

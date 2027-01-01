@@ -203,6 +203,7 @@ pub(crate) fn near_light<W: Cells + ?Sized>(world: &W, mob: &Mob) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn near_flower<W: Cells + ?Sized>(world: &W, x: f64, y: f64, z: f64) -> bool {
     let (q, r) = cell_at(x, z);
     let ly = (y / LAYER).floor() as i32;

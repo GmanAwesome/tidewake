@@ -9,8 +9,8 @@ use crate::player::Cells;
 use super::nav::{self};
 use super::species;
 use super::{
-    enter, face, player_dist, rng, set_dest, yaw_toward, BehaviorState, Drive, HerdMate, MobSense,
-    Species,
+    dest_not_toward_player, enter, face, player_dist, rng, set_dest, yaw_toward, BehaviorState, Drive,
+    HerdMate, MobSense, Species,
 };
 
 pub const MOVE: u8 = 1;
@@ -141,7 +141,8 @@ impl Goal for TemptGoal {
     fn priority(&self) -> i32 { 3 }
     fn flags(&self) -> u8 { MOVE | LOOK }
     fn can_start(&self, mob: &Mob, sense: &MobSense, _herd: &[HerdMate]) -> bool {
-        matches!(mob.species, Species::Woolhop | Species::Pebblebeak | Species::Islekit | Species::Mossback)
+        mob.species == Species::Woolhop
+            && mob.persona.follows_player
             && sense.holds_treat()
             && player_dist(mob, sense) < 9.0
     }
@@ -212,7 +213,8 @@ impl Goal for FlockGoal {
                     mob.flock_z = tz;
                     mob.flock_hold = 0.9;
                 }
-                set_dest(mob, mob.flock_x, mob.flock_z);
+                let (fx, fz) = dest_not_toward_player(mob, sense, mob.flock_x, mob.flock_z);
+                set_dest(mob, fx, fz);
                 let speed = if sense.dusk > 0.7 { mob.species.params().cruise_speed * 1.15 } else { mob.species.params().cruise_speed };
                 return Drive::ground(yaw_toward(mob.x, mob.z, mob.flock_x, mob.flock_z), speed);
             }
@@ -251,6 +253,7 @@ impl Goal for WanderGoal {
         let (hx, _, hz) = mob.home;
         let tx = hx + ang.sin() as f64 * dist;
         let tz = hz - ang.cos() as f64 * dist;
+        let (tx, tz) = dest_not_toward_player(mob, _sense, tx, tz);
         set_dest(mob, tx, tz);
         face(mob, yaw_toward(mob.x, mob.z, tx, tz));
     }
