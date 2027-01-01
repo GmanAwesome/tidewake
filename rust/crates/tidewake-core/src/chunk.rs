@@ -135,6 +135,34 @@ impl Chunk {
         self.refresh_section(sy);
     }
 
+    /// Write a block without rebuilding `solid_sy_range`. Call `finish_bulk` after the batch.
+    pub fn set_bulk(&mut self, lq: i32, y: i32, lr: i32, mat: u8) {
+        if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
+            return;
+        }
+        let Some(sy) = Self::section_index_of(y) else {
+            return;
+        };
+        if mat == 0 && self.sections[sy].is_none() {
+            return;
+        }
+        if let Some(section) = self.section_mut(y) {
+            section.blocks.set(lq, y % SECTION_H, lr, mat);
+        }
+    }
+
+    /// Drop emptied sections and rebuild the occupied span after `set_bulk`.
+    pub fn finish_bulk(&mut self) {
+        for sy in 0..SECTION_COUNT {
+            if let Some(section) = self.sections[sy].as_ref() {
+                if Self::section_is_air(section) {
+                    self.sections[sy] = None;
+                }
+            }
+        }
+        self.recompute_solid_sy_range();
+    }
+
     pub fn get_meta(&self, lq: i32, y: i32, lr: i32) -> u8 {
         if lq < 0 || lr < 0 || lq >= CHUNK || lr >= CHUNK {
             return 0;
@@ -767,8 +795,9 @@ fn generate_inner(gen: &Generator, cq: i32, cr: i32, lod: bool) -> Chunk {
     tiers::stamp(gen, cq, cr, &mut chunk);
     if !lod {
         crate::trees::stamp(gen, &mut chunk);
-        crate::structures::stamp(gen, &mut chunk);
         crate::strata::stamp(gen, cq, cr, &mut chunk);
+        // Structures win over terrain, strata islands, trees, and decorations.
+        crate::structures::stamp(gen, &mut chunk);
     }
     chunk.coarse = lod;
     chunk.recompute_solid_sy_range();
