@@ -19,6 +19,7 @@ log.workspace = true
 glam.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
+png = "0.17"
 rodio = "0.19"
 rustfft = "6.2"
 tidewake-core = { path = "../tidewake-core" }
@@ -27,4 +28,4 @@ tidewake-render = { path = "../tidewake-render" }
 tidewake-ui = { path = "../tidewake-ui" }
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1"
+winresource = "0.1"
