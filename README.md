@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="docs/screenshots/2.1/hero_ice_highlands.jpg" alt="A wide ice-and-snow highland of hexagonal islands, with waterfalls, frost trees, floating islets and a woolhop on the rim" width="100%">
+<img src="docs/screenshots/2.1/hero_islands_horizon.jpg" alt="A wide dusk sky packed with floating hex islands, waterfalls and the cloud sea stretching to the horizon" width="100%">
+
+<sub>Islands to the horizon, seed <code>2026</code></sub>
 
 # Tidewake 2.1
 
@@ -57,24 +59,20 @@ Also carried forward from the 1.4 sky: twenty landscapes, caves, lakes, waterfal
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/2.1/title.jpg" alt="Tidewake 2.1 title screen over a live autumn and frost sky"><br><sub>Title screen, Tidewake 2.1</sub></td>
-    <td width="50%"><img src="docs/screenshots/2.1/ice_rim_falls.jpg" alt="The rim of a snowy highland with waterfalls dropping into the cloud sea"><br><sub>Ice highland rim, seed 7</sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/midday_blue_archipelago.jpg" alt="A bright midday sky of stacked floating islands, waterfalls and the cloud sea"><br><sub>Midday over the archipelago, seed <code>2026</code></sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/dusk_glowing_falls.jpg" alt="The same stacked islands at dusk, with glowing waterfall curtains"><br><sub>Dusktide falls, seed <code>2026</code></sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/2.1/ice_dusk.jpg" alt="The same ice highland under a rose dusk sky"><br><sub>Turning to dusk over the highlands</sub></td>
-    <td width="50%"><img src="docs/screenshots/2.1/autumn_lookout.jpg" alt="Autumn trees on a sandy island, with floating islets and a waterfall cliff beyond"><br><sub>Autumn Wilds lookout near spawn</sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/sunrise_cloud_sea.jpg" alt="A low sun over a cloud sea filled with islands of many sizes"><br><sub>Low sun across the cloud sea, seed <code>7</code></sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/hanging_isle_falls.jpg" alt="A hanging island with a waterfall above a wide frosted highland"><br><sub>A hanging isle and its falls, seed <code>7</code></sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/2.1/high_sky_aerial.jpg" alt="Looking down from the high sky onto stacked hex islands of several sizes"><br><sub>High sky, looking down on stacked islands</sub></td>
-    <td width="50%"><img src="docs/screenshots/2.1/stacked_islands.jpg" alt="High-altitude view of floating islands with tapered undersides"><br><sub>Stacked islands and tapered undersides</sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/balloon_over_cloud_sea.jpg" alt="A hot air balloon drifting among stacked islands above the cloud sea"><br><sub>A balloon between stacked islands, seed <code>8675309</code></sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/waterfall_giants.jpg" alt="Huge floating islands pouring waterfalls into a rose cloud sea"><br><sub>Waterfall giants above the clouds, seed <code>12345</code></sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/2.1/waterfall.jpg" alt="A waterfall pouring off a pale cliff into open sky"><br><sub>A waterfall that ends in the air</sub></td>
-    <td width="50%"><img src="docs/screenshots/2.1/f3_debug.jpg" alt="F3 debug overlay showing fps, position, realm and chunk counts"><br><sub>F3 debug overlay</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/2.1/f7_admin_tooltip.jpg" alt="F7 admin panel with a hover tooltip for Rose Dye"><br><sub>F7 admin panel, hover tooltip on Rose Dye</sub></td>
-    <td width="50%"><img src="docs/screenshots/2.1/item_drop.jpg" alt="A broken block's item sitting on the ground as a small pickup"><br><sub>A block drop waiting on the ground</sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/snow_sky_expanse.jpg" alt="A bright high sky of snowy islands, floating shelves and distant waterfalls"><br><sub>Snow shelves in a bright sky, seed <code>-1565669544</code></sub></td>
+    <td width="50%"><img src="docs/screenshots/2.1/hero_islands_horizon.jpg" alt="Islands receding to the horizon under a low sun"><br><sub>Islands to the horizon, seed <code>2026</code></sub></td>
   </tr>
 </table>
 
