@@ -432,7 +432,13 @@ impl ApplicationHandler for App {
                         let (cx, cy, cz, _, _) = game.view_cam();
                         let cam = [cx, cy, cz];
                         let player = (game.player.x, game.player.y, game.player.z);
-                        let (drops, drop_fx) = tidewake_mesh::dropped_item_meshes(&game.drops.items, cam, player, game.time);
+                        let (drops, drop_fx) = tidewake_mesh::dropped_item_meshes(
+                            &game.drops.items,
+                            cam,
+                            player,
+                            game.time,
+                            game.prefs.shadows,
+                        );
                         let base = dynamic.verts.len() as u32;
                         dynamic.verts.extend(drops.verts);
                         dynamic.idx.extend(drops.idx.into_iter().map(|i| i + base));
@@ -448,6 +454,7 @@ impl ApplicationHandler for App {
                 let (lw, lh) = game::logical_size(&window);
                 let (ui, front, icons) = self.game.as_mut().unwrap().ui(lw, lh);
                 let clouds = self.game.as_ref().unwrap().prefs.clouds;
+                let shadows = self.game.as_ref().unwrap().prefs.shadows;
                 let icon_scale = window.scale_factor() as f32;
                 let screen = self.game.as_ref().unwrap().screen;
                 let playing = self.game.as_ref().unwrap().in_world()
@@ -469,6 +476,7 @@ impl ApplicationHandler for App {
                 let world = self.gpu.as_mut().unwrap();
                 world.set_sky(sky);
                 world.set_clouds(clouds);
+                world.set_shadows(shadows);
                 if let Some(game) = self.game.as_ref() {
                     world.set_fog_end(tidewake_core::stream::fog_end(
                         game.prefs.view_distance,

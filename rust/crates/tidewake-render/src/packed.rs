@@ -235,6 +235,8 @@ mod shader_ok {
         let src = super::source();
         assert!(src.contains("fn hex_cap_uv(c: u32)"), "caps index the hex UV table");
         assert!(src.contains("uv = hex_cap_uv(i.light.z)"), "cap UV comes from uv_corner");
+        assert!(src.contains("let shadows_on = u.stage.x > 0.5;"), "shadows toggle reads the frame flag");
+        assert!(src.contains("let sky = select(1.0, f32(i.sky) / 15.0, shadows_on);"), "shadows off lights faces as open sky");
         assert!(!src.contains("hex_uv(world.xz)"), "caps must not cube-round the vertex");
         assert!(
             src.contains("uv = fract(i.world.xz * 0.18 + vec2<f32>(u.sun.w * 0.05, u.sun.w * 0.031))"),
@@ -511,7 +513,10 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
         }
     }
     let n = normalize(i.n);
-    let sky = f32(i.sky) / 15.0;
+    // Sky-span values stay in the mesh so Shadows can come back without a remesh.
+    // Off treats every face as open sky: ambient, sun wrap, and N·L stay, overhead darkening goes.
+    let shadows_on = u.stage.x > 0.5;
+    let sky = select(1.0, f32(i.sky) / 15.0, shadows_on);
     var emit_k = emit;
     if (mat >= 36u && mat <= 39u) {
         emit_k = max(emit, 0.22);
@@ -519,7 +524,7 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     var c = shade(albedo, n, i.rel, emit_k, sky);
     // Foreground canopy / overhead shade on turf sits deeper than open-sky lighting.
     // Azure Fields (realm 18) shadowed shelves were still ~10-15% brighter than 1.4.6.
-    if (mat == 3u && sky < 0.86) {
+    if (shadows_on && mat == 3u && sky < 0.86) {
         let shade_k = select(0.86, 0.76, realm == 18u);
         c = c * mix(shade_k, 1.0, smoothstep(0.18, 0.86, sky));
     }

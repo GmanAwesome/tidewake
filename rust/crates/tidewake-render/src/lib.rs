@@ -135,7 +135,7 @@ pub struct PackedFrame {
     pub amb_top: [f32; 4],
     pub amb_bot: [f32; 4],
     pub cam: [f32; 4],
-    /// y = light count, z = texture detail. The pass id lives on `SectionUni`.
+    /// x = shadows (1 on, 0 off). y = light count, z = texture detail. The pass id lives on `SectionUni`.
     pub stage: [f32; 4],
     pub lights: [GpuLight; 32],
 }

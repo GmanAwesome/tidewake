@@ -95,25 +95,28 @@ pub fn dropped_item_meshes(
     cam: [f64; 3],
     player: (f64, f64, f64),
     time: f32,
+    shadows: bool,
 ) -> (CpuMesh, CpuMesh) {
     let mut body = CpuMesh { verts: Vec::new(), idx: Vec::new() };
     let mut fx = CpuMesh { verts: Vec::new(), idx: Vec::new() };
     for item in items {
         let instances = cluster_instances(item, player);
         let hover = item.bob() as f32;
-        let ground_y = item.y as f32 - 0.04;
-        let shadow_r = 0.16 + 0.05 * hover.max(0.0) / 0.08;
-        let shadow_a = (0.42 - hover.max(0.0) * 1.4).clamp(0.18, 0.46);
-        append_shadow(
-            &mut fx,
-            [
-                (item.x - cam[0]) as f32,
-                (ground_y as f64 - cam[1]) as f32,
-                (item.z - cam[2]) as f32,
-            ],
-            shadow_r * magnet_scale(item, player),
-            shadow_a,
-        );
+        if shadows {
+            let ground_y = item.y as f32 - 0.04;
+            let shadow_r = 0.16 + 0.05 * hover.max(0.0) / 0.08;
+            let shadow_a = (0.42 - hover.max(0.0) * 1.4).clamp(0.18, 0.46);
+            append_shadow(
+                &mut fx,
+                [
+                    (item.x - cam[0]) as f32,
+                    (ground_y as f64 - cam[1]) as f32,
+                    (item.z - cam[2]) as f32,
+                ],
+                shadow_r * magnet_scale(item, player),
+                shadow_a,
+            );
+        }
         for inst in &instances {
             let mut local = if is_block_drop(item.id) {
                 block_prism(item.id as u8, inst.scale)
@@ -453,10 +456,13 @@ mod tests {
         let mut items = vec![drop(3)];
         items.push(DroppedItem { id: 274, count: 1, born: 2, ..drop(1) });
         items.push(DroppedItem { id: 12, count: 1, born: 3, ..drop(1) });
-        let (body, fx) = dropped_item_meshes(&items, [0.0, 12.0, 0.0], (4.0, 12.0, 4.0), 1.2);
+        let (body, fx) = dropped_item_meshes(&items, [0.0, 12.0, 0.0], (4.0, 12.0, 4.0), 1.2, true);
         assert!(!body.idx.is_empty());
         assert!(!fx.idx.is_empty(), "shadows and crystal sparkle");
         assert!(body.verts.iter().any(|v| v.tex[0] >= 0.0), "block drops keep atlas ids");
+        let (_, no_shadow) = dropped_item_meshes(&items, [0.0, 12.0, 0.0], (4.0, 12.0, 4.0), 1.2, false);
+        assert!(no_shadow.idx.len() < fx.idx.len(), "shadows off skips the contact blobs");
+        assert!(!no_shadow.idx.is_empty(), "rare-drop sparkle stays when shadows are off");
     }
 
     #[test]
