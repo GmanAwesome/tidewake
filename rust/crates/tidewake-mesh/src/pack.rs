@@ -560,10 +560,10 @@ pub fn fill_sky_span(snap: &mut tidewake_core::stream::PaddedSnapshot, sample: &
     }
 }
 
-const SKY_WORDS: usize = 11; // 704 layers, 64 bits each.
+const SKY_WORDS: usize = (tidewake_core::config::LAYERS as usize + 63) / 64;
 
 /// Per-column sky occupancy. Built once when a column loads and patched on edits
-/// so remesh snapshots do not walk all 704 layers on the main thread.
+/// so remesh snapshots do not walk all `LAYERS` on the main thread.
 #[derive(Clone)]
 pub struct SkyBits {
     block: Vec<u64>,
@@ -1085,12 +1085,13 @@ mod tests {
             edit: 0,
             sky_span: [0; 18 * 18],
         };
-        // Warm the 700-layer walk once, then time a neighbour-dirty remesh burst.
+        // Warm the full-column walk once, then time a neighbour-dirty remesh burst.
         fill_sky_span(&mut snap, &sample);
         let n = 64usize;
+        let sections = tidewake_core::config::SECTION_COUNT as i32;
         let t0 = Instant::now();
         for sy in 0..n {
-            snap.key.sy = (sy % 44) as i32;
+            snap.key.sy = (sy as i32) % sections;
             fill_sky_span(&mut snap, &sample);
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1109,7 +1110,7 @@ mod tests {
         let bits = SkyBits::from_chunk(&chunk);
         let t1 = Instant::now();
         for sy in 0..n {
-            snap.key.sy = (sy % 44) as i32;
+            snap.key.sy = (sy as i32) % sections;
             fill_sky_span_cached(&mut snap, &|lx, lz| {
                 if (0..tidewake_core::config::CHUNK).contains(&lx) && (0..tidewake_core::config::CHUNK).contains(&lz) {
                     Some((&bits, lx, lz))

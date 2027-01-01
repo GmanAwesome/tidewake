@@ -64,7 +64,7 @@ struct Section {
     meta: Store,
 }
 
-/// One chunk column: 44 sections of 16×16×16, empty sections stay absent.
+/// One chunk column: 63 sections of 16×16×16, empty sections stay absent.
 #[derive(Clone)]
 pub struct Chunk {
     pub cq: i32,
@@ -1946,7 +1946,7 @@ mod tests {
                         }
                     }
                 }
-                if max_y >= 690 {
+                if max_y >= 980 {
                     return max_y;
                 }
             }
@@ -1958,7 +1958,7 @@ mod tests {
     fn islands_reach_high_sky_on_seed_7_and_42() {
         for seed in [7i64, 42] {
             let max_y = max_solid_y(seed);
-            assert!(max_y >= 690, "seed {seed} max solid island Y {max_y} should reach the high sky");
+            assert!(max_y >= 980, "seed {seed} max solid island Y {max_y} should reach the high sky");
             assert!(max_y <= LAYERS - 2, "seed {seed} max solid Y {max_y} overflowed the column");
         }
         let g = Generator::new(7, Settings::default());
@@ -2035,24 +2035,26 @@ mod tests {
     }
 
     #[test]
-    fn layers_and_sections_cover_704_without_u8_wrap() {
-        assert_eq!(LAYERS, 704);
-        assert_eq!(SECTION_COUNT, 44);
+    fn layers_and_sections_cover_1008_without_u8_wrap() {
+        assert_eq!(LAYERS, 1008);
+        assert_eq!(SECTION_COUNT, 63);
         assert_eq!(SECTION_H, 16);
-        assert_eq!(crate::config::SECTION_COUNT, 44);
+        assert_eq!(crate::config::SECTION_COUNT, 63);
         let mut chunk = Chunk::blank(0, 0);
         chunk.set(3, 300, 4, id::STONE);
         assert_eq!(chunk.get(3, 300, 4), id::STONE);
-        chunk.set(3, 703, 4, id::SNOW);
-        assert_eq!(chunk.get(3, 703, 4), id::SNOW);
-        chunk.set(3, 704, 4, id::TURF);
-        assert_eq!(chunk.get(3, 704, 4), 0, "layer 704 is out of range");
+        chunk.set(3, 1007, 4, id::SNOW);
+        assert_eq!(chunk.get(3, 1007, 4), id::SNOW);
+        chunk.set(3, 1008, 4, id::TURF);
+        assert_eq!(chunk.get(3, 1008, 4), 0, "layer 1008 is out of range");
         assert_eq!(chunk.get(3, 255, 4), 0);
         chunk.set(1, 255, 1, id::CRYSTAL);
         chunk.set(1, 256, 1, id::AETHERITE_ORE);
         assert_eq!(chunk.get(1, 255, 1), id::CRYSTAL);
         assert_eq!(chunk.get(1, 256, 1), id::AETHERITE_ORE);
         assert_ne!(chunk.get(1, 256, 1), chunk.get(1, 0, 1));
+        chunk.set(2, 992, 2, id::STARSTONE);
+        assert_eq!(chunk.get(2, 992, 2), id::STARSTONE, "section 62 must hold the top of the column");
     }
 
     #[test]
@@ -2092,6 +2094,78 @@ mod tests {
         for y in lo..=col.top {
             assert_eq!(chunk.get(lq, y, lr), id::WATER, "gap in the fall at y={y} ({lq},{lr})");
         }
+    }
+
+    fn island_surface_histogram(seed: i64) -> ([u32; 10], i32) {
+        let g = Generator::new(seed, Settings::default());
+        let mut hist = [0u32; 10];
+        let mut max_y = 0i32;
+        for cq in -6..=6 {
+            for cr in -6..=6 {
+                let chunk = generate(&g, cq, cr);
+                for i in 0..CHUNK {
+                    for k in 0..CHUNK {
+                        let mut y = LAYERS - 1;
+                        while y >= 0 {
+                            if crate::materials::is_solid(chunk.get(i, y, k)) {
+                                let top = y;
+                                max_y = max_y.max(top);
+                                while y >= 0 && crate::materials::is_solid(chunk.get(i, y, k)) {
+                                    y -= 1;
+                                }
+                                if top >= 24 && top - (y + 1) >= 2 {
+                                    let band = ((top / 100).clamp(0, 9)) as usize;
+                                    hist[band] += 1;
+                                }
+                            } else {
+                                y -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (hist, max_y)
+    }
+
+    #[test]
+    fn island_surfaces_fill_every_hundred_layer_band() {
+        for seed in [7i64, 42] {
+            let (hist, max_y) = island_surface_histogram(seed);
+            println!("seed {seed} max_y {max_y} histogram {hist:?}");
+            assert!(max_y >= 980, "seed {seed} max solid island Y {max_y}");
+            assert!(max_y <= LAYERS - 2, "seed {seed} overflow {max_y}");
+            let mid = hist[2].max(1);
+            for band in 1..=9 {
+                assert!(
+                    hist[band] > 0,
+                    "seed {seed} band {}-{} is empty: {hist:?}",
+                    band * 100,
+                    band * 100 + 99
+                );
+            }
+            for band in 7..=9 {
+                assert!(
+                    hist[band] * 4 >= mid,
+                    "seed {seed} band {}-{} is sparse ({} vs mid {mid}): {hist:?}",
+                    band * 100,
+                    band * 100 + 99,
+                    hist[band]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_air_sections_stay_absent_in_a_tall_column() {
+        let g = Generator::new(7, Settings::default());
+        let chunk = generate(&g, 0, 0);
+        assert!(chunk.occupied_sections() < SECTION_COUNT);
+        assert!(chunk.occupied_sections() > 0);
+        let blank = Chunk::blank(3, 4);
+        assert_eq!(blank.occupied_sections(), 0);
+        assert!(blank.solid_sy_range.is_none());
+        assert!(blank.solid_sections().is_empty());
     }
 }
 

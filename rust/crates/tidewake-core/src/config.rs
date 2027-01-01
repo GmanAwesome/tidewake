@@ -4,9 +4,9 @@ pub const HEX: f64 = 1.0;
 pub const LAYER: f64 = 0.85;
 pub const SQ3: f64 = 1.7320508075688772;
 pub const CHUNK: i32 = 16;
-/// Column height. 704 layers × 0.85 m ≈ 598 m, with surfaces up to layer 700.
-pub const LAYERS: i32 = 704;
-/// 16-layer mesh sections covering `LAYERS` (704 / 16 = 44).
+/// Column height. 1008 layers × 0.85 m ≈ 857 m, with surfaces up to layer 1000.
+pub const LAYERS: i32 = 1008;
+/// 16-layer mesh sections covering `LAYERS` (1008 / 16 = 63).
 pub const SECTION_H: i32 = 16;
 pub const SECTION_COUNT: usize = (LAYERS / SECTION_H) as usize;
 pub const CLOUD_SEA: i32 = 12;
@@ -19,9 +19,12 @@ pub const LOWLAND_HI: i32 = 280;
 /// Mid-sky mist shelf: terraced floating archipelagos.
 pub const MID_SKY_LO: i32 = 280;
 pub const MID_SKY_HI: i32 = 460;
-/// High-sky crown: rare aether-spire and crystal-peak sanctuaries.
+/// High sky: stacked islands of every size through the old ceiling and above.
 pub const HIGH_SKY_LO: i32 = 460;
-pub const HIGH_SKY_HI: i32 = 700;
+pub const HIGH_SKY_HI: i32 = 1000;
+/// Crown: rare aether-spire and crystal-peak sanctuaries near the ceiling.
+pub const CROWN_LO: i32 = 820;
+pub const CROWN_HI: i32 = 1000;
 /// Highest layer a generated island surface may occupy.
 pub const SURFACE_CAP: i32 = HIGH_SKY_HI;
 
@@ -59,8 +62,10 @@ pub const VERSION: &str = "2.1";
 
 pub const TOP_MIN: i32 = CLOUD_SEA + 12;
 /// v6 column ceiling. Classic Python samples stay below this; skerries and
-/// high columns may continue up through the 704-layer sky.
-pub const TOP_MAX_V6: i32 = 698;
+/// high columns may continue up through the 1008-layer sky.
+pub const TOP_MAX_V6: i32 = 998;
 /// Sky-tier altitude ceiling. Islands keep the same stacked look and continue
 /// through the high sky instead of stopping near layer 470.
-pub const ALT_HI: f64 = 690.0;
+pub const ALT_HI: f64 = 990.0;
+/// Flight ceiling in metres. Just under the top of the column.
+pub const FLIGHT_CEILING: f64 = (LAYERS as f64 - 2.0) * LAYER;

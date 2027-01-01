@@ -38,6 +38,7 @@ pub(crate) fn cloudray<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _se
         let swoop = matches!(mob.behavior_state, BehaviorState::Dart);
         let ridge = island_top(world, mob.x, mob.z).unwrap_or(mob.home.1);
         mob.cruise_y = if swoop { ridge + 2.4 } else { ridge + 8.0 + rng(mob, 36) as f64 * 4.0 };
+        mob.cruise_y = mob.cruise_y.min(crate::config::FLIGHT_CEILING - 4.0);
     }
     let bob = (mob.t * 0.55).sin() as f64 * 0.8;
     Drive {

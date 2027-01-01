@@ -670,7 +670,7 @@ mod tests {
         let cam = [0.0, 160.0, 0.0];
         for (label, cols, sys) in [
             ("32-sections", 8, 4),
-            ("44-sections-one-column", 1, 44),
+            ("63-sections-one-column", 1, 63),
             ("view-8", 17, 8),
             ("far-16", 33, 6),
         ] {

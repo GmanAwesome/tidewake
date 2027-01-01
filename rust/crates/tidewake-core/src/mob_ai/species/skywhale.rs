@@ -1,6 +1,6 @@
 //! skywhale movement.
 
-use crate::config::{CLOUD_SEA, LAYER};
+use crate::config::{CLOUD_SEA, FLIGHT_CEILING, LAYER};
 use crate::mobs::Mob;
 use crate::player::Cells;
 
@@ -31,12 +31,13 @@ pub(crate) fn skywhale<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, _se
         let turn = (rng(mob, 32) - 0.5) * 1.1;
         face(mob, mob.desired_yaw + turn);
         if mob.behavior_state == BehaviorState::Circle {
-            mob.cruise_y += 4.5;
+            mob.cruise_y = (mob.cruise_y + 4.5).min(FLIGHT_CEILING - 6.0);
         } else if mob.behavior_state == BehaviorState::Dart {
             mob.cruise_y = (mob.cruise_y - 3.2).max(CLOUD_SEA as f64 * LAYER + 5.0);
         } else {
             mob.cruise_y = (CLOUD_SEA as f64 * LAYER + 8.0)
-                .max(mob.cruise_y + (rng(mob, 33) as f64 - 0.5) * 4.0);
+                .max(mob.cruise_y + (rng(mob, 33) as f64 - 0.5) * 4.0)
+                .min(FLIGHT_CEILING - 6.0);
         }
     }
     let swell = (mob.t * 0.18).sin() as f64 * 1.4;

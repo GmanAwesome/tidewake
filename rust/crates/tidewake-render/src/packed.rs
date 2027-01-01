@@ -393,10 +393,10 @@ fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let start = mix(sect.offset.w, u.fog.w * 0.58, high);
     let radial = smoothstep(start, u.fog.w, dist);
     let look_down = clamp(-pos.y / max(dist, 0.001), 0.0, 1.0);
-    let alt = smoothstep(80.0, 280.0, u.cam.y);
+    let alt = smoothstep(90.0, 620.0, u.cam.y);
     let drop = max(-pos.y, 0.0);
-    let haze = alt * look_down * (1.0 - exp(-drop * 0.007));
-    let f = max(radial, haze * 0.48);
+    let haze = alt * look_down * (1.0 - exp(-drop * 0.0042));
+    let f = max(radial, haze * 0.42);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     return mix(mix(c, u.cloud.rgb, h * 0.85), u.fog.rgb, f);
 }

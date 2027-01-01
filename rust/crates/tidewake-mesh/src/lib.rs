@@ -173,17 +173,22 @@ fn collect_lamps(chunk: &Chunk) -> Vec<Lamp> {
             let (cx, cz) = center(q0 + lq as i64, r0 + lr as i64);
             let dx = (cx - ox) as f32;
             let dz = (cz - oz) as f32;
-            for y in 0..tidewake_core::config::LAYERS {
-                let id = chunk.get(lq, y, lr);
-                let mat = materials::get(id);
-                if mat.emit > 0.4 && out.len() < 48 {
-                    out.push(Lamp {
-                        x: dx,
-                        y: (y as f32 + 0.5) * LAYER as f32,
-                        z: dz,
-                        rgb: mat.top,
-                        e: mat.emit,
-                    });
+            let Some((lo, hi)) = chunk.occupied_sy_span() else { continue };
+            for sy in lo..=hi {
+                let y0 = sy * tidewake_core::config::SECTION_H;
+                let y1 = (y0 + tidewake_core::config::SECTION_H).min(tidewake_core::config::LAYERS);
+                for y in y0..y1 {
+                    let id = chunk.get(lq, y, lr);
+                    let mat = materials::get(id);
+                    if mat.emit > 0.4 && out.len() < 48 {
+                        out.push(Lamp {
+                            x: dx,
+                            y: (y as f32 + 0.5) * LAYER as f32,
+                            z: dz,
+                            rgb: mat.top,
+                            e: mat.emit,
+                        });
+                    }
                 }
             }
         }
@@ -415,6 +420,46 @@ mod pack_layout {
         };
         assert_eq!(v.mat_id & 0xff, 7);
         assert_eq!(PACK_SCALE, 256.0);
+    }
+
+    #[test]
+    fn section_62_packing_stays_inside_i16() {
+        use tidewake_core::chunk::Chunk;
+        use tidewake_core::config::{LAYER, LAYERS, SECTION_COUNT, SECTION_H};
+        use tidewake_core::materials::id;
+
+        assert_eq!(SECTION_COUNT, 63);
+        assert_eq!(LAYERS, 1008);
+        let mut chunk = Chunk::blank(0, 0);
+        let y = 62 * SECTION_H + 8;
+        assert_eq!(y, 1000);
+        chunk.set(4, y, 4, id::STARSTONE);
+        chunk.set(4, 1007, 5, id::SNOW);
+        let neighbors: NeighborFn<'_> = &|_, _, _| 0;
+        let snap = snapshot_of(&chunk, neighbors, 62, false, 0, 0);
+        assert_eq!(snap.key.sy, 62);
+        let data = mesh_snapshot(&snap, false);
+        assert!(!data.packed_opaque.verts.is_empty(), "section 62 should mesh the crown block");
+        let origin_y = 62.0 * SECTION_H as f64 * LAYER;
+        let snapped = snap_section_origin(0.0, origin_y, 0.0);
+        for v in data.packed_opaque.verts.iter().chain(data.packed_cutout.verts.iter()) {
+            let local_y = v.pos[1] as f32 / PACK_SCALE;
+            assert!(local_y.abs() < 20.0, "section-local y {local_y} overflowed the packed range");
+            let world_y = snapped[1] + local_y;
+            assert!(world_y > 830.0 && world_y < 870.0, "unpacked world y {world_y}");
+            assert!(v.pos[0] > i16::MIN && v.pos[0] < i16::MAX);
+            assert!(v.pos[1] > i16::MIN && v.pos[1] < i16::MAX);
+            assert!(v.pos[2] > i16::MIN && v.pos[2] < i16::MAX);
+        }
+        let bits = crate::pack::SkyBits::from_chunk(&chunk);
+        let mut sky_snap = snapshot_of(&chunk, neighbors, 62, false, 0, 0);
+        crate::pack::fill_sky_span_cached(&mut sky_snap, &|lx, lz| {
+            if (0..tidewake_core::config::CHUNK).contains(&lx) && (0..tidewake_core::config::CHUNK).contains(&lz) {
+                Some((&bits, lx, lz))
+            } else {
+                None
+            }
+        });
     }
 }
 
