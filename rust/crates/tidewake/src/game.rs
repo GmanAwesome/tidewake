@@ -3652,7 +3652,9 @@ mod void_rescue {
     }
 
     fn restore_until_ready(game: &mut Game) {
-        for _ in 0..80 {
+        // Taller columns take longer to rebuild after an unload, so wait long
+        // enough for the 1008-layer generator to finish under test load.
+        for _ in 0..240 {
             game.stream_tick(None);
             game.tick_void_rescue();
             if game.rescue_wait.is_none() && game.player.y > tidewake_core::rescue::RESCUE_Y {
