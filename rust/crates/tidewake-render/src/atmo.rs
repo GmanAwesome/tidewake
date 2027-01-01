@@ -83,9 +83,9 @@ pub fn light(time: f32) -> Light {
 /// World-space height of the cloud sea (`CLOUD_SEA * LAYER`).
 pub const CLOUD_WORLD_Y: f32 = 12.0 * 0.85;
 /// Mid-altitude broken cumulus the player climbs through.
-pub const CLOUD_MID_Y: f32 = 250.0;
+pub const CLOUD_MID_Y: f32 = 280.0;
 /// High cirrus streaks near the top of the sky.
-pub const CLOUD_HIGH_Y: f32 = 560.0;
+pub const CLOUD_HIGH_Y: f32 = 820.0;
 
 pub fn fog_color(horizon: [f32; 3], zenith: [f32; 3]) -> [f32; 3] {
     [
@@ -111,14 +111,14 @@ mod tests {
 
     /// Downward-looking height haze. Softened at high altitude so islands stay readable.
     fn downward_haze(cam_y: f32, look_down: f32, drop: f32) -> f32 {
-        let alt = smoothstep(80.0, 280.0, cam_y);
-        let haze = alt * look_down.clamp(0.0, 1.0) * (1.0 - (-drop.max(0.0) * 0.007).exp());
-        haze * 0.48
+        let alt = smoothstep(90.0, 620.0, cam_y);
+        let haze = alt * look_down.clamp(0.0, 1.0) * (1.0 - (-drop.max(0.0) * 0.0042).exp());
+        haze * 0.42
     }
 
     /// Mid/high cloud veil when looking down from a high camera.
     fn downward_cloud_veil(cam_y: f32, cloud_below: f32) -> f32 {
-        let high = smoothstep(420.0, 620.0, cam_y);
+        let high = smoothstep(620.0, 860.0, cam_y);
         let below = (cloud_below / 80.0).clamp(0.0, 1.0);
         1.0 - 0.42 * high * below
     }
@@ -144,10 +144,10 @@ mod tests {
     #[test]
     fn cloud_decks_sit_at_sea_mid_and_cirrus_heights() {
         assert!((CLOUD_WORLD_Y - 10.2).abs() < 1e-4);
-        assert!((CLOUD_MID_Y - 250.0).abs() < 1e-4);
-        assert!((CLOUD_HIGH_Y - 560.0).abs() < 1e-4);
-        assert!(CLOUD_MID_Y > 220.0 && CLOUD_MID_Y < 280.0);
-        assert!(CLOUD_HIGH_Y > 520.0 && CLOUD_HIGH_Y < 600.0);
+        assert!((CLOUD_MID_Y - 280.0).abs() < 1e-4);
+        assert!((CLOUD_HIGH_Y - 820.0).abs() < 1e-4);
+        assert!(CLOUD_MID_Y > 240.0 && CLOUD_MID_Y < 340.0);
+        assert!(CLOUD_HIGH_Y > 760.0 && CLOUD_HIGH_Y < 860.0);
     }
 
     #[test]
@@ -171,13 +171,15 @@ mod tests {
 
     #[test]
     fn high_altitude_downward_haze_stays_readable() {
-        // Old curve at Y=620 looking straight down onto a 400 m drop was ~0.80.
-        let haze = downward_haze(620.0, 1.0, 400.0);
-        assert!(haze < 0.50, "downward haze {haze} still washes out lower islands");
-        assert!(haze > 0.20, "downward haze {haze} lost the cloud-sea veil");
-        let level = downward_haze(620.0, 0.0, 400.0);
+        // From 850 m the drop is long, but haze must stay a soft veil, not a wall.
+        let haze = downward_haze(850.0, 1.0, 700.0);
+        assert!(haze < 0.46, "downward haze {haze} still washes out lower islands");
+        assert!(haze > 0.18, "downward haze {haze} lost the cloud-sea veil");
+        let mid = downward_haze(400.0, 1.0, 280.0);
+        assert!(mid > 0.08 && mid < 0.40, "mid-sky downward haze {mid}");
+        let level = downward_haze(850.0, 0.0, 700.0);
         assert!(level < 0.01, "horizontal vistas stay crisp, haze {level}");
-        let veil = downward_cloud_veil(620.0, 370.0);
+        let veil = downward_cloud_veil(850.0, 570.0);
         assert!(veil < 0.70 && veil > 0.45, "high cumulus veil {veil}");
         assert!((downward_cloud_veil(80.0, 370.0) - 1.0).abs() < 1e-5);
     }

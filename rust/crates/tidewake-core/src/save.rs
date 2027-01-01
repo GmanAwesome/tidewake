@@ -442,4 +442,27 @@ mod tests {
         assert!(!dir.join("persist.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn high_altitude_pose_and_edits_survive_a_reload() {
+        let y = 990.0 * crate::config::LAYER + 0.001;
+        let mut s = SkySave::fresh("crown", 7, false, 12.0, y, -8.0);
+        s.spawn_y = y;
+        s.record_edit(4, -3, 990, crate::materials::id::STARSTONE, 0);
+        s.record_edit(4, -3, 1006, crate::materials::id::CRYSTAL, 0);
+        s.safe_spots.push(crate::rescue::SafeSpot { x: 12.0, y, z: -8.0, q: 4, r: -3 });
+        let dir = std::env::temp_dir().join(format!("tidewake-high-{}", std::process::id()));
+        write(&dir, &s).unwrap();
+        let back = read(&dir, "crown").unwrap();
+        assert!((back.y - y).abs() < 1e-9, "saved y {}", back.y);
+        assert!((back.spawn_y - y).abs() < 1e-9);
+        assert!(back.edits.iter().any(|e| e.y == 990 && e.mat == crate::materials::id::STARSTONE));
+        assert!(back.edits.iter().any(|e| e.y == 1006 && e.mat == crate::materials::id::CRYSTAL));
+        assert_eq!(back.safe_spots.len(), 1);
+        let mut chunk = crate::chunk::Chunk::blank(0, -1);
+        back.apply_edits(&mut chunk);
+        assert_eq!(chunk.get(4, 990, 13), crate::materials::id::STARSTONE);
+        assert_eq!(chunk.get(4, 1006, 13), crate::materials::id::CRYSTAL);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

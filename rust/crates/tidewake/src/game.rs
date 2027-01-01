@@ -74,7 +74,7 @@ pub(crate) struct Slot {
     pub(crate) mesh_stamp: u64,
     /// `mesh_stamp` captured when the in-flight remesh snapshot was taken.
     pub(crate) snap_stamp: u64,
-    /// Cached sky-blocker bits so remesh snapshots skip the 704-layer walk.
+    /// Cached sky-blocker bits so remesh snapshots skip the full-column walk.
     pub(crate) sky: tidewake_mesh::SkyBits,
 }
 
@@ -3199,7 +3199,7 @@ mod music_world {
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         println!(
-            "PERF remesh_snapshot: {} sections, {ms:.3} ms/batch (includes 700-layer sky-span walk)",
+            "PERF remesh_snapshot: {} sections, {ms:.3} ms/batch (includes full-column sky-span walk)",
             take.len()
         );
     }
@@ -3405,7 +3405,7 @@ mod stream_radii {
     }
 
     fn fill_view(game: &mut Game, far: i32) {
-        // A 45-chunk disk is thousands of 704-layer columns. Place the columns a
+        // A 45-chunk disk is thousands of 1008-layer columns. Place the columns a
         // load at that radius would keep: the near field, the LOD band, and a
         // ring past the later keep radius of 8.
         let samples = [
@@ -3652,7 +3652,9 @@ mod void_rescue {
     }
 
     fn restore_until_ready(game: &mut Game) {
-        for _ in 0..80 {
+        // Taller columns take longer to rebuild after an unload, so wait long
+        // enough for the 1008-layer generator to finish under test load.
+        for _ in 0..240 {
             game.stream_tick(None);
             game.tick_void_rescue();
             if game.rescue_wait.is_none() && game.player.y > tidewake_core::rescue::RESCUE_Y {
@@ -3679,20 +3681,20 @@ mod void_rescue {
     }
 
     #[test]
-    fn fall_from_layer_700_reaches_the_bottom() {
+    fn fall_from_layer_1000_reaches_the_bottom() {
         let mut game = Game::boot();
-        load_island(&mut game, 700);
+        load_island(&mut game, 1000);
         walk_off_island(&mut game);
         for _ in 0..5 {
             game.tick_play_sim(0.05);
             assert!(
                 game.player.y > tidewake_core::rescue::RESCUE_Y,
-                "layer-700 fall should still be above the rescue plane after 5 fast steps, y {}",
+                "layer-1000 fall should still be above the rescue plane after 5 fast steps, y {}",
                 game.player.y
             );
             assert_ne!(game.toast_title, "The cloud sea carried you back.");
         }
-        fall_to_bottom_then_stay(&mut game, 0.05, 30.0, 700);
+        fall_to_bottom_then_stay(&mut game, 0.05, 45.0, 1000);
     }
 
     #[test]

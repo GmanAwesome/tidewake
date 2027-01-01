@@ -1,8 +1,9 @@
 //! Mid-sky mist shelf and high-sky crown, stamped after the classic v6 world.
 //!
 //! Lowlands stay the classic generator. These passes add terraced archipelagos
-//! between layers 280–460 and rare aether-spire / crystal-peak sanctuaries
-//! between 460–700, each with tapered hanging roots.
+//! between layers 280–460, stacked high-sky islands between 460–820, and rare
+//! aether-spire / crystal-peak sanctuaries between 820–1000, each with tapered
+//! hanging roots.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,11 +11,17 @@ use std::collections::HashMap;
 use crate::chunk::Chunk;
 use crate::columns::Generator;
 use crate::config::{
-    CHUNK, HIGH_SKY_HI, HIGH_SKY_LO, LAYERS, MID_SKY_HI, MID_SKY_LO,
+    CHUNK, CROWN_HI, CROWN_LO, HIGH_SKY_LO, LAYERS, MID_SKY_HI, MID_SKY_LO,
 };
 use crate::hex::center;
 use crate::materials::id;
 use crate::noise::{hash_ints, rand01};
+
+/// First high-sky shelf, matching the old 460–700 crown before the world grew.
+const HIGH_SHELF_HI: i32 = 700;
+/// Upper high-sky shelf that fills 700–820 so the new ceiling is not empty.
+const HIGH_UPPER_LO: i32 = 700;
+const HIGH_UPPER_HI: i32 = CROWN_LO;
 
 const MID_PERIOD: f64 = 210.0;
 const HIGH_PERIOD: f64 = 168.0;
@@ -22,6 +29,8 @@ const HIGH_PERIOD: f64 = 168.0;
 pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
     stamp_band(gen, cq, cr, chunk, Band::Mid);
     stamp_band(gen, cq, cr, chunk, Band::High);
+    stamp_band(gen, cq, cr, chunk, Band::Upper);
+    stamp_band(gen, cq, cr, chunk, Band::Crown);
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +38,8 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
 enum Band {
     Mid = 0,
     High = 1,
+    Upper = 2,
+    Crown = 3,
 }
 
 struct Isle {
@@ -40,10 +51,7 @@ struct Isle {
 }
 
 fn stamp_band(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, band: Band) {
-    let (period, accept, salt, alt_lo, alt_hi, rmin, rmax) = match band {
-        Band::Mid => (MID_PERIOD, 0.46, 701u64, MID_SKY_LO as f64 + 8.0, MID_SKY_HI as f64 - 12.0, 18.0, 42.0),
-        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 2.0, 16.0, 36.0),
-    };
+    let (period, accept, salt, alt_lo, alt_hi, rmin, rmax) = band_params(band);
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
     let mut xz = [(0.0, 0.0); (CHUNK * CHUNK) as usize];
@@ -91,7 +99,27 @@ fn stamp_band(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, band: Band) 
 fn band_params(band: Band) -> (f64, f64, u64, f64, f64, f64, f64) {
     match band {
         Band::Mid => (MID_PERIOD, 0.46, 701u64, MID_SKY_LO as f64 + 8.0, MID_SKY_HI as f64 - 12.0, 18.0, 42.0),
-        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SKY_HI as f64 - 2.0, 16.0, 36.0),
+        Band::High => (HIGH_PERIOD, 0.34, 809u64, HIGH_SKY_LO as f64 + 10.0, HIGH_SHELF_HI as f64 - 2.0, 16.0, 36.0),
+        Band::Upper => (HIGH_PERIOD, 0.38, 819u64, HIGH_UPPER_LO as f64 + 8.0, HIGH_UPPER_HI as f64 - 8.0, 16.0, 38.0),
+        Band::Crown => (152.0, 0.30, 829u64, CROWN_LO as f64 + 10.0, CROWN_HI as f64 - 2.0, 14.0, 32.0),
+    }
+}
+
+fn band_span(band: Band) -> (i32, i32) {
+    match band {
+        Band::Mid => (MID_SKY_LO, MID_SKY_HI),
+        Band::High => (HIGH_SKY_LO, HIGH_SHELF_HI),
+        Band::Upper => (HIGH_UPPER_LO, HIGH_UPPER_HI),
+        Band::Crown => (CROWN_LO, CROWN_HI),
+    }
+}
+
+fn earlier_bands(band: Band) -> &'static [Band] {
+    match band {
+        Band::Mid => &[],
+        Band::High => &[Band::Mid],
+        Band::Upper => &[Band::Mid, Band::High],
+        Band::Crown => &[Band::Mid, Band::High, Band::Upper],
     }
 }
 
@@ -173,15 +201,15 @@ fn isle_ok_uncached(gen: &Generator, band: Band, isle: &Isle) -> bool {
             }
         }
     }
-    if matches!(band, Band::High) {
-        let (mid_period, _, _, _, _, _, mid_rmax) = band_params(Band::Mid);
-        let mid_window = ((isle.rad + mid_rmax + mid_period) / mid_period).ceil() as i64 + 1;
-        let mci = (isle.px / mid_period).floor() as i64;
-        let mcj = (isle.pz / mid_period).floor() as i64;
-        for a in (mci - mid_window)..=(mci + mid_window) {
-            for b in (mcj - mid_window)..=(mcj + mid_window) {
-                if let Some(other) = isle_at(gen, Band::Mid, a, b) {
-                    if isles_overlap(isle, &other) && isle_ok(gen, Band::Mid, &other) {
+    for &earlier in earlier_bands(band) {
+        let (prev_period, _, _, _, _, _, prev_rmax) = band_params(earlier);
+        let prev_window = ((isle.rad + prev_rmax + prev_period) / prev_period).ceil() as i64 + 1;
+        let pci = (isle.px / prev_period).floor() as i64;
+        let pcj = (isle.pz / prev_period).floor() as i64;
+        for a in (pci - prev_window)..=(pci + prev_window) {
+            for b in (pcj - prev_window)..=(pcj + prev_window) {
+                if let Some(other) = isle_at(gen, earlier, a, b) {
+                    if isles_overlap(isle, &other) && isle_ok(gen, earlier, &other) {
                         return false;
                     }
                 }
@@ -228,13 +256,10 @@ fn stamp_isle(
             let dome = e.sqrt();
             let terrace = match band {
                 Band::Mid => ((dome * 4.0).floor() / 4.0) * 5.0,
-                Band::High => 3.0 * dome,
+                Band::High | Band::Upper | Band::Crown => 3.0 * dome,
             };
             let mut top = (isle.alt + terrace + 2.0 * gen.fbm_hill(x / 36.0, z / 36.0, 2) * e).floor() as i32;
-            let (lo, hi) = match band {
-                Band::Mid => (MID_SKY_LO, MID_SKY_HI),
-                Band::High => (HIGH_SKY_LO, HIGH_SKY_HI),
-            };
+            let (lo, hi) = band_span(band);
             top = top.clamp(lo, hi.min(LAYERS - 4));
             let tail = 0.5 * (1.0 - (std::f64::consts::PI * e).cos());
             let depth = 3.0 + tail * isle.depth * (0.85 + 0.3 * e);
@@ -276,11 +301,18 @@ fn palette(band: Band, gen: &Generator, q: i64, r: i64, top: i32) -> (u8, u8, u8
                 (id::TURF, id::LOAM, id::STONE)
             }
         }
-        Band::High => {
+        Band::High | Band::Upper => {
             if n > 0.55 {
                 (id::SNOW, id::PALE_STONE, id::STARSTONE)
             } else {
                 (id::TURF, id::LOAM, id::STARSTONE)
+            }
+        }
+        Band::Crown => {
+            if n > 0.48 {
+                (id::SNOW, id::PALE_STONE, id::STARSTONE)
+            } else {
+                (id::PALE_STONE, id::STARSTONE, id::STARSTONE)
             }
         }
     }
@@ -312,13 +344,22 @@ fn decorate(
                     chunk.set(i, top + 1, k, id::GRASS);
                 }
             }
-            Band::High => {
+            Band::High | Band::Upper => {
                 if roll < 0.14 {
                     chunk.set(i, top + 1, k, id::WILDFLOWER);
                 } else if roll < 0.20 {
                     chunk.set(i, top + 1, k, id::CRYSTAL);
                 } else if roll < 0.24 {
                     chunk.set(i, top + 1, k, id::BLOOM);
+                }
+            }
+            Band::Crown => {
+                if roll < 0.18 {
+                    chunk.set(i, top + 1, k, id::CRYSTAL);
+                } else if roll < 0.26 {
+                    chunk.set(i, top + 1, k, id::BLOOM);
+                } else if roll < 0.32 {
+                    chunk.set(i, top + 1, k, id::WILDFLOWER);
                 }
             }
         }
@@ -331,7 +372,7 @@ fn decorate(
             }
         }
     }
-    if matches!(band, Band::High) {
+    if matches!(band, Band::High | Band::Upper | Band::Crown) {
         for y in (bot + 1)..top.saturating_sub(2) {
             let idn = chunk.get(i, y, k);
             if !crate::materials::is_solid(idn) {
@@ -347,7 +388,8 @@ fn decorate(
                 });
             }
         }
-        if e > 0.55 && top + 8 < LAYERS && rand01(q, r, gen.h.wrapping_add(931)) < 0.04 {
+        let spire_chance = if matches!(band, Band::Crown) { 0.07 } else { 0.04 };
+        if e > 0.55 && top + 8 < LAYERS && rand01(q, r, gen.h.wrapping_add(931)) < spire_chance {
             let h = 5 + (hash_ints(gen.h, &[q, r, 19]) % 5) as i32;
             for y in top + 1..=(top + h).min(LAYERS - 2) {
                 if chunk.get(i, y, k) == 0 {
@@ -374,6 +416,7 @@ mod tests {
         let g = Generator::new(7, Settings::default());
         let mut mid = 0;
         let mut high = 0;
+        let mut crown = 0;
         for cq in -7..=7 {
             for cr in -7..=7 {
                 let chunk = generate(&g, cq, cr);
@@ -384,9 +427,14 @@ mod tests {
                                 mid += 1;
                             }
                         }
-                        for y in HIGH_SKY_LO..=HIGH_SKY_HI.min(LAYERS - 1) {
+                        for y in HIGH_SKY_LO..CROWN_LO {
                             if crate::materials::is_solid(chunk.get(i, y, k)) {
                                 high += 1;
+                            }
+                        }
+                        for y in CROWN_LO..=CROWN_HI.min(LAYERS - 1) {
+                            if crate::materials::is_solid(chunk.get(i, y, k)) {
+                                crown += 1;
                             }
                         }
                     }
@@ -395,5 +443,6 @@ mod tests {
         }
         assert!(mid > 80, "expected mid-sky solids, got {mid}");
         assert!(high > 40, "expected high-sky solids, got {high}");
+        assert!(crown > 20, "expected crown solids, got {crown}");
     }
 }

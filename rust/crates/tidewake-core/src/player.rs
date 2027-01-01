@@ -3,7 +3,7 @@
 //! Collision follows `player.py`: the body is a capsule of hex columns whose
 //! signed distance is inside `RADIUS`, tested from the feet to the top of the head.
 
-use crate::config::{CROUCH_EYE, CROUCH_HEIGHT, CROUCH_SPEED, DRIFT_SPEED, EYE, GLIDE_FALL, GRAVITY, HEIGHT, HURRY, JUMP, LAYER, RADIUS, WALK};
+use crate::config::{CROUCH_EYE, CROUCH_HEIGHT, CROUCH_SPEED, DRIFT_SPEED, EYE, FLIGHT_CEILING, GLIDE_FALL, GRAVITY, HEIGHT, HURRY, JUMP, LAYER, RADIUS, WALK};
 use crate::hex::{self, cell_at, center};
 use crate::materials;
 
@@ -234,6 +234,7 @@ impl Player {
                 self.y += self.vy * dt as f64;
                 self.z += self.vz * dt as f64;
                 self.on_ground = false;
+                self.clamp_flight_ceiling();
                 return;
             }
             // Fly with collision uses the existing integrate path. Grounding
@@ -282,8 +283,20 @@ impl Player {
         }
         self.vy = self.vy.max(-40.0);
         self.integrate(world, dt);
+        if self.drifting {
+            self.clamp_flight_ceiling();
+        }
         if self.eye_offset < 0.0 {
             self.eye_offset = (self.eye_offset + dt as f64 * 5.0).min(0.0);
+        }
+    }
+
+    fn clamp_flight_ceiling(&mut self) {
+        if self.y > FLIGHT_CEILING {
+            self.y = FLIGHT_CEILING;
+            if self.vy > 0.0 {
+                self.vy = 0.0;
+            }
         }
     }
 

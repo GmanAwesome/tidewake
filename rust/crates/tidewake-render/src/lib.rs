@@ -1540,7 +1540,7 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     let d = length(i.rel.xz);
     let f = smoothstep(u.cam_mod.z * 0.35, u.cam_mod.z * 1.4, d);
     // Looking down from high altitude: thin the cumulus/cirrus veil so islands stay readable.
-    let high_cam = smoothstep(420.0, 620.0, u.fog_col.w);
+    let high_cam = smoothstep(620.0, 860.0, u.fog_col.w);
     let below = clamp(-i.rel.y / 80.0, 0.0, 1.0);
     alpha = alpha * (1.0 - 0.42 * high_cam * below);
     return vec4<f32>(mix(c, u.fog_col.rgb, f), alpha);
@@ -1583,7 +1583,7 @@ fn fs(i: Vout) -> @location(0) vec4<f32> {
     let w = u.inv_vp * vec4<f32>(i.ndc, 1.0, 1.0);
     let d = normalize(w.xyz / max(abs(w.w), 0.0001) * sign(w.w));
     let h = d.y;
-    let alt = smoothstep(150.0, 600.0, u.misc.z);
+    let alt = smoothstep(150.0, 850.0, u.misc.z);
     var zenith = mix(u.zenith.rgb, vec3<f32>(0.18, 0.28, 0.62), alt * 0.72);
     var horizon = mix(u.horizon.rgb, vec3<f32>(0.78, 0.84, 0.92), alt * 0.45);
     var c = mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55));
@@ -2000,10 +2000,10 @@ fn fogged(c: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let start = mix(u.offset.w, u.fog.w * 0.58, high);
     let radial = smoothstep(start, u.fog.w, dist);
     let look_down = clamp(-pos.y / max(dist, 0.001), 0.0, 1.0);
-    let alt = smoothstep(80.0, 280.0, u.cam.y);
+    let alt = smoothstep(90.0, 620.0, u.cam.y);
     let drop = max(u.cam.y - (u.cam.y + pos.y), 0.0);
-    let haze = alt * look_down * (1.0 - exp(-drop * 0.007));
-    let f = max(radial, haze * 0.48);
+    let haze = alt * look_down * (1.0 - exp(-drop * 0.0042));
+    let f = max(radial, haze * 0.42);
     let h = smoothstep(u.cloud.w + 9.0, u.cloud.w - 1.0, pos.y);
     let lifted = mix(c, u.cloud.rgb, h * 0.85);
     return mix(lifted, u.fog.xyz, f);

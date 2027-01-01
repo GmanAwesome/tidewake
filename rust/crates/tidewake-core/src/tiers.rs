@@ -21,6 +21,13 @@ const ALT_LO: f64 = 40.0;
 /// original 40–470 mapping stays put while `ALT_HI` continues the same sizes
 /// through the high sky.
 const CLASSIC_ALT_HI: f64 = 470.0;
+/// Extra continuation slices above the old 690 ceiling. Each slice reuses the
+/// classic size tiers so large, medium, small, and tiny islands keep appearing.
+const CONT_SLICES: [(f64, f64, u64); 3] = [
+    (CLASSIC_ALT_HI, 690.0, 500),
+    (690.0, 840.0, 600),
+    (840.0, ALT_HI, 700),
+];
 const DEPTH_MAX: f64 = 70.0;
 
 /// (name, period, accept, rmin, rmax, seed offset)
@@ -328,12 +335,23 @@ pub fn stamp(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk) {
         }
         let _ = placed_col;
     }
-    stamp_high_continuation(gen, cq, cr, chunk, &mut cache);
+    for &(alt_lo, alt_hi, salt) in &CONT_SLICES {
+        stamp_high_continuation(gen, cq, cr, chunk, &mut cache, alt_lo, alt_hi, salt);
+    }
 }
 
 /// Same island sizes as the classic stack, continued from the old 470 ceiling
 /// up through `ALT_HI` so the high sky is populated without moving seed-7 spawn.
-fn stamp_high_continuation(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk, cache: &mut TierCache) {
+fn stamp_high_continuation(
+    gen: &Generator,
+    cq: i32,
+    cr: i32,
+    chunk: &mut Chunk,
+    cache: &mut TierCache,
+    alt_lo: f64,
+    alt_hi: f64,
+    salt: u64,
+) {
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
     let mut xz = [(0.0, 0.0); (CHUNK * CHUNK) as usize];
@@ -353,7 +371,7 @@ fn stamp_high_continuation(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk,
     }
     for ti in 0..TIERS.len() {
         let (_, period, accept, rmin, rmax, off) = TIERS[ti];
-        let off = off + 500;
+        let off = off + salt;
         let reach = rmax * period * 1.2 + 0.25 * period;
         let mut best_u = vec![9.0; (CHUNK * CHUNK) as usize];
         let mut best_alt = vec![0.0; (CHUNK * CHUNK) as usize];
@@ -372,7 +390,7 @@ fn stamp_high_continuation(gen: &Generator, cq: i32, cr: i32, chunk: &mut Chunk,
                 let px = (ci as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 1)) - 0.5) * 0.5) * period;
                 let pz = (cj as f64 + 0.5 + (rand01(ci, cj, gen.h.wrapping_add(off + 2)) - 0.5) * 0.5) * period;
                 let rad = period * (rmin + (rmax - rmin) * rand01(ci, cj, gen.h.wrapping_add(off + 3)));
-                let alt = CLASSIC_ALT_HI + (ALT_HI - CLASSIC_ALT_HI) * rand01(ci, cj, gen.h.wrapping_add(off + 4));
+                let alt = alt_lo + (alt_hi - alt_lo) * rand01(ci, cj, gen.h.wrapping_add(off + 4));
                 let depth = 2.0 + DEPTH_MAX.min(rad * 0.55) * 1.15;
                 if !island_ok(gen, cache, off, ci, cj, px, pz, rad, alt, depth) {
                     continue;

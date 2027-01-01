@@ -603,4 +603,31 @@ mod tests {
         assert!(!nothing_solid_within(&world, 0.0, 21.0 * LAYER + 0.01, 0.0, FALL_SAVE_DROP_M));
         assert!(nothing_solid_within(&world, 0.0, 21.0 * LAYER + 20.0, 0.0, FALL_SAVE_DROP_M));
     }
+
+    #[test]
+    fn high_altitude_safe_spot_and_rescue_still_work() {
+        let mut cells = HashMap::new();
+        fill_disk(&mut cells, 0, 0, 990, 3);
+        let world = Grid { cells, loaded: true };
+        let y = 991.0 * LAYER + 0.001;
+        assert!(is_safe_spot(&world, 0, 0, y), "crown island at layer 990 should be standable");
+        assert!(is_interior_spot(&world, 0, 0, y));
+        assert!((1..LAYERS - 2).contains(&990));
+        let mut ring = SafeRing::new();
+        ring.note(&world, 0.0, y, 0.0, true);
+        assert!(!ring.is_empty());
+        match choose_rescue(&world, &ring, (0.0, 2.0, 0.0), (0.0, y, 0.0)) {
+            RescueChoice::Place { y: yy, pad, .. } => {
+                assert!(!pad);
+                assert!(yy > 990.0 * LAYER, "rescued onto the high island, y {yy}");
+            }
+            RescueChoice::Wait { .. } => panic!("loaded high island should not wait"),
+        }
+        let top = LAYERS - 3;
+        let mut edge = HashMap::new();
+        fill_disk(&mut edge, 0, 0, top, 3);
+        let world = Grid { cells: edge, loaded: true };
+        let feet = (top as f64 + 1.0) * LAYER + 0.001;
+        assert!(is_safe_spot(&world, 0, 0, feet), "ground at LAYERS-3 stays inside 1..LAYERS-2");
+    }
 }
