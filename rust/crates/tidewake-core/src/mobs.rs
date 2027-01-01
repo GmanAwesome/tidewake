@@ -114,6 +114,8 @@ pub struct Mob {
     pub shelter_cd: f32,
     pub panic_yaw: f32,
     pub panic_turn: f32,
+    /// Lesson-only practice gloomling: stays visible in the fenced pen.
+    pub practice: bool,
 }
 
 /// Interpolated pose the renderer reads. Animation phases travel with xyz so
@@ -250,6 +252,7 @@ impl Mob {
             goal_move: None, goal_look: None,
             rest_cd: 0.0, social_cd: 0.0, shelter_cd: 0.0,
             panic_yaw: yaw, panic_turn: 0.0,
+            practice: false,
         }
     }
 

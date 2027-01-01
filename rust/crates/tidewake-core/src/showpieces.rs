@@ -687,8 +687,8 @@ fn meadow(p: &mut Plan) {
         "grass", "wildflower",
     ];
     let woods = ["heartwood", "pale_heartwood", "cedar_heartwood", "dark_heartwood"];
-    for q in -50..81 {
-        for r in -76..81 {
+    for q in -120..170 {
+        for r in -140..170 {
             if !in_land(q, r) || p.reserved.contains(&(q, r)) {
                 continue;
             }
@@ -742,16 +742,22 @@ fn block_gallery(p: &mut Plan, q: i64, r: i64) {
     }
 }
 
+fn sq(q: i64, r: i64) -> (i64, i64) {
+    crate::lesson::scaled(q, r)
+}
+
 fn reserve(p: &mut Plan) {
     let stations = [
         (0, 0, 7), (34, -9, 6), (58, 4, 5), (60, 28, 5), (38, 48, 5), (10, 60, 6), (-26, 41, 5), (6, -32, 4),
-        (8, -43, 6),
+        (8, -43, 6), (72, 18, 6), (78, 48, 5), (-48, 8, 8), (88, -8, 7), (92, 62, 5), (-52, -18, 6),
     ];
     for (q, r, rad) in stations {
+        let (sqq, srr) = sq(q, r);
+        let rad = crate::lesson::scaled_rad(rad);
         for dq in -rad..=rad {
             for dr in -rad..=rad {
                 if hex_distance(0, 0, dq, dr) <= rad {
-                    p.reserved.insert((q + dq, r + dr));
+                    p.reserved.insert((sqq + dq, srr + dr));
                 }
             }
         }
@@ -761,41 +767,68 @@ fn reserve(p: &mut Plan) {
             p.reserved.insert((q + dq as i64, r + dr as i64));
         }
     }
-    for (q, r) in [(6, 2), (34, -8), (58, 8), (60, 32), (38, 52), (6, 54), (-26, 38), (6, -32)] {
+    for (_, _, q, r) in crate::lesson::guides() {
         for (dq, dr) in std::iter::once((0, 0)).chain(DIRS.iter().copied()) {
             p.reserved.insert((q + dq as i64, r + dr as i64));
         }
     }
-    for (q, r, _) in [(33, -10, 0), (59, 31, 0), (37, 51, 0), (7, 55, 0), (-25, 39, 0), (5, -31, 0)] {
+    for (q, r) in crate::lesson::chests() {
         p.reserved.insert((q, r));
+    }
+    for area in crate::lesson::areas() {
+        p.reserved.insert((area.q, area.r));
     }
 }
 
 fn build_plan() -> HashMap<(i32, i32), Vec<(i32, i32, i32, u8)>> {
     let mut p = Plan { cells: HashMap::new(), reserved: HashSet::new() };
     reserve(&mut p);
-    rainbow_plaza(&mut p, 28, 20);
-    bazaar(&mut p, 28, 20);
-    hall_of_stones(&mut p, 47, 22);
-    conservatory(&mut p, 10, 36);
-    mossback_monument(&mut p, 12, 12);
-    bounce_park(&mut p, 24, 4);
-    observatory(&mut p, 22, -24);
-    treehouse_grove(&mut p, 24, 66);
-    frost_folly(&mut p, -36, 36);
-    ember_forge(&mut p, -34, 24);
-    tidewell_sanctuary(&mut p, 6, -32);
-    knoll_crown(&mut p, 10, -58, SURF + 3);
-    arch(&mut p, 24, -3, 23, -9, m("blush_plaster"), m("rose_patterned_tile"), m("rose_banner"));
-    arch(&mut p, 56, 14, 63, 13, m("sage_plaster"), m("leaf_patterned_tile"), m("leaf_banner"));
-    arch(&mut p, 30, 50, 29, 56, m("ivory_plaster"), m("honey_patterned_tile"), m("honey_banner"));
-    arch(&mut p, -16, 39, -13, 45, m("dusk_plaster"), m("violet_patterned_tile"), m("violet_banner"));
-    windmill(&mut p, 61, -11);
-    hedge_maze(&mut p, -3, 29);
-    woolhop_statue(&mut p, 34, 39);
-    sky_castle(&mut p, -16, 18, SURF + 34);
+    let plaza = sq(28, 20);
+    rainbow_plaza(&mut p, plaza.0, plaza.1);
+    bazaar(&mut p, plaza.0, plaza.1);
+    let hall = sq(47, 22);
+    hall_of_stones(&mut p, hall.0, hall.1);
+    let cons = sq(10, 36);
+    conservatory(&mut p, cons.0, cons.1);
+    let moss = sq(12, 12);
+    mossback_monument(&mut p, moss.0, moss.1);
+    let bounce = sq(24, 4);
+    bounce_park(&mut p, bounce.0, bounce.1);
+    let obs = sq(22, -24);
+    observatory(&mut p, obs.0, obs.1);
+    let grove = sq(24, 66);
+    treehouse_grove(&mut p, grove.0, grove.1);
+    let frost = sq(-36, 36);
+    frost_folly(&mut p, frost.0, frost.1);
+    let ember = sq(-34, 24);
+    ember_forge(&mut p, ember.0, ember.1);
+    let tide = sq(6, -32);
+    tidewell_sanctuary(&mut p, tide.0, tide.1);
+    let knoll = sq(10, -58);
+    knoll_crown(&mut p, knoll.0, knoll.1, SURF + 3);
+    let a1 = sq(24, -3);
+    let a2 = sq(23, -9);
+    arch(&mut p, a1.0, a1.1, a2.0, a2.1, m("blush_plaster"), m("rose_patterned_tile"), m("rose_banner"));
+    let b1 = sq(56, 14);
+    let b2 = sq(63, 13);
+    arch(&mut p, b1.0, b1.1, b2.0, b2.1, m("sage_plaster"), m("leaf_patterned_tile"), m("leaf_banner"));
+    let c1 = sq(30, 50);
+    let c2 = sq(29, 56);
+    arch(&mut p, c1.0, c1.1, c2.0, c2.1, m("ivory_plaster"), m("honey_patterned_tile"), m("honey_banner"));
+    let d1 = sq(-16, 39);
+    let d2 = sq(-13, 45);
+    arch(&mut p, d1.0, d1.1, d2.0, d2.1, m("dusk_plaster"), m("violet_patterned_tile"), m("violet_banner"));
+    let mill = sq(61, -11);
+    windmill(&mut p, mill.0, mill.1);
+    let maze = sq(-3, 29);
+    hedge_maze(&mut p, maze.0, maze.1);
+    let hop = sq(34, 39);
+    woolhop_statue(&mut p, hop.0, hop.1);
+    let castle = sq(-16, 18);
+    sky_castle(&mut p, castle.0, castle.1, SURF + 34);
     meadow(&mut p);
-    block_gallery(&mut p, -14, 2);
+    let gallery = sq(-14, 2);
+    block_gallery(&mut p, gallery.0, gallery.1);
     let mut buckets: HashMap<(i32, i32), Vec<(i32, i32, i32, u8)>> = HashMap::new();
     for ((q, r, y), mat) in p.cells {
         let cq = q.div_euclid(CHUNK as i64) as i32;
@@ -826,7 +859,10 @@ mod tests {
     #[test]
     fn clocktower_and_castle_use_the_python_materials() {
         let plan = buckets();
-        let tower = plan.get(&(1, 1)).expect("plaza chunk");
+        let clock = crate::lesson::clocktower();
+        let cq = clock.0.div_euclid(crate::config::CHUNK as i64) as i32;
+        let cr = clock.1.div_euclid(crate::config::CHUNK as i64) as i32;
+        let tower = plan.get(&(cq, cr)).expect("clocktower chunk");
         assert!(tower.iter().any(|(_, y, _, mat)| *y == SURF + 43 && *mat == m("cosmic_star")));
         let castle = plan.values().flatten().any(|(_, y, _, mat)| *y == SURF + 34 + 26 && *mat == m("sky_crystal_lamp"));
         assert!(castle, "sky castle lamp");

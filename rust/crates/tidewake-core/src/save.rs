@@ -64,6 +64,9 @@ pub struct SkySave {
     /// Last grounded rescue spots, newest first.
     #[serde(default)]
     pub safe_spots: Vec<crate::rescue::SafeSpot>,
+    /// Tutorial lesson step. Missing on older lesson saves.
+    #[serde(default)]
+    pub lesson: crate::lesson::LessonProgress,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +112,7 @@ impl SkySave {
             spawn_y: y,
             spawn_z: z,
             safe_spots: Vec::new(),
+            lesson: crate::lesson::LessonProgress::default(),
         }
     }
 
@@ -358,6 +362,15 @@ mod tests {
         assert!(s.hotbar.iter().skip(2).all(|slot| slot.is_empty()));
         assert!(s.bag.iter().all(|slot| slot.is_empty()));
         assert_eq!(s.count_item(crate::craft::LOAF), 0);
+    }
+
+    #[test]
+    fn old_lesson_saves_load_without_progress() {
+        let raw = r#"{"version":"2.1","name":"the-lesson","seed":1,"tutorial":true,"x":0.0,"y":41.0,"z":0.0,"yaw":0.4,"pitch":-0.15,"health":20.0,"food":20.0,"hotbar":[],"selected":0}"#;
+        let save: SkySave = serde_json::from_str(raw).expect("legacy lesson save");
+        assert!(save.tutorial);
+        assert_eq!(save.lesson.step, 0);
+        assert_eq!(save.lesson.heartwood, 0);
     }
 
     #[test]

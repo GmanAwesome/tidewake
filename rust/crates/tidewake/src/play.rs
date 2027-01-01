@@ -243,9 +243,17 @@ impl Game {
             &mut self.save,
             tidewake_core::save::SkySave::fresh("tmp", 0, false, 0.0, 0.0, 0.0),
         );
+        let before: Vec<(u16, u16, u64)> = drops.items.iter().map(|d| (d.id, d.count, d.born)).collect();
         let report = drops.tick(self, dt, player, &mut save);
         self.drops = drops;
         self.save = save;
+        if report.collected > 0 {
+            for (id, n, born) in before {
+                if !self.drops.items.iter().any(|d| d.born == born) {
+                    self.note_pickup(id, n);
+                }
+            }
+        }
         self.pickup_combo = (self.pickup_combo - dt).max(0.0);
         if report.collected > 0 {
             let pitch = report.last_pitch + self.pickup_combo * 0.12;
@@ -398,10 +406,14 @@ impl Game {
                 if let Some(Panel::Kiln(i)) = self.panel {
                     if let Some(kiln) = self.save.kilns.get_mut(i) {
                         let mut slots = [kiln.input, kiln.fuel, kiln.output];
+                        let took_out = index == 2 && cursor.is_none() && slots[2].count > 0;
                         let next = bag::click(&mut slots, index, cursor, right);
                         kiln.input = slots[0];
                         kiln.fuel = slots[1];
                         kiln.output = slots[2];
+                        if took_out {
+                            self.note_smelt_taken();
+                        }
                         next
                     } else {
                         cursor
@@ -447,7 +459,7 @@ impl Game {
         }
     }
 
-    fn shift_kiln(&mut self, index: usize) {
+    pub(crate) fn shift_kiln(&mut self, index: usize) {
         let Some(Panel::Kiln(ki)) = self.panel else { return };
         let slot = {
             let Some(kiln) = self.save.kilns.get(ki) else { return };
@@ -461,6 +473,9 @@ impl Game {
             return;
         }
         let remain = self.save.give_stack(slot);
+        if index >= 2 && remain == 0 {
+            self.note_smelt_taken();
+        }
         if let Some(kiln) = self.save.kilns.get_mut(ki) {
             let dest = match index {
                 0 => &mut kiln.input,
@@ -475,7 +490,7 @@ impl Game {
         }
     }
 
-    fn take_craft(&mut self, shift: bool) {
+    pub(crate) fn take_craft(&mut self, shift: bool) {
         let n = self.craft_n as usize;
         let Some((id, count)) = bag::craft_match(&self.grid, n) else { return };
         if shift {
@@ -489,11 +504,13 @@ impl Game {
                 }
                 made += 1;
                 self.save.stats.crafted += 1;
+                self.note_craft(id);
             }
         } else if let Some(next) = bag::take_output(self.cursor_item.take(), id, count) {
             self.cursor_item = next;
             bag::craft_take(&mut self.grid);
             self.save.stats.crafted += 1;
+            self.note_craft(id);
         }
         self.cue(Cue::Craft);
     }
@@ -588,13 +605,39 @@ impl Game {
 
     pub(crate) fn replenish_tutorial(&mut self) {
         self.mobs.world_seed = self.save.seed as u64;
+        if self.cast_cool.len() < lesson::cast().len() + 1 {
+            self.cast_cool.resize(lesson::cast().len() + 1, 0.0);
+            self.cast_live.resize(lesson::cast().len() + 1, false);
+            self.cast_dead.resize(lesson::cast().len() + 1, false);
+        }
         let have: std::collections::HashSet<usize> = self.mobs.iter().filter_map(|m| m.tut_id).collect();
+        for i in 0..lesson::cast().len() {
+            let live = have.contains(&i);
+            if self.cast_live.get(i).copied().unwrap_or(false) && !live {
+                let wait = 45.0 + (i as f32 * 3.0) % 16.0;
+                if let Some(slot) = self.cast_cool.get_mut(i) {
+                    *slot = wait;
+                }
+                if let Some(dead) = self.cast_dead.get_mut(i) {
+                    *dead = true;
+                }
+            }
+            if let Some(flag) = self.cast_live.get_mut(i) {
+                *flag = live;
+            }
+        }
         for (i, (kind, q, r, hover, tether)) in lesson::cast().into_iter().enumerate() {
             if have.contains(&i) {
                 continue;
             }
+            if self.cast_cool.get(i).copied().unwrap_or(0.0) > 0.0 {
+                continue;
+            }
             let (x, z) = center(q, r);
-            if (x - self.player.x).hypot(z - self.player.z) > 60.0 {
+            if (x - self.player.x).hypot(z - self.player.z) > 120.0 {
+                continue;
+            }
+            if self.cast_dead.get(i).copied().unwrap_or(false) && self.lesson_in_view(x, z) {
                 continue;
             }
             let (mx, my, mz) = if hover > 0.0 {
@@ -609,6 +652,9 @@ impl Game {
             mob.cruise_y = my;
             mob.tut_id = Some(i);
             self.mobs.push(mob);
+            if let Some(flag) = self.cast_live.get_mut(i) {
+                *flag = true;
+            }
         }
     }
 
@@ -897,6 +943,7 @@ impl Game {
         let Some(slot) = slot.filter(|s| !s.is_empty()) else { return };
         let Some(chest) = self.save.chests.get_mut(ci) else { return };
         let left = bag::add_into(&mut chest.slots, slot.id, slot.count, slot.uses);
+        self.note_store();
         let src = if from_hotbar { &mut self.save.hotbar } else { &mut self.save.bag };
         if let Some(cell) = src.get_mut(index) {
             if left == 0 {
@@ -1779,6 +1826,221 @@ mod tests {
         let (stone, drops) = tidewake_core::mine::mine_time(id::STONE, craft::BERRIES);
         assert!((stone - 4.8).abs() < 1e-3, "{stone}");
         assert!(!drops);
+    }
+
+    fn tutorial_game() -> Game {
+        let mut game = Game::boot();
+        game.begin(true, 1);
+        game.screen = Screen::Play;
+        game.tutorial = true;
+        game.save.tutorial = true;
+        let (q0, q1, r0, r1) = tidewake_core::lesson::chunk_range();
+        for cq in q0..=q1 {
+            for cr in r0..=r1 {
+                game.insert_ready((cq, cr), tidewake_core::lesson::generate(cq, cr));
+            }
+        }
+        game.mobs_ready = true;
+        game
+    }
+
+    fn finish_step(game: &mut Game) {
+        game.tick_lesson(0.05);
+    }
+
+    #[test]
+    fn new_and_old_lessons_complete_in_order() {
+        let mut game = tutorial_game();
+        assert_eq!(game.save.lesson.step, 0);
+        assert!(game.lesson_prompt().contains("W A S D"));
+
+        game.player.x += 16.0;
+        finish_step(&mut game);
+        assert_eq!(game.save.lesson.step, 1, "walk");
+        assert!(game.toast_title.contains("Nice. Next: Bram"), "{}", game.toast_title);
+        assert!(!game.wayfinder_for_test().is_empty(), "wayfinder should point at Bram");
+
+        game.note_pickup(tidewake_core::lesson::HEARTWOOD_ITEM, 4);
+        finish_step(&mut game);
+        assert_eq!(game.save.lesson.step, 2, "heartwood");
+
+        game.save.give(9, 4);
+        game.open_craft(2);
+        game.grid = vec![Slot::stack(9, 1), Slot::empty(), Slot::empty(), Slot::empty()];
+        game.take_craft(true);
+        game.save.give(26, 8);
+        let bench = tidewake_core::craft::recipes().iter().position(|r| r.result == 27).expect("bench recipe");
+        game.open_craft(2);
+        game.fill_from_recipe(bench as u16);
+        if tidewake_core::bag::craft_match(&game.grid, 2).is_none() {
+            game.open_craft(3);
+            game.fill_from_recipe(bench as u16);
+        }
+        game.cursor_item = None;
+        game.take_craft(true);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 3, "bench craft step {}", game.save.lesson.step);
+
+        game.open_craft(3);
+        game.cursor_item = None;
+        let pick = tidewake_core::craft::recipes().iter().position(|r| r.result == 278).expect("stone pick");
+        game.save.give(51, 8);
+        game.save.give(256, 8);
+        game.fill_from_recipe(pick as u16);
+        game.take_craft(true);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 4, "stone pick");
+
+        game.save.kilns.push(tidewake_core::stations::Kiln::at(0, 0, 49));
+        {
+            let kiln = &mut game.save.kilns[0];
+            kiln.input = Slot::stack(267, 1);
+            kiln.fuel = Slot::stack(9, 2);
+        }
+        for _ in 0..80 {
+            game.save.kilns[0].tick(0.1);
+        }
+        assert_eq!(game.save.kilns[0].output.id, 268);
+        game.panel = Some(crate::game::Panel::Kiln(0));
+        game.shift_kiln(2);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 5, "smelt taken");
+
+        game.save.chests.push(tidewake_core::stations::Chest::at(1, 1, 49));
+        game.panel = Some(crate::game::Panel::Chest(game.save.chests.len() - 1));
+        game.save.hotbar[0] = Slot::stack(9, 2);
+        game.shift_player_to_chest(true, 0);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 6, "chest store");
+
+        game.save.lesson.mark(6);
+        game.save.lesson.mark(7);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 7, "build and door");
+
+        let (mx, mz) = tidewake_core::hex::center(
+            tidewake_core::lesson::areas()[7].q,
+            tidewake_core::lesson::areas()[7].r,
+        );
+        game.player.x = mx;
+        game.player.z = mz;
+        game.player.crouching = true;
+        let mut kit = tidewake_core::mobs::Mob::new("islekit", mx + 1.2, game.player.y, mz, 0.0);
+        kit.on_ground = true;
+        game.mobs.push(kit);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 8, "creatures");
+
+        let (hx, hz) = (game.player.x, game.player.z);
+        game.player.yaw = 0.0;
+        game.player.pitch = -0.18;
+        game.sync_cam();
+        game.dev = true;
+        let mut hop = tidewake_core::mobs::Mob::new("woolhop", hx, game.player.y, hz - 2.2, 0.0);
+        hop.on_ground = true;
+        let id = game.mobs.push(hop);
+        game.dig(1.0 / 60.0);
+        for _ in 0..40 {
+            let mut mobs = std::mem::take(&mut game.mobs);
+            let sense = tidewake_core::mobs::MobSense::at(hx, game.player.y, hz, 0.1, true);
+            mobs.update_all(1.0 / 60.0, &game, &sense);
+            game.mobs = mobs;
+            game.harvest_mob_drops();
+            game.despawn_mobs();
+        }
+        assert!(game.mobs.iter().all(|m| m.id != id));
+        for item in &mut game.drops.items {
+            item.age = 1.0;
+            item.x = game.player.x;
+            item.y = game.player.y + 0.9;
+            item.z = game.player.z;
+        }
+        game.tick_loose(0.05);
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 9, "hopmeat {}", game.save.lesson.step);
+
+        game.save.food = 10.0;
+        game.save.hotbar[0] = Slot::stack(268, 1);
+        game.save.selected = 0;
+        assert!(game.try_eat());
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 10, "cooked meat");
+
+        game.cast = Some(tidewake_core::fish::Cast { wait: 0.1, window: 1.0, t: 0.2 });
+        game.reel();
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 11, "fish");
+
+        let farm = tidewake_core::lesson::scaled(-26, 41);
+        let plot = (farm.0 + 2, farm.1);
+        game.set_cell(plot.0, plot.1, tidewake_core::lesson::SURFACE, tidewake_core::materials::id::FARMLAND, 0);
+        game.set_cell(plot.0, plot.1, tidewake_core::lesson::SURFACE + 1, 0, 0);
+        game.save.hotbar[0] = Slot::stack(312, 2);
+        game.save.selected = 0;
+        let (fx, fz) = tidewake_core::hex::center(plot.0, plot.1);
+        let fy = (tidewake_core::lesson::SURFACE as f64 + 1.0) * tidewake_core::config::LAYER + 0.02;
+        game.player = tidewake_core::player::Player::at_feet(fx, fy, fz);
+        game.player.yaw = 0.0;
+        game.player.pitch = -1.45;
+        game.sync_cam();
+        assert!(
+            tidewake_core::farm::hydrated(&game, plot.0, plot.1, tidewake_core::lesson::SURFACE),
+            "lesson farm soil should be wet"
+        );
+        assert!(game.sow(312), "seeds should plant on the wet lesson farm");
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 12, "farm");
+
+        let (px, pz) = tidewake_core::hex::center(0, 0);
+        let py = (tidewake_core::lesson::SURFACE as f64 + 1.0) * tidewake_core::config::LAYER;
+        game.player = tidewake_core::player::Player::at_feet(px, py, pz + 2.4);
+        game.spawn_practice_gloom_for_test();
+        let gid = game.mobs.iter().find(|m| m.practice).map(|m| m.id).expect("practice gloomling");
+        if let Some(mob) = game.mobs.iter_mut().find(|m| m.id == gid) {
+            mob.x = px;
+            mob.z = pz;
+            mob.y = py;
+            mob.on_ground = true;
+        }
+        game.dev = true;
+        game.player.yaw = 0.0;
+        game.player.pitch = -0.35;
+        game.attack_cd = 0.0;
+        game.sync_cam();
+        game.dig(1.0 / 60.0);
+        assert!(game.save.lesson.done(12), "practice gloomling strike");
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 13, "gloom");
+
+        let stone = tidewake_core::lesson::waystone();
+        let (sx, sz) = tidewake_core::hex::center(stone.0, stone.1);
+        game.player.x = sx;
+        game.player.z = sz;
+        finish_step(&mut game);
+        assert!(game.save.lesson.step >= 14, "glimmer");
+
+        let clock = tidewake_core::lesson::clocktower();
+        let (cx, cz) = tidewake_core::hex::center(clock.0, clock.1);
+        game.player.x = cx;
+        game.player.z = cz;
+        finish_step(&mut game);
+        assert_eq!(game.save.lesson.step, 15, "finale");
+        assert!(game.wayfinder_for_test().is_empty());
+    }
+
+    #[test]
+    fn hunted_lesson_woolhop_waits_to_respawn() {
+        let mut game = tutorial_game();
+        game.replenish_tutorial();
+        let wool = game.mobs.iter().position(|m| m.kind == "woolhop" && m.tut_id.is_some());
+        assert!(wool.is_some(), "tutorial should spawn a woolhop");
+        let slot = game.mobs[wool.unwrap()].tut_id.unwrap();
+        game.mobs[wool.unwrap()].alive = false;
+        game.mobs[wool.unwrap()].hp = 0.0;
+        game.despawn_mobs();
+        game.replenish_tutorial();
+        assert!(game.cast_cool.get(slot).copied().unwrap_or(0.0) >= 45.0, "hunted slot should cool down");
+        assert!(game.mobs.iter().all(|m| m.tut_id != Some(slot)), "hunted woolhop respawned immediately");
     }
 }
 
