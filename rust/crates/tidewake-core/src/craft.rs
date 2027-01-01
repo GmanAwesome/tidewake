@@ -28,6 +28,7 @@ struct Book {
     stack: HashMap<u16, u16>,
     tool: HashMap<u16, bool>,
     kind: HashMap<u16, String>,
+    damage: HashMap<u16, f32>,
     smelt: HashMap<u16, u16>,
     fuel: HashMap<u16, f32>,
 }
@@ -51,6 +52,9 @@ struct RawItem {
     stack: u16,
     #[serde(default)]
     kind: String,
+    /// Melee damage. Missing values fall back to the Python tool formula.
+    #[serde(default)]
+    damage: Option<f32>,
 }
 
 fn stack_64() -> u16 {
@@ -105,10 +109,15 @@ fn book() -> &'static Book {
         let stack = raw.items.iter().map(|i| (i.id, i.stack.max(1))).collect();
         let tool = raw.items.iter().map(|i| (i.id, i.kind == "tool")).collect();
         let kind = raw.items.iter().map(|i| (i.id, i.kind.clone())).collect();
+        let damage = raw
+            .items
+            .iter()
+            .map(|i| (i.id, i.damage.unwrap_or_else(|| default_damage(i.id, &i.kind))))
+            .collect();
         let smelt = raw.smelt.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let fuel = raw.fuel.into_iter().filter_map(|(k, v)| k.parse().ok().map(|id: u16| (id, v))).collect();
         let _ = raw.named;
-        Book { recipes, groups: raw.groups, names, food, stack, tool, kind, smelt, fuel }
+        Book { recipes, groups: raw.groups, names, food, stack, tool, kind, damage, smelt, fuel }
     })
 }
 
@@ -132,6 +141,34 @@ pub fn is_tool(id: u16) -> bool {
 
 pub fn kind_of(id: u16) -> String {
     book().kind.get(&id).cloned().unwrap_or_default()
+}
+
+/// Melee damage stored on the item. Bare hands and unknown ids deal 1.
+pub fn damage_of(id: u16) -> f32 {
+    if id == 0 {
+        return 1.0;
+    }
+    book().damage.get(&id).copied().unwrap_or(1.0)
+}
+
+fn default_damage(id: u16, kind: &str) -> f32 {
+    if kind == "tool" {
+        if let Some((tool, tier)) = crate::mine::tool_of(id) {
+            return tool_damage(tool, tier);
+        }
+    }
+    1.0
+}
+
+/// Python `Item.damage` for tools: `2.0 + tier * 1.2`, plus 0.5 for a hatchet
+/// and 2.5 for a blade.
+pub fn tool_damage(kind: u8, tier: u8) -> f32 {
+    let extra = match kind {
+        4 => 2.5,
+        2 => 0.5,
+        _ => 0.0,
+    };
+    2.0 + tier as f32 * 1.2 + extra
 }
 
 /// Admin "Every item" order from `items.sort_key`: tools, food, dyes, materials, then blocks.

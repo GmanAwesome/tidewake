@@ -187,6 +187,8 @@ pub(crate) struct Game {
     pub(crate) glimmer: Glimmer,
     pub(crate) motes: Vec<(f64, f64, f64)>,
     pub(crate) mining: Option<((i64, i64, i32), f32)>,
+    /// Seconds until the next melee strike can land.
+    pub(crate) attack_cd: f32,
     pub(crate) panel: Option<Panel>,
     pub(crate) settings: Settings,
     pub(crate) slider: usize,
@@ -361,6 +363,7 @@ impl Game {
             glimmer: Glimmer::default(),
             motes: Vec::new(),
             mining: None,
+            attack_cd: 0.0,
             panel: None,
             settings: Settings::default(),
             slider: 0,
@@ -731,6 +734,7 @@ impl Game {
             let mut mobs = std::mem::take(&mut self.mobs);
             mobs.update_all(dt, self, &sense);
             self.mobs = mobs;
+            self.harvest_mob_drops();
             self.despawn_mobs();
             self.tick_gloom(dt);
             self.tick_loose(dt);
@@ -771,6 +775,7 @@ impl Game {
         } else if self.hotbar_label > 0.0 {
             self.hotbar_label = (self.hotbar_label - dt).max(0.0);
         }
+        self.attack_cd = (self.attack_cd - dt).max(0.0);
         if self.screen == Screen::Play && self.keys.mine {
             self.dig(dt);
         } else {
@@ -1208,6 +1213,12 @@ impl Game {
             if m.name.is_some() {
                 return m.alive;
             }
+            if !m.alive {
+                return false;
+            }
+            if m.hp <= 0.0 {
+                return true;
+            }
             m.alive && keep_col && (m.x - px).hypot(m.z - pz) < m.despawn_range()
                 && m.y >= tidewake_core::config::CLOUD_SEA as f64 * LAYER - 4.0
         });
@@ -1271,6 +1282,18 @@ impl Game {
 
     pub(crate) fn dig(&mut self, dt: f32) {
         let ((ex, ey, ez), (dx, dy, dz)) = self.aim();
+        match tidewake_core::combat::select_aim(self, &self.mobs, ex, ey, ez, dx, dy, dz, self.reach()) {
+            tidewake_core::combat::AimHit::Mob { id, .. } => {
+                self.mining = None;
+                self.strike_mob(id);
+                return;
+            }
+            tidewake_core::combat::AimHit::None => {
+                self.mining = None;
+                return;
+            }
+            tidewake_core::combat::AimHit::Block { .. } => {}
+        }
         let (hit, _) = raycast(self, ex, ey, ez, dx, dy, dz, self.reach(), true);
         let Some((q, r, y)) = hit else {
             self.mining = None;
@@ -1320,6 +1343,40 @@ impl Game {
         self.save.stats.mined += 1;
         self.cue(Cue::Break(mat));
         self.mining = None;
+    }
+
+    fn strike_mob(&mut self, id: u64) {
+        if self.attack_cd > 0.0 {
+            return;
+        }
+        let held = self.held_id();
+        let dmg = if self.dev { 999.0 } else { tidewake_core::combat::held_damage(held) };
+        let (px, pz) = (self.player.x, self.player.z);
+        let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) else { return };
+        if !tidewake_core::combat::strike(mob, dmg, px, pz) {
+            return;
+        }
+        self.attack_cd = tidewake_core::combat::ATTACK_COOLDOWN;
+        self.swing = 1.0;
+        self.cue(Cue::Mine(tidewake_core::materials::id::TURF));
+    }
+
+    pub(crate) fn harvest_mob_drops(&mut self) {
+        let player = (self.player.x, self.player.y, self.player.z);
+        let mut spawned = Vec::new();
+        for mob in self.mobs.iter_mut() {
+            if !mob.drops_ready {
+                continue;
+            }
+            mob.drops_ready = false;
+            let salt = (mob.id as u32).wrapping_mul(747796405).wrapping_add(mob.tick);
+            spawned.push((mob.kind, mob.x, mob.y, mob.z, salt));
+        }
+        for (kind, x, y, z, salt) in spawned {
+            for (i, (id, n)) in tidewake_core::combat::roll_drops(kind, salt).into_iter().enumerate() {
+                self.drops.spawn_mined_at(x, y + 0.45, z, id, n, 0, player, salt.wrapping_add(i as u32));
+            }
+        }
     }
 
     pub(crate) fn place_block(&mut self) {

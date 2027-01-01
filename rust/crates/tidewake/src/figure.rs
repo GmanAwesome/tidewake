@@ -22,6 +22,7 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
     apply_body_tells(kind, pose, &mut mesh);
     apply_head_look(kind, pose.head_yaw_offset, &mut mesh);
     apply_persona_look(pose, &mut mesh);
+    apply_hurt_and_death(pose, &mut mesh);
     let s: f32 = match kind {
         "brute" => 1.7,
         "skywhale" => 3.4,
@@ -38,6 +39,24 @@ pub fn mob_mesh_pose(kind: &str, name: Option<&str>, pose: &MobPose) -> CpuMesh 
         }
     }
     mesh
+}
+
+fn apply_hurt_and_death(pose: &MobPose, mesh: &mut CpuMesh) {
+    if pose.hurt > 0.0 {
+        for v in &mut mesh.verts {
+            v.col[0] = (v.col[0] * 1.0).clamp(0.05, 1.0);
+            v.col[1] = (v.col[1] * 0.55).clamp(0.05, 1.0);
+            v.col[2] = (v.col[2] * 0.55).clamp(0.05, 1.0);
+        }
+    }
+    let fade = pose.fade.clamp(0.0, 1.0);
+    if fade < 0.999 {
+        for v in &mut mesh.verts {
+            v.col[0] *= fade;
+            v.col[1] *= fade;
+            v.col[2] *= fade;
+        }
+    }
 }
 
 fn apply_persona_look(pose: &MobPose, mesh: &mut CpuMesh) {
@@ -537,6 +556,7 @@ mod tests {
                 head_yaw_offset: 0.0, wing_phase: 1.8, tuck_amount: 0.0, pulse_phase: 0.1,
                 state_timer: 0.0, behavior_state: BehaviorState::Idle, walking,
                 size_mul: 1.0, tint_value: 0.0, tint_hue: 0.0, gait_mul: 1.0, bob_mul: 1.0, anim_phase: 0.0,
+                hurt: 0.0, death_t: 0.0, fade: 1.0,
             };
             mob_mesh_pose(kind, None, &pose)
         };
