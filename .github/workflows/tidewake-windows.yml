@@ -1,0 +1,41 @@
+name: Tidewake Windows
+
+on:
+  push:
+    paths:
+      - "rust/**"
+      - "assets/fonts/**"
+      - ".github/workflows/tidewake-windows.yml"
+  pull_request:
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - name: Test the world core
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --release
+      - name: Build Tidewake.exe
+        run: cargo build --release --manifest-path rust/Cargo.toml -p tidewake
+      - name: Confirm the exe carries the hex icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $exe = Resolve-Path rust/target/release/tidewake.exe
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          if (-not $icon) { throw "Tidewake.exe has no embedded icon" }
+          Write-Host "embedded icon $($icon.Width)x$($icon.Height)"
+          if ($icon.Width -lt 16 -or $icon.Height -lt 16) { throw "embedded icon is too small" }
+      - name: Pack a single exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pack | Out-Null
+          Copy-Item rust/target/release/tidewake.exe pack/Tidewake.exe
+          Compress-Archive -Path pack/Tidewake.exe -DestinationPath Tidewake-2.1-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tidewake-2.1-Windows
+          path: Tidewake-2.1-Windows.zip

@@ -1,0 +1,12 @@
+[package]
+name = "tidewake-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Tidewake UI quads and hit rectangles."
+
+[dependencies]
+tidewake-core = { path = "../tidewake-core" }
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
