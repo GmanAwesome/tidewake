@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Procedurally render Tidewake's 3D hexagonal-prism app icon.
+"""Procedurally render Tidewake's Lumen Shard hexagonal-prism app icon.
 
 Each ICO size is rasterised on its own (supersampled, then boxed down) so the
 16 px and 24 px frames stay readable instead of being a blurry shrink of 256.
+Every size gets a solid dark-violet outline so the pale crystal still reads on
+a light Windows taskbar. At 16, 24 and 32 px that outline is a crisp, fully
+opaque 1 px rim.
 
 Outputs (relative to the rust/ workspace):
   crates/tidewake/windows/tidewake.ico   multi-size Windows resource
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import math
 import struct
+from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
@@ -24,17 +28,19 @@ PNG_PATH = OUT_DIR / "tidewake.png"
 
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
-# Tidewake turf / loam, pushed a little so the three faces separate at a glance.
-TOP = (0.52, 0.80, 0.38)
-TOP_LIT = (0.70, 0.92, 0.52)
-SIDE_LOAM = (0.62, 0.46, 0.32)
-SIDE_DARK = (0.40, 0.28, 0.20)
-OUTLINE = (0.16, 0.11, 0.08)
-EDGE_HI = (0.86, 0.94, 0.70)
+# Lumen Shard colours from tidewake-core/src/materials.rs, style only.
+TOP = (0.800, 0.680, 1.000)
+SIDE = (0.720, 0.600, 0.980)
+EMIT = 0.900
+VEIN = (0.94, 0.86, 1.00)
+FLECK = (1.00, 0.96, 1.00)
+EDGE_HI = (0.96, 0.92, 1.00)
+# Dark violet, opaque, so the shard does not wash out on a light taskbar.
+OUTLINE = (0.20, 0.10, 0.34)
 
-# Same isometric tilt as the inventory hex icons, nudged so two side faces read.
-YAW = 0.52
-PITCH = -0.62
+# Corner-on view: top, left and right faces stay distinct.
+YAW = 1.05
+PITCH = -0.58
 
 
 def hex_corners(radius: float) -> list[tuple[float, float]]:
@@ -62,86 +68,98 @@ def project(p: tuple[float, float, float], scale: float, cx: float, cy: float) -
     return (cx + x1 * scale, cy - y2 * scale, z2)
 
 
-def norm(v: tuple[float, float, float]) -> tuple[float, float, float]:
-    l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) or 1e-6
-    return (v[0] / l, v[1] / l, v[2] / l)
-
-
-def side_normal(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
-    ex = b[0] - a[0]
-    ez = b[2] - a[2]
-    length = math.hypot(ex, ez) or 1e-6
-    n = (ez / length, 0.0, -ex / length)
-    if n[0] * a[0] + n[2] * a[2] < 0.0:
-        n = (-n[0], 0.0, -n[2])
-    return n
-
-
-def shade(albedo: tuple[float, float, float], n: tuple[float, float, float], top: bool) -> tuple[float, float, float]:
-    key = norm((0.42, 0.84, 0.28))
-    fill = norm((-0.55, 0.25, 0.40))
-    ndk = max(0.0, n[0] * key[0] + n[1] * key[1] + n[2] * key[2])
-    ndf = max(0.0, n[0] * fill[0] + n[1] * fill[1] + n[2] * fill[2])
-    k = 0.38 + 0.56 * ndk + 0.16 * ndf
-    if top:
-        k = min(1.18, k + 0.10)
-    return (
-        min(1.0, albedo[0] * k),
-        min(1.0, albedo[1] * k),
-        min(1.0, albedo[2] * k),
-    )
-
-
 def edge(a: tuple[float, float, float], b: tuple[float, float, float], c: tuple[float, float, float]) -> float:
     return (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
 
 
-def fill_tri(
-    color: list[float],
-    depth: list[float],
-    w: int,
-    h: int,
-    a: tuple[float, float, float],
-    b: tuple[float, float, float],
-    c: tuple[float, float, float],
-    rgb: tuple[float, float, float],
-) -> None:
-    minx = max(0, int(math.floor(min(a[0], b[0], c[0]))))
-    maxx = min(w - 1, int(math.ceil(max(a[0], b[0], c[0]))))
-    miny = max(0, int(math.floor(min(a[1], b[1], c[1]))))
-    maxy = min(h - 1, int(math.ceil(max(a[1], b[1], c[1]))))
-    area = edge(a, b, c)
+def hash3(x: float, y: float, z: float) -> float:
+    n = math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453
+    return abs(n - math.floor(n))
+
+
+def clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return lo if v < lo else hi if v > hi else v
+
+
+def mix(a: tuple[float, float, float], b: tuple[float, float, float], t: float) -> tuple[float, float, float]:
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+
+
+def mul(c: tuple[float, float, float], k: float) -> tuple[float, float, float]:
+    return (clamp(c[0] * k), clamp(c[1] * k), clamp(c[2] * k))
+
+
+def add(c: tuple[float, float, float], d: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (clamp(c[0] + d[0]), clamp(c[1] + d[1]), clamp(c[2] + d[2]))
+
+
+def lift_floor(c: tuple[float, float, float], floor: float = 0.32) -> tuple[float, float, float]:
+    m = max(c)
+    if m >= floor:
+        return c
+    if m < 1e-5:
+        return (floor, floor, floor)
+    s = floor / m
+    return (clamp(c[0] * s), clamp(c[1] * s), clamp(c[2] * s))
+
+
+def crystal_surface(wx: float, wy: float, wz: float, size: int) -> tuple[float, tuple[float, float, float], float, bool]:
+    n3 = hash3(wx * 9.0 - 1.7, wy * 13.0, wz * 21.0)
+    detail = 1.0 if size >= 48 else 0.55 if size >= 32 else 0.28
+    facet = math.floor((wx * 3.4 + wz * 2.2 + wy * 1.6) * 2.0) % 3
+    crack = abs(math.sin(wx * 12.0 + wz * 9.0) * math.cos(wy * 8.0 + wx * 3.0))
+    cx, cy, cz = math.floor(wx * 6.0), math.floor(wy * 6.0), math.floor(wz * 6.0)
+    hx = hash3(cx + 2.2, cy, cz)
+    fx = wx * 6.0 - cx - 0.5
+    fy = wy * 6.0 - cy - 0.5
+    fz = wz * 6.0 - cz - 0.5
+    fleck = hx > 0.80 and (fx * fx + fy * fy + fz * fz) < 0.03
+    tint = (0.0, 0.0, 0.0)
+    glow = 0.0
+    if facet == 0:
+        tint = (0.08, 0.05, 0.12)
+        glow = 0.18 + 0.16 * detail
+    elif facet == 2:
+        tint = (0.10, 0.08, 0.14)
+        glow = 0.28 + 0.20 * detail
+    if crack > 0.93 and detail > 0.35:
+        tint = (tint[0] + 0.12, tint[1] + 0.10, tint[2] + 0.14)
+        glow += 0.16
+    grain = 0.94 + 0.08 * n3
+    return grain, tint, glow, fleck
+
+
+def fill_tri(color, depth, w, h, pa, pb, pc, wa, wb, wc, shade_fn) -> None:
+    minx = max(0, int(math.floor(min(pa[0], pb[0], pc[0]))))
+    maxx = min(w - 1, int(math.ceil(max(pa[0], pb[0], pc[0]))))
+    miny = max(0, int(math.floor(min(pa[1], pb[1], pc[1]))))
+    maxy = min(h - 1, int(math.ceil(max(pa[1], pb[1], pc[1]))))
+    area = edge(pa, pb, pc)
     if abs(area) < 1e-6:
         return
-    r, g, bl = rgb
     for y in range(miny, maxy + 1):
         for x in range(minx, maxx + 1):
             p = (x + 0.5, y + 0.5, 0.0)
-            w0 = edge(b, c, p) / area
-            w1 = edge(c, a, p) / area
-            w2 = edge(a, b, p) / area
+            w0 = edge(pb, pc, p) / area
+            w1 = edge(pc, pa, p) / area
+            w2 = edge(pa, pb, p) / area
             if w0 >= -0.002 and w1 >= -0.002 and w2 >= -0.002:
-                z = a[2] * w0 + b[2] * w1 + c[2] * w2
+                z = pa[2] * w0 + pb[2] * w1 + pc[2] * w2
                 i = y * w + x
                 if z < depth[i]:
                     depth[i] = z
+                    wx = wa[0] * w0 + wb[0] * w1 + wc[0] * w2
+                    wy = wa[1] * w0 + wb[1] * w1 + wc[1] * w2
+                    wz = wa[2] * w0 + wb[2] * w1 + wc[2] * w2
+                    rgb = shade_fn(wx, wy, wz, min(w0, w1, w2))
                     o = i * 4
-                    color[o] = r
-                    color[o + 1] = g
-                    color[o + 2] = bl
+                    color[o] = rgb[0]
+                    color[o + 1] = rgb[1]
+                    color[o + 2] = rgb[2]
                     color[o + 3] = 1.0
 
 
-def draw_line(
-    color: list[float],
-    w: int,
-    h: int,
-    a: tuple[float, float],
-    b: tuple[float, float],
-    rgb: tuple[float, float, float],
-    thickness: float,
-    alpha: float = 1.0,
-) -> None:
+def draw_line(color, w, h, a, b, rgb, thickness, alpha=1.0) -> None:
     x0, y0 = a
     x1, y1 = b
     dx = x1 - x0
@@ -164,11 +182,8 @@ def draw_line(
             qy = py - uy * t
             d2 = qx * qx + qy * qy
             if d2 <= r2:
-                cover = 1.0
-                # Soft edge of the stroke so outlines stay crisp after downsample.
                 edge_d = rad - math.sqrt(d2)
-                if edge_d < 0.85:
-                    cover = max(0.0, edge_d / 0.85)
+                cover = 1.0 if edge_d >= 0.85 else max(0.0, edge_d / 0.85)
                 src_a = alpha * cover
                 if src_a <= 0.0:
                     continue
@@ -178,9 +193,7 @@ def draw_line(
                 if out_a <= 0.0:
                     continue
                 for c in range(3):
-                    src = rgb[c]
-                    dst = color[o + c]
-                    color[o + c] = (src * src_a + dst * da * (1.0 - src_a)) / out_a
+                    color[o + c] = (rgb[c] * src_a + color[o + c] * da * (1.0 - src_a)) / out_a
                 color[o + 3] = out_a
 
 
@@ -197,26 +210,24 @@ def ssaa_factor(size: int) -> int:
 def render_size(size: int) -> Image.Image:
     ss = ssaa_factor(size)
     hi = size * ss
-    # Small frames need a fatter prism and thicker ink so the hex still reads.
     if size <= 16:
         radius, y0, y1, pad = 0.58, -0.46, 0.40, 0.08
-        outline_px, seam_px = 1.15, 0.70
+        seam_px = 0.55
     elif size <= 24:
         radius, y0, y1, pad = 0.56, -0.44, 0.40, 0.08
-        outline_px, seam_px = 1.05, 0.65
+        seam_px = 0.55
     elif size <= 32:
         radius, y0, y1, pad = 0.54, -0.42, 0.42, 0.09
-        outline_px, seam_px = 1.00, 0.60
+        seam_px = 0.55
     else:
         radius, y0, y1, pad = 0.52, -0.40, 0.42, 0.10
-        outline_px, seam_px = 1.05, 0.65
+        seam_px = 0.62
 
     corners = hex_corners(radius)
     top = [(x, y1, z) for x, z in corners]
     bot = [(x, y0, z) for x, z in corners]
     crown = (0.0, y1, 0.0)
 
-    # Fit the projected prism into the padded square.
     probes = top + bot
     raw = [project(p, 1.0, 0.0, 0.0) for p in probes]
     minx = min(p[0] for p in raw)
@@ -234,118 +245,87 @@ def render_size(size: int) -> Image.Image:
 
     color = [0.0] * (hi * hi * 4)
     depth = [1.0e9] * (hi * hi)
-
-    # Top cap: six triangles, lit as one face with a slight centre lift.
-    top_rgb = shade(TOP_LIT, (0.0, 1.0, 0.0), True)
-    pc = proj(crown)
     ptop = [proj(p) for p in top]
-    for i in range(6):
-        fill_tri(color, depth, hi, hi, pc, ptop[i], ptop[(i + 1) % 6], top_rgb)
-
-    # Side faces, back to front by projected centre depth.
     pbot = [proj(p) for p in bot]
-    faces = []
-    for i in range(6):
-        a, b = bot[i], bot[(i + 1) % 6]
-        n = side_normal(a, b)
-        # Camera looks toward -Z after the view transform; keep faces with n toward camera.
-        view_n = project((n[0], n[1], n[2]), 1.0, 0.0, 0.0)
-        # project() of a direction isn't a true normal transform, so use face centre z.
-        mid = (
-            (a[0] + b[0]) * 0.5,
-            (y0 + y1) * 0.5,
-            (a[2] + b[2]) * 0.5,
-        )
-        z = proj(mid)[2]
-        faces.append((z, i, n, view_n))
-    faces.sort(reverse=True)  # larger z is farther with this projector
+    pcrown = proj(crown)
 
     visible = []
-    for z, i, n, _view_n in faces:
-        # A face is visible when its outward normal points toward the camera.
-        # After yaw/pitch the camera looks along +z of the projector (smaller z is closer).
-        mid_top = proj(top[i])
-        mid_top2 = proj(top[(i + 1) % 6])
-        # Screen-space winding: visible sides face the camera if the quad is front-facing.
+    for i in range(6):
         pa, pb, pc2, pd = pbot[i], pbot[(i + 1) % 6], ptop[(i + 1) % 6], ptop[i]
         area = edge(pa, pd, pc2) + edge(pa, pc2, pb)
         if area >= 0.0:
             continue
-        visible.append((z, i, n, pa, pb, pc2, pd))
+        mid = proj(
+            (
+                (bot[i][0] + bot[(i + 1) % 6][0]) * 0.5,
+                (y0 + y1) * 0.5,
+                (bot[i][2] + bot[(i + 1) % 6][2]) * 0.5,
+            )
+        )
+        visible.append((mid[0], i, pa, pb, pc2, pd, abs(area)))
+    ranked = sorted(visible, key=lambda item: item[6], reverse=True)
+    main = ranked[:2]
+    main.sort(key=lambda item: item[0])
+    right_i = main[-1][1] if main else -1
 
-    # Distinct mid vs dark: rank visible sides by lighting.
-    lit = []
-    for item in visible:
-        n = item[2]
-        key = norm((0.42, 0.84, 0.28))
-        ndk = max(0.0, n[0] * key[0] + n[1] * key[1] + n[2] * key[2])
-        lit.append((ndk, item))
-    lit.sort(reverse=True)
-    for rank, (_ndk, item) in enumerate(lit):
-        _z, i, n, pa, pb, pc2, pd = item
-        albedo = SIDE_LOAM if rank == 0 else SIDE_DARK
-        rgb = shade(albedo, n, False)
-        # Force a clearer split between the two front faces.
-        if rank == 0:
-            rgb = (min(1.0, rgb[0] * 1.06), min(1.0, rgb[1] * 1.04), min(1.0, rgb[2] * 1.02))
-        else:
-            rgb = (rgb[0] * 0.88, rgb[1] * 0.86, rgb[2] * 0.84)
-        fill_tri(color, depth, hi, hi, pa, pd, pc2, rgb)
-        fill_tri(color, depth, hi, hi, pa, pc2, pb, rgb)
+    def make_shader(albedo: tuple[float, float, float], k: float):
+        def shade_fn(wx, wy, wz, rim):
+            grain, tint, glow, fleck = crystal_surface(wx, wy, wz, size)
+            rgb = mul(albedo, grain)
+            rgb = add(rgb, tint)
+            if fleck and size >= 24:
+                rgb = mix(rgb, FLECK, 0.45)
+            rgb = mul(rgb, k)
+            if glow:
+                rgb = add(rgb, mul(VEIN, glow * (0.55 + 0.45 * EMIT)))
+            if rim < 0.07:
+                rgb = mix(rgb, EDGE_HI, 0.28)
+            return lift_floor(rgb, 0.32)
 
-    # Seams between faces, then a darker silhouette.
-    seam_w = seam_px * ss
-    out_w = outline_px * ss
+        return shade_fn
+
+    top_shader = make_shader(TOP, 1.06)
     for i in range(6):
-        draw_line(color, hi, hi, (ptop[i][0], ptop[i][1]), (ptop[(i + 1) % 6][0], ptop[(i + 1) % 6][1]), EDGE_HI, seam_w * 0.55, 0.55)
-    for _z, i, _n, pa, pb, pc2, pd in visible:
-        draw_line(color, hi, hi, (pd[0], pd[1]), (pc2[0], pc2[1]), OUTLINE, seam_w, 0.90)
-        draw_line(color, hi, hi, (pa[0], pa[1]), (pd[0], pd[1]), OUTLINE, seam_w, 0.85)
-        draw_line(color, hi, hi, (pb[0], pb[1]), (pc2[0], pc2[1]), OUTLINE, seam_w, 0.85)
-        draw_line(color, hi, hi, (pa[0], pa[1]), (pb[0], pb[1]), OUTLINE, seam_w * 0.9, 0.80)
+        fill_tri(color, depth, hi, hi, pcrown, ptop[i], ptop[(i + 1) % 6], crown, top[i], top[(i + 1) % 6], top_shader)
 
-    # Silhouette: any opaque pixel next to empty gets a dark rim after downsample,
-    # but drawing the projected hull now keeps 16 px edges solid.
-    hull = silhouette_edges(ptop, pbot, visible)
-    for a, b in hull:
-        draw_line(color, hi, hi, a, b, OUTLINE, out_w, 1.0)
+    side_base = mix(SIDE, TOP, 0.28)
+    for _sx, i, pa, pb, pc2, pd, _area in visible:
+        k = 0.68 if i == right_i else 0.92
+        shader = make_shader(side_base, k)
+        fill_tri(color, depth, hi, hi, pa, pd, pc2, bot[i], top[i], top[(i + 1) % 6], shader)
+        fill_tri(color, depth, hi, hi, pa, pc2, pb, bot[i], top[(i + 1) % 6], bot[(i + 1) % 6], shader)
+
+    seam_w = seam_px * ss
+    for i in range(6):
+        draw_line(
+            color,
+            hi,
+            hi,
+            (ptop[i][0], ptop[i][1]),
+            (ptop[(i + 1) % 6][0], ptop[(i + 1) % 6][1]),
+            EDGE_HI,
+            seam_w * 0.50,
+            0.50,
+        )
+    for _sx, i, pa, pb, pc2, pd, _area in visible:
+        draw_line(color, hi, hi, (pd[0], pd[1]), (pc2[0], pc2[1]), OUTLINE, seam_w, 0.70)
+        draw_line(color, hi, hi, (pa[0], pa[1]), (pd[0], pd[1]), OUTLINE, seam_w, 0.65)
+        draw_line(color, hi, hi, (pb[0], pb[1]), (pc2[0], pc2[1]), OUTLINE, seam_w, 0.65)
 
     lo = downsample(color, hi, size)
-    if size <= 32:
-        bolden_small(lo, size)
+    stamp_outline(lo, size)
     img = Image.new("RGBA", (size, size))
     px = img.load()
     for y in range(size):
         for x in range(size):
             o = (y * size + x) * 4
             px[x, y] = (
-                int(max(0, min(255, round(lo[o] * 255)))),
-                int(max(0, min(255, round(lo[o + 1] * 255)))),
-                int(max(0, min(255, round(lo[o + 2] * 255)))),
-                int(max(0, min(255, round(lo[o + 3] * 255)))),
+                int(clamp(round(lo[o] * 255), 0, 255)),
+                int(clamp(round(lo[o + 1] * 255), 0, 255)),
+                int(clamp(round(lo[o + 2] * 255), 0, 255)),
+                int(clamp(round(lo[o + 3] * 255), 0, 255)),
             )
     return img
-
-
-def silhouette_edges(
-    ptop: list[tuple[float, float, float]],
-    pbot: list[tuple[float, float, float]],
-    visible: list,
-) -> list[tuple[tuple[float, float], tuple[float, float]]]:
-    vis_idx = {item[1] for item in visible}
-    edges: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    # Top outline is always on the silhouette.
-    for i in range(6):
-        a = (ptop[i][0], ptop[i][1])
-        b = (ptop[(i + 1) % 6][0], ptop[(i + 1) % 6][1])
-        edges.append((a, b))
-    for i in vis_idx:
-        a = (pbot[i][0], pbot[i][1])
-        b = (pbot[(i + 1) % 6][0], pbot[(i + 1) % 6][1])
-        edges.append((a, b))
-        edges.append(((ptop[i][0], ptop[i][1]), (pbot[i][0], pbot[i][1])))
-        edges.append(((ptop[(i + 1) % 6][0], ptop[(i + 1) % 6][1]), (pbot[(i + 1) % 6][0], pbot[(i + 1) % 6][1])))
-    return edges
 
 
 def downsample(src: list[float], hi: int, size: int) -> list[float]:
@@ -364,52 +344,53 @@ def downsample(src: list[float], hi: int, size: int) -> list[float]:
                     acc[2] += src[o + 2] * a
                     acc[3] += a
             d = (y * size + x) * 4
-            a = acc[3] / n
             if acc[3] > 1e-6:
                 dst[d] = acc[0] / acc[3]
                 dst[d + 1] = acc[1] / acc[3]
                 dst[d + 2] = acc[2] / acc[3]
-            dst[d + 3] = a
+            dst[d + 3] = acc[3] / n
     return dst
 
 
-def bolden_small(px: list[float], size: int) -> None:
-    """Keep the hex crisp at 16–32 px without painting the transparent margin."""
+def stamp_outline(px: list[float], size: int) -> None:
+    """Snap a solid dark-violet silhouette. Small sizes get a crisp 1 px rim."""
     src = px[:]
+    thresh = 0.38 if size <= 32 else 0.28
+    mask = [src[(y * size + x) * 4 + 3] >= thresh for y in range(size) for x in range(size)]
+
+    def occupied(x: int, y: int) -> bool:
+        return 0 <= x < size and 0 <= y < size and mask[y * size + x]
+
+    outline_w = 1 if size <= 64 else 2
     for y in range(size):
         for x in range(size):
             i = (y * size + x) * 4
-            a = src[i + 3]
-            if a < 0.12:
+            if not occupied(x, y):
                 px[i] = px[i + 1] = px[i + 2] = px[i + 3] = 0.0
                 continue
-            # Snap fringe coverage so the silhouette stays solid on the taskbar.
-            if a >= 0.40:
-                px[i + 3] = min(1.0, a + 0.22)
-            # Darken rim pixels that already belong to the prism.
             rim = False
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
+            for dy in range(-outline_w, outline_w + 1):
+                for dx in range(-outline_w, outline_w + 1):
                     if dx == 0 and dy == 0:
                         continue
-                    sx, sy = x + dx, y + dy
-                    if not (0 <= sx < size and 0 <= sy < size) or src[(sy * size + sx) * 4 + 3] < 0.12:
+                    if max(abs(dx), abs(dy)) > outline_w:
+                        continue
+                    if not occupied(x + dx, y + dy):
                         rim = True
-            if rim and a >= 0.40:
-                px[i] = px[i] * 0.45 + OUTLINE[0] * 0.55
-                px[i + 1] = px[i + 1] * 0.45 + OUTLINE[1] * 0.55
-                px[i + 2] = px[i + 2] * 0.45 + OUTLINE[2] * 0.55
+            if rim:
+                px[i] = OUTLINE[0]
+                px[i + 1] = OUTLINE[1]
+                px[i + 2] = OUTLINE[2]
+                px[i + 3] = 1.0
+            else:
                 px[i + 3] = 1.0
 
 
-def write_png(path: Path, img: Image.Image) -> bytes:
+def write_png(path: Path, img: Image.Image) -> None:
     img.save(path, format="PNG", optimize=True)
-    return path.read_bytes()
 
 
 def png_bytes(img: Image.Image) -> bytes:
-    from io import BytesIO
-
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
@@ -434,12 +415,12 @@ def bmp_icon_dib(img: Image.Image) -> bytes:
         mask += row
     header = struct.pack(
         "<IIIHHIIIIII",
-        40,  # biSize
+        40,
         w,
-        h * 2,  # XOR + AND
-        1,  # planes
-        32,  # bit count
-        0,  # BI_RGB
+        h * 2,
+        1,
+        32,
+        0,
         len(xor),
         0,
         0,
