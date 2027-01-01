@@ -1504,4 +1504,146 @@ mod tests {
         assert!(tops_a.iter().all(|(p, _, ao, _, mat)| *ao == 0 && mat & 0xff == id::WATER as u16 && (p[1] - (6.0 * 0.85 + 0.82 * 0.85)).abs() < 0.01));
         assert!(tops_b.iter().all(|(p, _, ao, _, mat)| *ao == 0 && mat & 0xff == id::WATER as u16 && (p[1] - (6.0 * 0.85 + 0.82 * 0.85)).abs() < 0.01));
     }
+
+    fn caps_of(mesh: &crate::PackedMesh) -> Vec<&[crate::PackVert]> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < mesh.verts.len() {
+            if mesh.verts[i].normal_idx >= 6 {
+                assert!(i + 6 <= mesh.verts.len(), "truncated cap");
+                out.push(&mesh.verts[i..i + 6]);
+                i += 6;
+            } else {
+                i += 4;
+            }
+        }
+        out
+    }
+
+    fn assert_cap_corners_match_geometry(caps: &[&[crate::PackVert]], lq: i32, lr: i32, label: &str) {
+        let corners = hex::corners();
+        let (cx, cz) = center(lq as i64, lr as i64);
+        assert!(!caps.is_empty(), "{label} emitted no caps");
+        for cap in caps {
+            let up = cap[0].normal_idx == 6;
+            let order = if up { [0u8, 5, 4, 3, 2, 1] } else { [0, 1, 2, 3, 4, 5] };
+            let got: Vec<u8> = cap.iter().map(|v| v.uv_corner).collect();
+            assert_eq!(got, order, "{label} winding {got:?}");
+            let mut seen = [false; 6];
+            for v in cap.iter() {
+                assert!(v.uv_corner < 6, "{label} cap corner {}", v.uv_corner);
+                seen[v.uv_corner as usize] = true;
+                let w = world_of(0, 0, v);
+                let dx = (w[0] as f64) - cx;
+                let dz = (w[2] as f64) - cz;
+                let radius = (dx * dx + dz * dz).sqrt();
+                let mut best = 0usize;
+                let mut best_d = f64::MAX;
+                for (k, (ox, oz)) in corners.iter().enumerate() {
+                    let d = (dx - ox * radius).hypot(dz - oz * radius);
+                    if d < best_d {
+                        best_d = d;
+                        best = k;
+                    }
+                }
+                assert_eq!(best, v.uv_corner as usize, "{label} corner {} sat at geometric {best} (d {best_d})", v.uv_corner);
+                let uv = crate::hex_cap_uv(v.uv_corner);
+                let expect = crate::hex_cap_uv(best as u8);
+                assert_eq!(uv, expect, "{label} UV follows the geometric corner");
+            }
+            assert!(seen.iter().all(|s| *s), "{label} cap missed a corner index");
+        }
+    }
+
+    /// Old packed shader path: cube-round the quantized vertex. Cap corners sit
+    /// on a three-hex join, so this often picks a neighbour.
+    fn rounded_hex_uv(wx: f32, wz: f32) -> [f32; 2] {
+        let rf = wz / 1.5;
+        let qf = wx * 0.57735026919 - rf * 0.5;
+        let xf = qf;
+        let zf = rf;
+        let yf = -qf - rf;
+        let mut cr = [xf.round(), yf.round(), zf.round()];
+        let ad = [(cr[0] - xf).abs(), (cr[1] - yf).abs(), (cr[2] - zf).abs()];
+        if ad[0] > ad[1] && ad[0] > ad[2] {
+            cr[0] = -cr[1] - cr[2];
+        } else if ad[1] > ad[2] {
+            cr[1] = -cr[0] - cr[2];
+        } else {
+            cr[2] = -cr[0] - cr[1];
+        }
+        let origin = [1.73205080757 * (cr[0] + cr[2] * 0.5), 1.5 * cr[2]];
+        let loc = [wx - origin[0], wz - origin[1]];
+        [loc[0] / 1.73205080757 + 0.5, loc[1] * 0.5 + 0.5]
+    }
+
+    #[test]
+    fn cap_corner_index_matches_geometry_after_winding() {
+        let cases: &[(&str, u8, bool)] = &[
+            ("near stone", id::STONE, false),
+            ("lod stone", id::STONE, true),
+            ("slab", id::PLANKS_SLAB, false),
+            ("glass", id::GLASS, false),
+            ("crystal", id::CRYSTAL, false),
+            ("lumen shard", id::LUMEN_SHARD, false),
+        ];
+        for &(label, bid, lod) in cases {
+            let data = build(&snap(&[((5, 1, 5), bid)]), lod);
+            let mesh = if bid == id::GLASS { &data.packed_translucent } else { &data.packed_opaque };
+            assert_cap_corners_match_geometry(&caps_of(mesh), 5, 5, label);
+        }
+    }
+
+    #[test]
+    fn water_caps_keep_corner_indices_and_winding() {
+        let data = build(&snap(&[((4, 2, 4), id::WATER)]), false);
+        let caps = caps_of(&data.packed_translucent);
+        assert_cap_corners_match_geometry(&caps, 4, 4, "water");
+        assert!(caps.iter().any(|c| c[0].normal_idx == 6), "water top");
+        // Water packing is unchanged: each cap vertex still stores its own 0..5 index.
+        for cap in &caps {
+            let mut idx: Vec<u8> = cap.iter().map(|v| v.uv_corner).collect();
+            idx.sort_unstable();
+            assert_eq!(idx, vec![0, 1, 2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn cap_uv_does_not_depend_on_neighbouring_cell_rounding() {
+        let data = build(&snap(&[((5, 1, 5), id::STONE), ((6, 1, 5), id::HONEY_PATTERNED_TILE)]), false);
+        let mut rounded_misses = 0;
+        let mut caps = 0;
+        for cap in caps_of(&data.packed_opaque) {
+            caps += 1;
+            for v in cap {
+                let table = crate::hex_cap_uv(v.uv_corner);
+                let again = crate::hex_cap_uv(v.uv_corner);
+                assert_eq!(table, again, "cap UV is a pure function of the corner index");
+                let w = world_of(0, 0, v);
+                let rounded = rounded_hex_uv(w[0], w[2]);
+                if (rounded[0] - table[0]).abs() > 0.02 || (rounded[1] - table[1]).abs() > 0.02 {
+                    rounded_misses += 1;
+                }
+            }
+        }
+        assert!(caps >= 2, "expected caps on both blocks");
+        assert!(rounded_misses > 0, "the old vertex cube-round should still miss some packed corners");
+        // Decorative prisms emit 0..5, so the table maps them across the full tile.
+        let crystal = build(&snap(&[((5, 1, 5), id::CRYSTAL)]), false);
+        let mut us = Vec::new();
+        let mut vs = Vec::new();
+        for cap in caps_of(&crystal.packed_opaque) {
+            for v in cap {
+                let uv = crate::hex_cap_uv(v.uv_corner);
+                us.push(uv[0]);
+                vs.push(uv[1]);
+            }
+        }
+        let umin = us.iter().copied().fold(f32::MAX, f32::min);
+        let umax = us.iter().copied().fold(f32::MIN, f32::max);
+        let vmin = vs.iter().copied().fold(f32::MAX, f32::min);
+        let vmax = vs.iter().copied().fold(f32::MIN, f32::max);
+        assert!(umin < 0.01 && umax > 0.99, "crystal cap U {umin}..{umax}");
+        assert!(vmin < 0.01 && vmax > 0.99, "crystal cap V {vmin}..{vmax}");
+    }
 }
