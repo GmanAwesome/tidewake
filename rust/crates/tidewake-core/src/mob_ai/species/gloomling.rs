@@ -7,11 +7,14 @@ use super::super::*;
 
 pub(crate) fn gloomling<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, sense: &MobSense) -> Drive {
     let p = mob.species.params();
-    if sense.dusk < 0.25 || sense.peaceful {
+    if !mob.practice && (sense.dusk < 0.25 || sense.peaceful) {
         mob.fade -= dt * 0.6;
         if mob.fade <= 0.0 {
             mob.alive = false;
         }
+    }
+    if mob.practice {
+        mob.fade = 1.0;
     }
     let dist = player_dist(mob, sense);
     if near_light(world, mob) {
@@ -55,7 +58,10 @@ pub(crate) fn gloomling<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W, se
         roll_on_enter(mob, 27);
         tether_yaw(mob);
     }
-    let speed = if mob.ai_roll < 0.5 { p.cruise_speed * 0.4 } else { 0.0 };
+    let mut speed = if mob.ai_roll < 0.5 { p.cruise_speed * 0.4 } else { 0.0 };
+    if mob.practice {
+        speed *= 0.35;
+    }
     Drive::ground(mob.desired_yaw, speed)
 }
 

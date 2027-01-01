@@ -148,6 +148,11 @@ pub(crate) struct Game {
     pub(crate) screen: Screen,
     pub(crate) player: Player,
     pub(crate) tutorial: bool,
+    /// Per-slot respawn wait for the lesson cast, seconds.
+    pub(crate) cast_cool: Vec<f32>,
+    pub(crate) cast_live: Vec<bool>,
+    pub(crate) cast_dead: Vec<bool>,
+    lesson_xz: (f64, f64),
     pub(crate) fonts: Fonts,
     pub(crate) mouse: [f32; 2],
     pub(crate) clicked: bool,
@@ -338,6 +343,10 @@ impl Game {
             screen: Screen::Title,
             player: Player::at_feet(0.0, 40.0, 0.0),
             tutorial: false,
+            cast_cool: Vec::new(),
+            cast_live: Vec::new(),
+            cast_dead: Vec::new(),
+            lesson_xz: (0.0, 0.0),
             fonts: Fonts::load(),
             mouse: [0.0, 0.0],
             clicked: false,
@@ -483,6 +492,9 @@ impl Game {
         if let Some(t) = std::env::var("TIDEWAKE_TIME").ok().and_then(|s| s.parse().ok()) {
             game.time = t;
         }
+        if std::env::var("TIDEWAKE_HUD").ok().as_deref() == Some("0") {
+            game.hide_hud = true;
+        }
         game.apply_prefs();
         game
     }
@@ -543,6 +555,13 @@ impl Game {
         self.save.spawn_x = self.spawn.0;
         self.save.spawn_y = self.spawn.1;
         self.save.spawn_z = self.spawn.2;
+        self.cast_cool = vec![0.0; lesson::cast().len() + 1];
+        self.cast_live = vec![false; lesson::cast().len() + 1];
+        self.cast_dead = vec![false; lesson::cast().len() + 1];
+        self.lesson_xz = (self.player.x, self.player.z);
+        if tutorial {
+            self.fill_tutorial_chests();
+        }
         self.sync_cam();
     }
 
@@ -807,6 +826,9 @@ impl Game {
             self.tick_void_rescue();
             }
             self.save.stats.play += dt;
+            if self.tutorial {
+                self.tick_lesson(dt);
+            }
             let walk_spd = self.player.vx.hypot(self.player.vz);
             if self.player.on_ground && walk_spd > 0.5 && !self.player.drifting {
                 self.walk_phase += walk_spd as f32 * dt;
@@ -857,6 +879,7 @@ impl Game {
                     self.mobs.push(Mob::guide(name, line, gx, gy, gz));
                 }
                 self.replenish_tutorial();
+                self.spawn_practice_gloom();
             }
             self.motes.clear();
             if self.prefs.motes {
@@ -1616,12 +1639,16 @@ impl Game {
         let dmg = if self.dev { 999.0 } else { tidewake_core::combat::held_damage(held) };
         let (px, pz) = (self.player.x, self.player.z);
         let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) else { return };
+        let practice = mob.practice;
         if !tidewake_core::combat::strike(mob, dmg, px, pz) {
             return;
         }
         self.attack_cd = tidewake_core::combat::ATTACK_COOLDOWN;
         self.swing = 1.0;
         self.cue(Cue::Mine(tidewake_core::materials::id::TURF));
+        if practice {
+            self.save.lesson.mark(12);
+        }
     }
 
     pub(crate) fn harvest_mob_drops(&mut self) {
@@ -1705,6 +1732,12 @@ impl Game {
         }
         self.save.stats.placed += 1;
         self.cue(Cue::Place);
+        if self.tutorial {
+            self.save.lesson.mark(6);
+            if mat == tidewake_core::materials::id::GLOWSTICK {
+                self.save.lesson.mark(12);
+            }
+        }
         if mat == tidewake_core::materials::id::DOOR {
             self.save.stats.doors += 1;
         }
@@ -1797,6 +1830,9 @@ impl Game {
         let Some(crop) = farm::plant_of(seed) else { return false };
         self.set_cell(q, r, y + 1, crop, 0);
         self.crops.push((q, r, y + 1, 0.0));
+        if self.tutorial && farm::hydrated(self, q, r, y) {
+            self.save.lesson.mark(11);
+        }
         let sel = self.save.selected;
         let slot = &mut self.save.hotbar[sel];
         slot.count -= 1;
@@ -1862,7 +1898,9 @@ impl Game {
     }
 
     pub(crate) fn try_eat(&mut self) -> bool {
+        let id = self.save.hotbar.get(self.save.selected).map(|s| if s.count > 0 { s.id } else { 0 }).unwrap_or(0);
         if self.save.eat() {
+            self.note_eat(id);
             self.cue(Cue::Eat);
             true
         } else {
@@ -1899,6 +1937,9 @@ impl Game {
             let (id, n) = fish::roll_catch(realm, dusk, cast.t.fract());
             self.save.give(id, n);
             self.save.stats.fished += 1;
+            if self.tutorial {
+                self.save.lesson.mark(10);
+            }
         }
         self.cast = None;
         self.bite_cue = false;
@@ -1944,6 +1985,9 @@ impl Game {
                 let omt = self.meta(q, r, other_y);
                 self.set_cell(q, r, other_y, id::DOOR, (omt & !8) | (opened & 8) | (omt & 16));
             }
+            if self.tutorial && opened & 8 != 0 {
+                self.save.lesson.mark(7);
+            }
             return true;
         }
         if mat == id::BEDROLL {
@@ -1988,6 +2032,7 @@ impl Game {
             if self.save.count_item(263) >= 1 {
                 self.save.remove_item(263, 1);
                 self.save.stats.waystones += 1;
+                self.save.lesson.mark(13);
                 self.toast("The waystone remembers you", "Attune a second waystone and travel between them for free.", 4.0);
                 self.cue(Cue::Chime);
             } else {
@@ -2022,6 +2067,7 @@ impl Game {
             }
             Some(Panel::Chest(i)) => {
                 let left = self.save.chests[i].deposit(slot.id, slot.count);
+                self.note_store();
                 if left == 0 {
                     self.save.hotbar[sel] = tidewake_core::save::Slot { id: 0, count: 0, uses: 0 };
                 } else {
@@ -2034,6 +2080,214 @@ impl Game {
 
     pub(crate) fn run_command(&mut self) {
         self.run_whisper();
+    }
+
+    fn fill_tutorial_chests(&mut self) {
+        for (q, r, y, items) in lesson::chest_loot() {
+            if self.save.chests.iter().any(|c| c.q == q && c.r == r && c.y == y) {
+                continue;
+            }
+            let mut chest = Chest::at(q, r, y);
+            for (id, n) in items {
+                let _ = chest.deposit(id, n);
+            }
+            self.save.chests.push(chest);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_practice_gloom_for_test(&mut self) {
+        let (q, r) = lesson::practice_gloom();
+        let (x, z) = center(q, r);
+        let y = (lesson::SURFACE as f64 + 1.0) * LAYER;
+        let mut mob = Mob::new("gloomling", x, y, z, 0.0);
+        mob.practice = true;
+        mob.tether = Some(4.0);
+        mob.home = (x, y, z);
+        self.mobs.push(mob);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wayfinder_for_test(&self) -> Vec<tidewake_ui::Bearing> {
+        self.wayfinder()
+    }
+
+    fn spawn_practice_gloom(&mut self) {
+        if self.mobs.iter().any(|m| m.practice && m.alive) {
+            return;
+        }
+        let slot = lesson::cast().len();
+        if self.cast_cool.get(slot).copied().unwrap_or(0.0) > 0.0 {
+            return;
+        }
+        let (q, r) = lesson::practice_gloom();
+        let (x, z) = center(q, r);
+        if self.cast_dead.get(slot).copied().unwrap_or(false) && self.lesson_in_view(x, z) {
+            return;
+        }
+        let y = (lesson::SURFACE as f64 + 1.0) * LAYER;
+        let mut mob = Mob::new("gloomling", x, y, z, 0.0);
+        mob.practice = true;
+        mob.tether = Some(4.0);
+        mob.home = (x, y, z);
+        mob.speed *= 0.45;
+        self.mobs.push(mob);
+    }
+
+    pub(crate) fn lesson_in_view(&self, x: f64, z: f64) -> bool {
+        let dx = x - self.player.x;
+        let dz = z - self.player.z;
+        let dist = dx.hypot(dz);
+        if dist > 48.0 || dist < 0.4 {
+            return dist < 0.4;
+        }
+        let (fx, _, fz) = look(self.player.yaw, 0.0);
+        let dot = (dx as f32 * fx + dz as f32 * fz) / dist as f32;
+        dot > 0.25
+    }
+
+    pub(crate) fn lesson_prompt(&self) -> String {
+        let step = self.save.lesson.step;
+        let spots = lesson::guides();
+        if let Some((name, line, _, _)) = spots.get(step as usize) {
+            format!("{name}: {line}")
+        } else {
+            "Aster: The sky is yours. Leave the lesson to dream a new sky.".into()
+        }
+    }
+
+    pub(crate) fn note_pickup(&mut self, id: u16, n: u16) {
+        if !self.tutorial {
+            return;
+        }
+        if id == lesson::HEARTWOOD_ITEM {
+            self.save.lesson.heartwood = self.save.lesson.heartwood.saturating_add(n);
+        }
+        if id == lesson::RAW_HOPMEAT {
+            self.save.lesson.mark(9);
+        }
+    }
+
+    pub(crate) fn note_craft(&mut self, id: u16) {
+        if !self.tutorial {
+            return;
+        }
+        if id == lesson::TINKER_BENCH_ITEM {
+            self.save.lesson.mark(2);
+        }
+        if id == lesson::STONE_PICK && self.craft_n >= 3 {
+            self.save.lesson.mark(3);
+        }
+    }
+
+    pub(crate) fn note_eat(&mut self, id: u16) {
+        if self.tutorial && id == lesson::ROAST_HOPMEAT {
+            self.save.lesson.mark(16);
+        }
+    }
+
+    pub(crate) fn note_store(&mut self) {
+        if self.tutorial {
+            self.save.lesson.mark(5);
+        }
+    }
+
+    pub(crate) fn note_smelt_taken(&mut self) {
+        if self.tutorial {
+            self.save.lesson.mark(4);
+        }
+    }
+
+    pub(crate) fn tick_lesson(&mut self, dt: f32) {
+        let dx = self.player.x - self.lesson_xz.0;
+        let dz = self.player.z - self.lesson_xz.1;
+        self.save.lesson.walk_m += dx.hypot(dz) as f32;
+        self.lesson_xz = (self.player.x, self.player.z);
+        for cool in &mut self.cast_cool {
+            *cool = (*cool - dt).max(0.0);
+        }
+        // Creature lesson: crouch within 3 m of an islekit, or a follower woolhop for 5 s.
+        if self.save.lesson.step == 7 {
+            let crouch = self.player.crouching;
+            let near_kit = self.mobs.iter().any(|m| {
+                m.alive && m.kind == "islekit" && (m.x - self.player.x).hypot(m.z - self.player.z) < 3.0
+            });
+            if crouch && near_kit {
+                self.save.lesson.mark(8);
+            }
+            let followed = self.mobs.iter().any(|m| {
+                m.alive && m.kind == "woolhop" && m.persona.follows_player
+                    && (m.x - self.player.x).hypot(m.z - self.player.z) < 6.0
+            });
+            if followed {
+                self.save.lesson.follow_s += dt;
+                if self.save.lesson.follow_s >= 5.0 {
+                    self.save.lesson.mark(8);
+                }
+            }
+        }
+        if self.save.lesson.step == 13 {
+            let near = |cell: (i64, i64)| {
+                let (x, z) = center(cell.0, cell.1);
+                (self.player.x - x).hypot(self.player.z - z) < 4.0
+            };
+            if near(lesson::waystone()) || near(lesson::tidewell()) {
+                self.save.lesson.mark(13);
+            }
+        }
+        if self.save.lesson.step >= 14 {
+            let (cq, cr) = lesson::clocktower();
+            let (x, z) = center(cq, cr);
+            if (self.player.x - x).hypot(self.player.z - z) < 8.0 {
+                self.save.lesson.mark(14);
+            }
+        }
+        let slot = lesson::cast().len();
+        let live = self.mobs.iter().any(|m| m.practice && m.alive);
+        if self.cast_live.get(slot).copied().unwrap_or(false) && !live {
+            if let Some(cool) = self.cast_cool.get_mut(slot) {
+                *cool = 50.0;
+            }
+            if let Some(dead) = self.cast_dead.get_mut(slot) {
+                *dead = true;
+            }
+        }
+        if let Some(flag) = self.cast_live.get_mut(slot) {
+            *flag = live;
+        }
+        self.advance_lesson();
+        self.spawn_practice_gloom();
+    }
+
+    fn lesson_ready(&self, step: u8) -> bool {
+        let p = &self.save.lesson;
+        match step {
+            0 => p.walk_m >= 15.0,
+            1 => p.heartwood >= 4,
+            2 => p.done(2),
+            3 => p.done(3),
+            4 => p.done(4),
+            5 => p.done(5),
+            6 => p.done(6) && p.done(7),
+            7 => p.done(8),
+            8 => p.done(9),
+            9 => p.done(16),
+            10 => p.done(10),
+            11 => p.done(11),
+            12 => p.done(12),
+            13 => p.done(13),
+            14 => p.done(14),
+            _ => false,
+        }
+    }
+
+    fn advance_lesson(&mut self) {
+        while (self.save.lesson.step as usize) < 15 && self.lesson_ready(self.save.lesson.step) {
+            let step = self.save.lesson.step;
+            self.save.lesson.step = step.saturating_add(1);
+            let line = lesson::next_toast(step);
+            self.toast(line, "", 3.4);
+        }
     }
 
     pub(crate) fn nearest_guide(&self) -> Option<String> {
@@ -2114,7 +2368,15 @@ impl Game {
     }
 
     fn wayfinder(&self) -> Vec<Bearing> {
-        if self.tutorial || !matches!(self.screen, Screen::Play | Screen::Pause) {
+        if self.tutorial && matches!(self.screen, Screen::Play | Screen::Pause) {
+            let step = self.save.lesson.step as usize;
+            if let Some((_, _, q, r)) = lesson::guides().get(step) {
+                let (x, z) = center(*q, *r);
+                return vec![self.bearing_of(x, z, 2)];
+            }
+            return Vec::new();
+        }
+        if !matches!(self.screen, Screen::Play | Screen::Pause) {
             return Vec::new();
         }
         use tidewake_core::materials::id;
@@ -2224,7 +2486,11 @@ impl Game {
             },
             glimmer: self.save.count_item(263) as i32,
             panel: self.panel_line(),
-            talk: self.nearest_guide(),
+            talk: if self.tutorial && self.screen == Screen::Play {
+                Some(self.lesson_prompt())
+            } else {
+                self.nearest_guide()
+            },
             biting,
             command: self.command.clone(),
             journal_tab: self.journal_tab,
