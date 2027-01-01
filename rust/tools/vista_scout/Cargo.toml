@@ -1,0 +1,14 @@
+[package]
+name = "vista_scout"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+tidewake-core = { path = "../../crates/tidewake-core" }
+
+[[bin]]
+name = "vista_scout"
+path = "src/main.rs"

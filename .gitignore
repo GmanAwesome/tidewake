@@ -10,3 +10,4 @@ screenshots-final/
 *.log
 music-cache/
 rust/target/
+rust/tools/vista_scout/target/
