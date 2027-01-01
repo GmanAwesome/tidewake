@@ -568,9 +568,7 @@ fn draw(ui: &mut Writer, model: &UiModel, input: &UiInput) {
             ui.text(0, "Dream a New Sky", panel.x + 28.0, panel.y + 42.0, 32.0, ink, false);
             let reset = Button { x: panel.x + panel.w - 148.0, y: panel.y + 18.0, w: 120.0, h: 32.0 };
             pill(ui, reset, "Reset", false, input);
-            let name_b = Button { x: panel.x + 28.0, y: panel.y + 96.0, w: panel.w * 0.28, h: 36.0 };
-            let seed_b = Button { x: panel.x + panel.w * 0.34, y: name_b.y, w: panel.w * 0.22, h: 36.0 };
-            let roll = Button { x: seed_b.x + seed_b.w + 8.0, y: name_b.y, w: 72.0, h: 36.0 };
+            let (name_b, seed_b, roll) = newsky_name_seed_roll(panel);
             ui.text(1, "Name", name_b.x, name_b.y - 6.0, 12.0, muted, false);
             text_field(ui, name_b, &model.sky_title, "My Sky", model.focus_name, model.time);
             ui.text(1, "Seed (or empty for a surprise)", seed_b.x, seed_b.y - 6.0, 12.0, muted, false);
@@ -870,9 +868,7 @@ fn hit(model: &UiModel, mx: f32, my: f32, fw: f32, fh: f32) -> Vec<UiAction> {
         }
         Screen::NewSky => {
             let (panel, dream, back) = newsky_chrome(fw, fh);
-            let name_b = Button { x: panel.x + 28.0, y: panel.y + 96.0, w: panel.w * 0.28, h: 36.0 };
-            let seed_b = Button { x: panel.x + panel.w * 0.34, y: name_b.y, w: panel.w * 0.22, h: 36.0 };
-            let roll = Button { x: seed_b.x + seed_b.w + 8.0, y: name_b.y, w: 72.0, h: 36.0 };
+            let (name_b, seed_b, roll) = newsky_name_seed_roll(panel);
             let reset = Button { x: panel.x + panel.w - 148.0, y: panel.y + 18.0, w: 120.0, h: 32.0 };
             let mode_x = roll.x + roll.w + 16.0;
             if name_b.hit(mx, my) {
@@ -980,13 +976,31 @@ fn text_field(ui: &mut Writer, b: Button, value: &str, placeholder: &str, focuse
         ui.round_rect(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 10.0, [0.98, 0.62, 0.52, 1.0]);
         ui.round_rect(b.x, b.y, b.w, b.h, 8.0, [1.0, 1.0, 1.0, 1.0]);
     }
-    let shown = if value.is_empty() { placeholder } else { value };
+    let shown_full = if value.is_empty() { placeholder } else { value };
     let col = if value.is_empty() { [0.62, 0.60, 0.70, 1.0] } else { [0.24, 0.22, 0.34, 1.0] };
+    let max_w = (b.w - 20.0).max(8.0);
+    let shown = fit_field_text(ui, shown_full, max_w);
     ui.text(1, shown, b.x + 10.0, b.y + 24.0, 15.0, col, false);
     if focused && !value.is_empty() && (time * 2.0) as i32 % 2 == 0 {
-        let tw = ui.fonts.width(1, value, 15.0);
+        let tw = ui.fonts.width(1, shown, 15.0);
         ui.rect(b.x + 12.0 + tw, b.y + 8.0, 2.0, b.h - 16.0, [0.98, 0.62, 0.52, 1.0]);
     }
+}
+
+/// Keep the tail of a long field value visible so rolled seeds and typed names stay readable.
+fn fit_field_text<'a>(ui: &mut Writer, text: &'a str, max_w: f32) -> &'a str {
+    if ui.fonts.width(1, text, 15.0) <= max_w {
+        return text;
+    }
+    let mut start = 0;
+    while start < text.len() {
+        let rest = &text[start..];
+        if ui.fonts.width(1, rest, 15.0) <= max_w {
+            return rest;
+        }
+        start += text[start..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    ""
 }
 
 fn draw_sky_modal(ui: &mut Writer, model: &UiModel, input: &UiInput, fw: f32, fh: f32, ink: [f32; 4], muted: [f32; 4], _white: [f32; 4]) {
@@ -1094,6 +1108,14 @@ fn newsky_chrome(fw: f32, fh: f32) -> (Button, Button, Button) {
     let dream = Button { x: px + 28.0, y: from_bottom(fh, py + 26.0, 42.0), w: bw, h: 42.0 };
     let back = Button { x: px + 28.0 + bw + 12.0, y: dream.y, w: bw, h: 42.0 };
     (Button { x: px, y: from_bottom(fh, py, ph), w: pw, h: ph }, dream, back)
+}
+
+/// Name, seed, and Roll sit on one row. The seed field is wide enough for `word-word-NNNN`.
+fn newsky_name_seed_roll(panel: Button) -> (Button, Button, Button) {
+    let name_b = Button { x: panel.x + 28.0, y: panel.y + 96.0, w: panel.w * 0.24, h: 36.0 };
+    let seed_b = Button { x: name_b.x + name_b.w + 12.0, y: name_b.y, w: panel.w * 0.30, h: 36.0 };
+    let roll = Button { x: seed_b.x + seed_b.w + 8.0, y: name_b.y, w: 72.0, h: 36.0 };
+    (name_b, seed_b, roll)
 }
 
 fn settings_chrome(fw: f32, fh: f32) -> (Button, Button) {

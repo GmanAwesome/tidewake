@@ -1,6 +1,7 @@
 //! The sky, the player, and one simulation step. The window loop lives in main.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
@@ -2989,11 +2990,61 @@ fn random_seed() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(7)
 }
 
+/// Evocative adjectives and colors for rolled sky seeds. Exactly 100 unique words.
+const DREAM_A: &[&str] = &[
+    "amber", "velvet", "hollow", "silver", "lumen", "misty", "honey", "tidal", "rose", "mossy",
+    "hairy", "cedar", "lavender", "verdigris", "glimmer", "golden", "azure", "frost", "quiet", "starlit",
+    "dusky", "gentle", "wandering", "feather", "drowsy", "pearly", "coral", "ivory", "saffron", "indigo",
+    "violet", "copper", "bronze", "opal", "dawn", "dusk", "twilight", "moonlit", "sunlit", "cloudy",
+    "breezy", "windy", "rainy", "snowy", "dewy", "foggy", "hazy", "pale", "bright", "soft",
+    "warm", "cool", "wild", "sleepy", "dreamy", "floating", "drifting", "glowing", "shining", "crystal",
+    "woolly", "fluffy", "silky", "leafy", "grassy", "floral", "blooming", "autumn", "spring", "summer",
+    "winter", "rosy", "teal", "sage", "mint", "peach", "lilac", "plum", "ochre", "umber",
+    "russet", "cobalt", "cerulean", "turquoise", "emerald", "jade", "ruby", "garnet", "lucid", "serene",
+    "calm", "still", "lofty", "airy", "veiled", "gilded", "pastel", "radiant", "shimmer", "gleam",
+];
+
+/// Nouns from Tidewake's floating-sky world for rolled sky seeds. Exactly 100 unique words.
+const DREAM_B: &[&str] = &[
+    "moth", "harbor", "lantern", "meadow", "spire", "drift", "orchard", "willow", "atoll", "cairn",
+    "cock", "woolhop", "skerry", "updraft", "tide", "cloud", "island", "isle", "reef", "kite",
+    "bell", "garden", "loom", "comet", "whale", "jelly", "fairy", "beetle", "turtle", "pebble",
+    "mossback", "islekit", "shard", "prism", "lagoon", "cove", "bay", "cliff", "ridge", "vale",
+    "grove", "fen", "steppe", "mesa", "canyon", "downs", "balloon", "tower", "ruin", "blossom",
+    "petal", "fern", "reed", "moss", "lichen", "geode", "quartz", "mote", "breeze", "zephyr",
+    "rain", "snow", "mist", "fog", "dew", "frost", "gale", "star", "moon", "sun",
+    "nest", "hive", "burrow", "den", "bridge", "path", "stair", "gate", "hearth", "cottage",
+    "mill", "well", "brook", "pond", "lake", "shore", "dune", "crag", "peak", "crest",
+    "knoll", "dale", "glen", "hollow", "glade", "thicket", "canopy", "bloom", "berry", "wheat",
+];
+
+static DREAM_ROLL: AtomicU64 = AtomicU64::new(0);
+
+/// Mix clock, process, a counter, and OS hasher entropy, then run SplitMix64.
+/// Clock nanos alone are a poor source on Windows, where the timer ticks in 100 ns steps.
+fn dream_entropy() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let n = DREAM_ROLL.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u64(pid);
+    hasher.write_u64(n);
+    let mixed = hasher.finish() ^ nanos.rotate_left(17) ^ pid.rotate_left(31) ^ n.wrapping_mul(0x9E3779B97F4A7C15);
+    tidewake_core::noise::splitmix64(mixed)
+}
+
 fn dream_name() -> String {
-    const A: &[&str] = &["amber", "velvet", "hollow", "silver", "lumen", "misty", "honey", "tidal", "rose", "mossy"];
-    const B: &[&str] = &["moth", "harbor", "lantern", "meadow", "spire", "drift", "orchard", "willow", "atoll", "cairn"];
-    let n = random_seed() as u64;
-    format!("{}-{}-{}", A[(n as usize) % A.len()], B[((n >> 8) as usize) % B.len()], (n % 999) + 1)
+    let a = DREAM_A[(dream_entropy() as usize) % DREAM_A.len()];
+    let b = DREAM_B[(dream_entropy() as usize) % DREAM_B.len()];
+    let n = (dream_entropy() % 10_000) as u32;
+    format!("{a}-{b}-{n:04}")
 }
 
 fn look(yaw: f32, pitch: f32) -> (f32, f32, f32) {
@@ -3889,6 +3940,100 @@ mod void_rescue {
             tidewake_core::rescue::is_interior_spot(&game, q, r, game.player.y),
             "rescued to edge cell {q},{r}"
         );
+    }
+}
+
+#[cfg(test)]
+mod dream_seed_names {
+    use super::{dream_name, seed_from_text, DREAM_A, DREAM_B};
+    use std::collections::HashSet;
+
+    fn valid_word(word: &str) -> bool {
+        !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())
+    }
+
+    fn parse_dream(name: &str) -> (&str, &str, u32) {
+        let mut parts = name.split('-');
+        let a = parts.next().expect("adjective");
+        let b = parts.next().expect("noun");
+        let n = parts.next().expect("number");
+        assert!(parts.next().is_none(), "expected three parts, got {name}");
+        assert_eq!(n.len(), 4, "number must be zero-padded to 4 digits: {name}");
+        assert!(n.bytes().all(|c| c.is_ascii_digit()), "number must be digits: {name}");
+        (a, b, n.parse().expect("number"))
+    }
+
+    #[test]
+    fn lists_have_exactly_100_unique_valid_words() {
+        assert_eq!(DREAM_A.len(), 100);
+        assert_eq!(DREAM_B.len(), 100);
+        let a: HashSet<_> = DREAM_A.iter().copied().collect();
+        let b: HashSet<_> = DREAM_B.iter().copied().collect();
+        assert_eq!(a.len(), 100);
+        assert_eq!(b.len(), 100);
+        assert!(DREAM_A.iter().all(|w| valid_word(w)));
+        assert!(DREAM_B.iter().all(|w| valid_word(w)));
+        for word in ["amber", "velvet", "hollow", "silver", "lumen", "misty", "honey", "tidal", "rose", "mossy", "hairy"] {
+            assert!(a.contains(word), "list A missing {word}");
+        }
+        for word in ["moth", "harbor", "lantern", "meadow", "spire", "drift", "orchard", "willow", "atoll", "cairn", "cock"] {
+            assert!(b.contains(word), "list B missing {word}");
+        }
+    }
+
+    #[test]
+    fn rolled_names_match_word_word_nnnn() {
+        for _ in 0..32 {
+            let name = dream_name();
+            let (a, b, n) = parse_dream(&name);
+            assert!(DREAM_A.contains(&a), "unknown first word in {name}");
+            assert!(DREAM_B.contains(&b), "unknown second word in {name}");
+            assert!(n <= 9999);
+            assert!(name.len() < 40, "rolled name must fit the seed field: {name}");
+        }
+        assert_eq!(parse_dream("misty-lantern-0042"), ("misty", "lantern", 42));
+        assert_eq!(parse_dream("amber-moth-0000"), ("amber", "moth", 0));
+        assert_eq!(parse_dream("hairy-cock-9999"), ("hairy", "cock", 9999));
+    }
+
+    #[test]
+    fn thousand_rolls_vary_first_words_and_numbers() {
+        let mut first = HashSet::new();
+        let mut numbers = HashSet::new();
+        let mut min_n = 9999u32;
+        let mut max_n = 0u32;
+        for _ in 0..1000 {
+            let name = dream_name();
+            let (a, _, n) = parse_dream(&name);
+            first.insert(a.to_string());
+            numbers.insert(n);
+            min_n = min_n.min(n);
+            max_n = max_n.max(n);
+        }
+        assert!(
+            first.len() >= 60,
+            "1000 rolls should cover many first words, got {}",
+            first.len()
+        );
+        assert!(min_n <= 100, "numbers should reach toward 0000, min {min_n:04}");
+        assert!(max_n >= 9900, "numbers should reach toward 9999, max {max_n:04}");
+        assert!(numbers.len() > 500, "numbers should spread across 0000-9999, got {}", numbers.len());
+    }
+
+    #[test]
+    fn same_typed_name_maps_to_the_same_seed() {
+        let name = "misty-lantern-0042";
+        assert_eq!(seed_from_text(name), seed_from_text(name));
+        assert_eq!(seed_from_text("  misty-lantern-0042  "), seed_from_text(name));
+        assert_ne!(seed_from_text(name), seed_from_text("misty-lantern-0043"));
+        assert_eq!(seed_from_text("4096"), Some(4096));
+        assert_eq!(seed_from_text(""), None);
+        // Java String.hashCode, matching the rest of the seed pipeline.
+        let mut h: u32 = 0;
+        for ch in name.chars() {
+            h = h.wrapping_mul(31).wrapping_add(ch as u32);
+        }
+        assert_eq!(seed_from_text(name), Some(h as i32 as i64));
     }
 }
 
