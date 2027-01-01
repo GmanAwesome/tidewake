@@ -1,8 +1,25 @@
 # Changelog
 
+## 2.1.0 — 1 January 2027
+
+The current release. Tidewake 2.1 is a full Rust rewrite for Windows.
+
+- **Rust rewrite.** The game now runs as a native binary (`winit` + `wgpu`). The Windows download is a single `Tidewake.exe` inside `Tidewake-2.1-Windows.zip`. Unzip it and double-click; there is no Python install.
+- **Taller sky.** Stacked islands still come in five size tiers, and the high-sky continuation carries them up toward Y ≈ 700.
+- **Creatures.** Thirteen species with Minecraft-style behaviours and per-animal personalities. Rare woolhops follow the player.
+- **Hunting and cooking.** Creatures drop meat and items. A Kiln cooks raw hopmeat into roast hopmeat.
+- **Ground drops.** Breaking a block drops its items into the world to pick up.
+- **Void-fall rescue.** Falling through the cloud sea returns you to a recent safe spot.
+- **F3** debug overlay, **F7** admin panel with hover tooltips, and Settings sliders for detail and far distance.
+- **Lumen Shard** app icon.
+- Opening Settings from pause keeps the current sky. Lowering render distance unloads far chunks.
+- Saves from Tidewake 1.x are not compatible.
+
+The Python 1.4.6 tree remains in the repository as the legacy build.
+
 ## 1.4.6 — 26 November 2026
 
-The current release.
+A previous release.
 
 - **Fixed: My Skies wasn't empty on a fresh install.** The 1.4.5 download had been zipped from a folder that had already run the game, so it shipped a saved "The Lesson" sky (plus settings and a music cache). Release zips are now packed from a clean build with no `skies/`, `settings.json`, `music-cache/` or logs. My Skies also no longer lists the lesson island (it has its own button), so it shows only skies you made.
 - **About 30% more structures in new skies.** Grand structures (balloons, sky cities, fortresses, world trees, villages, airships, watchtowers and the rest) now appear in 55% of regions instead of 42%. Smaller island builds appear in 65% of regions instead of 50%.
