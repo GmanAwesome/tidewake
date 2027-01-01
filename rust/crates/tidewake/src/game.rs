@@ -234,6 +234,16 @@ pub(crate) struct Game {
     pub(crate) void_rescue_veil: f32,
     slow_fall: f32,
     fall_immune: f32,
+    /// Last grounded feet y, used by the 14 m drop rescue.
+    last_ground_y: Option<f64>,
+    /// Seconds of continuous free-fall with nothing solid beneath.
+    freefall_t: f32,
+    /// Held walk is ignored until this hits 0 after a rescue.
+    move_suppress: f32,
+    /// Waiting for rescue columns to stream in. Gravity is frozen.
+    rescue_wait: Option<(i64, i64)>,
+    /// Columns pinned so a rescue destination cannot unload mid-wait.
+    rescue_pins: std::collections::HashSet<(i32, i32)>,
     pub(crate) pickup_combo: f32,
     pub(crate) beacons: Vec<tidewake_core::updraft::UpdraftColumn>,
     pub(crate) drag_from: Option<(u8, u16)>,
@@ -404,6 +414,11 @@ impl Game {
             void_rescue_veil: 0.0,
             slow_fall: 0.0,
             fall_immune: 0.0,
+            last_ground_y: None,
+            freefall_t: 0.0,
+            move_suppress: 0.0,
+            rescue_wait: None,
+            rescue_pins: std::collections::HashSet::new(),
             pickup_combo: 0.0,
             beacons: Vec::new(),
             drag_from: None,
@@ -502,37 +517,114 @@ impl Game {
         self.clear_mobs();
         self.drops.clear();
         self.last_safe.clear();
+        self.last_safe.seed_pose(self.spawn.0, self.spawn.1, self.spawn.2);
+        self.last_ground_y = Some(self.spawn.1);
+        self.freefall_t = 0.0;
+        self.move_suppress = 0.0;
+        self.rescue_wait = None;
+        self.rescue_pins.clear();
         self.void_rescue_veil = 0.0;
         self.slow_fall = 0.0;
         self.fall_immune = 0.0;
         self.beacons.clear();
+        self.reset_dev_flags();
         let name = if tutorial { "the-lesson".into() } else { format!("sky-{seed}") };
         self.save = SkySave::fresh(name, seed, tutorial, self.player.x, self.player.y, self.player.z);
         self.save.yaw = self.player.yaw;
         self.save.pitch = self.player.pitch;
+        self.save.spawn_x = self.spawn.0;
+        self.save.spawn_y = self.spawn.1;
+        self.save.spawn_z = self.spawn.2;
         self.sync_cam();
     }
 
+    fn reset_dev_flags(&mut self) {
+        self.dev = false;
+        self.player.noclip = false;
+        self.player.drifting = false;
+    }
+
+    fn pose_is_void_or_falling(&self) -> bool {
+        let (x, y, z) = (self.player.x, self.player.y, self.player.z);
+        if tidewake_core::rescue::hard_backstop(x, y, z) {
+            return true;
+        }
+        if self.rescue_wait.is_some() {
+            return true;
+        }
+        if self.player.on_ground {
+            return false;
+        }
+        tidewake_core::rescue::nothing_solid_within(self, x, y, z, tidewake_core::rescue::DROP_RESCUE_M)
+            || y < self.last_ground_y.unwrap_or(y) - 1.0
+    }
+
+    fn safe_save_pose(&self) -> (f64, f64, f64) {
+        if !self.pose_is_void_or_falling()
+            && self.player.x.is_finite()
+            && self.player.y.is_finite()
+            && self.player.z.is_finite()
+        {
+            return (self.player.x, self.player.y, self.player.z);
+        }
+        if let Some(spot) = self.last_safe.newest_first().into_iter().find(|s| s.y > tidewake_core::rescue::RESCUE_Y) {
+            return (spot.x, spot.y, spot.z);
+        }
+        self.spawn
+    }
+
     pub(crate) fn store_player_in_save(&mut self) {
-        self.save.x = self.player.x;
-        self.save.y = self.player.y;
-        self.save.z = self.player.z;
+        let (x, y, z) = self.safe_save_pose();
+        self.save.x = x;
+        self.save.y = y;
+        self.save.z = z;
         self.save.yaw = self.player.yaw;
         self.save.pitch = self.player.pitch;
+        self.save.spawn_x = self.spawn.0;
+        self.save.spawn_y = self.spawn.1;
+        self.save.spawn_z = self.spawn.2;
+        self.save.safe_spots = self.last_safe.saved_spots();
     }
 
     pub(crate) fn apply_save_to_player(&mut self) {
-        self.player.x = self.save.x;
-        self.player.y = self.save.y;
-        self.player.z = self.save.z;
+        self.spawn = self.save.spawn_pose();
+        self.last_safe.restore(&self.save.safe_spots);
+        if self.last_safe.is_empty() {
+            self.last_safe.seed_pose(self.spawn.0, self.spawn.1, self.spawn.2);
+        }
+        let (mut x, mut y, mut z) = (self.save.x, self.save.y, self.save.z);
+        let voidish = !x.is_finite() || !y.is_finite() || !z.is_finite() || y < tidewake_core::rescue::RESCUE_Y;
+        if voidish {
+            if let Some(spot) = self.last_safe.newest_first().into_iter().next() {
+                x = spot.x;
+                y = spot.y;
+                z = spot.z;
+            } else {
+                x = self.spawn.0;
+                y = self.spawn.1;
+                z = self.spawn.2;
+            }
+        }
+        self.player.x = x;
+        self.player.y = y;
+        self.player.z = z;
         self.player.yaw = self.save.yaw;
         self.player.pitch = self.save.pitch;
+        self.player.vx = 0.0;
+        self.player.vy = 0.0;
+        self.player.vz = 0.0;
+        self.last_ground_y = Some(y);
         self.sync_cam();
     }
 
     pub(crate) fn load_named(&mut self, name: &str) {
-        let Ok(saved) = save::read(&save::skies_dir(), name) else { return };
+        self.load_named_in(&save::skies_dir(), name);
+    }
+
+    pub(crate) fn load_named_in(&mut self, dir: &std::path::Path, name: &str) {
+        let Ok(saved) = save::read(dir, name) else { return };
         self.begin(saved.tutorial, saved.seed);
+        self.reset_dev_flags();
         self.fresh_sky = false;
         self.save = saved;
         self.save.ensure_inv();
@@ -659,8 +751,21 @@ impl Game {
             self.prev_feet = (self.player.x, self.player.y, self.player.z);
             self.prev_eye = self.player.eye_height();
             self.mobs.snapshot_prev();
-            let fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
-            let strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
+            if self.move_suppress > 0.0 {
+                self.move_suppress = (self.move_suppress - dt).max(0.0);
+            }
+            if self.rescue_wait.is_some() {
+                self.player.vx = 0.0;
+                self.player.vy = 0.0;
+                self.player.vz = 0.0;
+                self.tick_void_rescue(dt);
+            } else {
+            let mut fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
+            let mut strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
+            if self.move_suppress > 0.0 {
+                fwd = 0.0;
+                strafe = 0.0;
+            }
             let jump_pressed = self.jump_edge;
             self.jump_edge = false;
             let mut player = self.player.clone();
@@ -679,16 +784,9 @@ impl Game {
                     self.save.tick(dt, moving, self.keys.fast);
                 }
                 if self.save.health <= 0.0 {
-                    self.player.x = self.spawn.0;
-                    self.player.y = self.spawn.1;
-                    self.player.z = self.spawn.2;
-                    self.player.vx = 0.0;
-                    self.player.vy = 0.0;
-                    self.player.vz = 0.0;
+                    self.teleport_to(self.spawn.0, self.spawn.1, self.spawn.2);
                     self.save.health = 20.0;
                     self.save.food = 12.0;
-                    self.prev_feet = (self.player.x, self.player.y, self.player.z);
-                    self.render_feet = self.prev_feet;
                 }
                 if self.player.landed > 0.0 {
                     self.cue(Cue::Land);
@@ -697,7 +795,8 @@ impl Game {
                     }
                     self.player.landed = 0.0;
                 }
-                self.tick_void_rescue(dt);
+            }
+            self.tick_void_rescue(dt);
             }
             self.save.stats.play += dt;
             let walk_spd = self.player.vx.hypot(self.player.vz);
@@ -861,7 +960,15 @@ impl Game {
         self.apply_stream_radii(world.as_deref_mut());
         let (cq, cr) = chunk_of_cam(self.cam.x, self.cam.z);
         let (view, far) = self.stream_radii();
-        let want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z, view, far);
+        let mut want = tidewake_core::stream::columns_in_view(cq, cr, self.cam.x, self.cam.z, view, far);
+        if let Some((q, r)) = self.rescue_wait {
+            for key in tidewake_core::rescue::pin_chunks_around(q, r) {
+                self.rescue_pins.insert(key);
+                if !want.contains(&key) {
+                    want.insert(0, key);
+                }
+            }
+        }
         let mut made = 0;
         for key in &want {
             if self.load_err.is_some() {
@@ -873,7 +980,8 @@ impl Game {
             if made >= GEN_PER_FRAME {
                 break;
             }
-            if let Some(cpu) = self.cache.clone_of(key.0, key.1) {
+            if let Some(mut cpu) = self.cache.clone_of(key.0, key.1) {
+                self.save.apply_edits(&mut cpu);
                 self.insert_ready(*key, cpu);
                 continue;
             }
@@ -886,8 +994,9 @@ impl Game {
             made += 1;
         }
         let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
-            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z)
-                > tidewake_core::stream::keep_radius(far)
+            !self.rescue_pins.contains(k)
+                && tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z)
+                    > tidewake_core::stream::keep_radius(far)
         }).collect();
         for key in &gone {
             self.unload_column(*key, world.as_deref_mut());
@@ -992,7 +1101,8 @@ impl Game {
         let keep = tidewake_core::stream::keep_radius(far);
         let load = tidewake_core::stream::load_radius(far);
         let gone: Vec<(i32, i32)> = self.chunks.keys().copied().filter(|k| {
-            tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z) > keep
+            !self.rescue_pins.contains(k)
+                && tidewake_core::stream::column_distance(k.0, k.1, self.cam.x, self.cam.z) > keep
         }).collect();
         let mut world = world;
         for key in &gone {
@@ -1043,8 +1153,14 @@ impl Game {
         self.clear_mobs();
         self.drops.clear();
         self.last_safe.clear();
+        self.last_ground_y = None;
+        self.freefall_t = 0.0;
+        self.move_suppress = 0.0;
+        self.rescue_wait = None;
+        self.rescue_pins.clear();
         self.beacons.clear();
         self.void_rescue_veil = 0.0;
+        self.reset_dev_flags();
     }
 
     fn clear_mobs(&mut self) {
@@ -1152,52 +1268,186 @@ impl Game {
         }
     }
 
-    pub(crate) fn tick_void_rescue(&mut self, dt: f32) {
-        let mut ring = std::mem::take(&mut self.last_safe);
-        ring.sample(
-            self,
-            dt,
-            self.player.x,
-            self.player.y,
-            self.player.z,
-            self.player.on_ground,
-        );
-        self.last_safe = ring;
-        if self.player.drifting || self.player.noclip || self.dev {
-            return;
-        }
-        if !tidewake_core::rescue::below_cloud_sea(self.player.y) {
-            return;
-        }
-        let player = (self.player.x, self.player.y, self.player.z);
-        let (x, y, z, need_pad) =
-            tidewake_core::rescue::choose_rescue(self, &self.last_safe, player, self.spawn);
-        if need_pad {
-            let (q, r) = cell_at(x, z);
-            let top = (y / LAYER).floor() as i32 - 1;
-            for dq in -1..=1 {
-                for dr in -1..=1 {
-                    self.set_cell(q + dq, r + dr, top.max(1), tidewake_core::materials::id::STONE, 0);
-                    self.set_cell(q + dq, r + dr, top.max(1) + 1, 0, 0);
-                    self.set_cell(q + dq, r + dr, top.max(1) + 2, 0, 0);
-                }
-            }
-        }
+    /// Place the wanderer and clear motion, camera lag, and fall state.
+    pub(crate) fn teleport_to(&mut self, x: f64, y: f64, z: f64) {
         self.player.x = x;
         self.player.y = y;
         self.player.z = z;
         self.player.vx = 0.0;
         self.player.vy = 0.0;
         self.player.vz = 0.0;
+        self.player.gliding = false;
+        self.player.climbing = false;
+        self.player.on_ground = false;
+        self.player.air_jumps = 0;
         self.player.landed = 0.0;
+        self.player.eye_offset = 0.0;
         self.prev_feet = (x, y, z);
         self.render_feet = self.prev_feet;
+        self.prev_eye = self.player.eye_height();
+        self.render_eye = self.prev_eye;
+        self.last_ground_y = Some(y);
+        self.freefall_t = 0.0;
+        self.sync_cam();
+    }
+
+    fn finish_rescue(&mut self, x: f64, y: f64, z: f64, need_pad: bool) {
+        if need_pad {
+            self.place_emergency_pad(x, y, z);
+        }
+        self.rescue_wait = None;
+        self.rescue_pins.clear();
+        self.teleport_to(x, y, z);
         self.slow_fall = tidewake_core::rescue::SLOW_FALL_SECS;
         self.fall_immune = tidewake_core::rescue::IMMUNE_SECS;
+        self.move_suppress = tidewake_core::rescue::MOVE_SUPPRESS_SECS;
         self.void_rescue_veil = 1.0;
         self.toast("The cloud sea carried you back.", "", 2.8);
         self.cue(Cue::Whoosh);
         self.cue(Cue::Chime);
+    }
+
+    /// Last-resort pad. Only air is replaced, so builds stay intact.
+    fn place_emergency_pad(&mut self, x: f64, y: f64, z: f64) {
+        let (q, r) = cell_at(x, z);
+        let mut top = ((y / LAYER).floor() as i32 - 1).max(tidewake_core::config::CLOUD_SEA);
+        for _ in 0..8 {
+            let mut blocked = false;
+            for dq in -1..=1 {
+                for dr in -1..=1 {
+                    if self.get(q + dq, r + dr, top) != 0 && self.get(q + dq, r + dr, top) != tidewake_core::materials::id::STONE {
+                        blocked = true;
+                    }
+                }
+            }
+            if !blocked {
+                break;
+            }
+            top += 1;
+        }
+        for dq in -1..=1 {
+            for dr in -1..=1 {
+                if self.get(q + dq, r + dr, top) == 0 {
+                    self.set_cell(q + dq, r + dr, top, tidewake_core::materials::id::STONE, 0);
+                }
+            }
+        }
+    }
+
+    fn walking_rescue_needed(&self) -> bool {
+        let (x, y, z) = (self.player.x, self.player.y, self.player.z);
+        if tidewake_core::rescue::hard_backstop(x, y, z) {
+            return true;
+        }
+        if self.player.on_ground || self.player.climbing {
+            return false;
+        }
+        let nothing = tidewake_core::rescue::nothing_solid_within(
+            self,
+            x,
+            y,
+            z,
+            tidewake_core::rescue::DROP_RESCUE_M,
+        );
+        tidewake_core::rescue::walking_should_rescue(self.last_ground_y, y, self.freefall_t, nothing)
+    }
+
+    pub(crate) fn tick_void_rescue(&mut self, dt: f32) {
+        if self.player.on_ground {
+            self.last_ground_y = Some(self.player.y);
+            self.freefall_t = 0.0;
+        } else if !self.player.drifting && !self.player.climbing && self.player.vy <= 0.0 {
+            let nothing = tidewake_core::rescue::nothing_solid_within(
+                self,
+                self.player.x,
+                self.player.y,
+                self.player.z,
+                tidewake_core::rescue::DROP_RESCUE_M,
+            );
+            if nothing {
+                self.freefall_t += dt;
+            } else {
+                self.freefall_t = 0.0;
+            }
+        } else {
+            self.freefall_t = 0.0;
+        }
+
+        let mut ring = std::mem::take(&mut self.last_safe);
+        ring.note(
+            self,
+            self.player.x,
+            self.player.y,
+            self.player.z,
+            self.player.on_ground,
+        );
+        self.last_safe = ring;
+
+        let flying = self.player.drifting || self.player.noclip || self.save.dreamer;
+        let needs = if self.rescue_wait.is_some() {
+            true
+        } else if flying {
+            tidewake_core::rescue::hard_backstop(self.player.x, self.player.y, self.player.z)
+        } else {
+            self.walking_rescue_needed()
+        };
+        if !needs {
+            return;
+        }
+
+        let player = (self.player.x, self.player.y, self.player.z);
+        match tidewake_core::rescue::choose_rescue(self, &self.last_safe, player, self.spawn) {
+            tidewake_core::rescue::RescueChoice::Wait { q, r } => {
+                self.rescue_wait = Some((q, r));
+                for key in tidewake_core::rescue::pin_chunks_around(q, r) {
+                    self.rescue_pins.insert(key);
+                }
+                self.player.vx = 0.0;
+                self.player.vy = 0.0;
+                self.player.vz = 0.0;
+            }
+            tidewake_core::rescue::RescueChoice::Place { x, y, z, pad } => {
+                let (tq, tr) = cell_at(x, z);
+                if !tidewake_core::rescue::neighborhood_loaded(self, tq, tr) {
+                    self.rescue_wait = Some((tq, tr));
+                    for key in tidewake_core::rescue::pin_chunks_around(tq, tr) {
+                        self.rescue_pins.insert(key);
+                    }
+                    self.player.vx = 0.0;
+                    self.player.vy = 0.0;
+                    self.player.vz = 0.0;
+                    return;
+                }
+                self.finish_rescue(x, y, z, pad);
+            }
+        }
+    }
+
+    /// Headless play step used by rescue tests: motion, freeze-while-waiting, then rescue.
+    #[cfg(test)]
+    pub(crate) fn tick_play_sim(&mut self, dt: f32) {
+        if self.move_suppress > 0.0 {
+            self.move_suppress = (self.move_suppress - dt).max(0.0);
+        }
+        if self.rescue_wait.is_some() {
+            self.player.vx = 0.0;
+            self.player.vy = 0.0;
+            self.player.vz = 0.0;
+            self.tick_void_rescue(dt);
+            self.sync_cam();
+            return;
+        }
+        let mut fwd = (self.keys.w as i32 as f32) - (self.keys.s as i32 as f32);
+        let mut strafe = (self.keys.d as i32 as f32) - (self.keys.a as i32 as f32);
+        if self.move_suppress > 0.0 {
+            fwd = 0.0;
+            strafe = 0.0;
+        }
+        let mut player = self.player.clone();
+        player.update(self, dt, fwd, strafe, false, false, false, self.keys.fast, false);
+        self.player = player;
+        self.tick_void_rescue(dt);
+        self.sync_cam();
     }
 
     pub(crate) fn despawn_mobs(&mut self) {
@@ -1685,7 +1935,12 @@ impl Game {
         }
         if mat == id::BEDROLL {
             let (x, z) = center(q, r);
-            self.spawn = (x, (y as f64 + 1.0) * LAYER + 0.01, z);
+            let feet = (y as f64 + 1.0) * LAYER + 0.01;
+            self.spawn = (x, feet, z);
+            self.save.spawn_x = x;
+            self.save.spawn_y = feet;
+            self.save.spawn_z = z;
+            self.teleport_to(x, feet, z);
             let dusk = tide::atmosphere(self.time).dusk;
             if dusk > 0.4 {
                 self.time = 720.0 * self.time.div_euclid(720.0);
@@ -2489,6 +2744,12 @@ impl Game {
         self.save.z = settled.z;
         self.save.yaw = settled.yaw;
         self.save.pitch = settled.pitch;
+        self.save.spawn_x = settled.x;
+        self.save.spawn_y = settled.y;
+        self.save.spawn_z = settled.z;
+        self.last_safe.clear();
+        self.last_safe.seed_pose(settled.x, settled.y, settled.z);
+        self.last_ground_y = Some(settled.y);
         self.sync_cam();
         log::info!(
             "settled spawn at {:.1}, feet {:.1}, {:.1} q {} r {} top {}",
@@ -2828,7 +3089,7 @@ mod music_world {
     }
 
     #[test]
-    fn void_rescue_resets_velocity_and_skips_dev_fly() {
+    fn void_rescue_resets_velocity_and_uses_a_hard_backstop_in_flight() {
         let mut game = crate::game::Game::boot();
         game.screen = Screen::Play;
         game.dev = false;
@@ -2851,10 +3112,9 @@ mod music_world {
         game.player.z = z;
         game.player.y = game.spawn.1;
         game.player.on_ground = true;
-        for _ in 0..6 {
-            game.tick_void_rescue(0.5);
-        }
+        game.tick_void_rescue(0.05);
         game.player.y = 1.0;
+        game.player.on_ground = false;
         game.player.vy = -18.0;
         game.player.vx = 3.0;
         game.player.landed = 6.0;
@@ -2869,18 +3129,22 @@ mod music_world {
         assert!(game.void_rescue_veil > 0.9);
         assert_eq!(game.toast_title, "The cloud sea carried you back.");
 
-        game.player.y = 1.0;
+        game.player.y = 20.0;
+        game.player.on_ground = false;
         game.player.vy = -12.0;
         game.dev = true;
         game.player.drifting = true;
         game.tick_void_rescue(0.05);
-        assert!(game.player.y < 2.0, "F4 fly stays in the void");
-        game.dev = false;
+        assert!(game.player.y < 21.0, "F4 fly above the backstop stays put");
+        game.player.y = 1.0;
+        game.tick_void_rescue(0.05);
+        assert!(game.player.y > 8.0, "flight still hits the hard lower bound");
         game.player.drifting = false;
         game.player.noclip = true;
         game.player.y = 1.0;
+        game.player.on_ground = false;
         game.tick_void_rescue(0.05);
-        assert!(game.player.y < 2.0, "noclip stays in the void");
+        assert!(game.player.y > 8.0, "noclip still hits the hard lower bound");
     }
 
     #[test]
@@ -3244,6 +3508,319 @@ mod stream_radii {
                 "queued column {key:?} dist {dist} still pending after shrink"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod void_rescue {
+    use super::{Game, Screen};
+    use tidewake_core::chunk::Chunk;
+    use tidewake_core::config::{CHUNK, LAYER};
+    use tidewake_core::hex::{cell_at, center, chunk_of};
+    use tidewake_core::materials::id;
+    use tidewake_core::player::Cells;
+    use tidewake_core::save;
+
+    fn island_chunk(cq: i32, cr: i32, layer: i32) -> Chunk {
+        let mut chunk = Chunk::blank(cq, cr);
+        for lq in 0..CHUNK {
+            for lr in 0..CHUNK {
+                let q = cq as i64 * CHUNK as i64 + lq as i64;
+                let r = cr as i64 * CHUNK as i64 + lr as i64;
+                if tidewake_core::hex::hex_distance(q, r, 0, 0) <= 4 {
+                    chunk.set(lq, layer, lr, id::STONE);
+                }
+            }
+        }
+        chunk
+    }
+
+    fn load_island(game: &mut Game, layer: i32) {
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                game.insert_ready((cq, cr), island_chunk(cq, cr, layer));
+            }
+        }
+        game.screen = Screen::Play;
+        game.prefs.creatures = false;
+        let (x, z) = center(0, 0);
+        let y = (layer as f64 + 1.0) * LAYER + 0.001;
+        game.spawn = (x, y, z);
+        game.player.x = x;
+        game.player.y = y;
+        game.player.z = z;
+        game.player.on_ground = true;
+        game.player.drifting = false;
+        game.player.noclip = false;
+        game.dev = false;
+        game.last_safe.clear();
+        game.tick_void_rescue(0.05);
+        game.sync_cam();
+    }
+
+    fn start_fall(game: &mut Game) {
+        game.player.on_ground = false;
+        game.player.vy = -2.0;
+        game.player.y += 0.4;
+        let (x, z) = center(8, 0);
+        game.player.x = x;
+        game.player.z = z;
+        game.sync_cam();
+    }
+
+    fn fall_until_rescued(game: &mut Game, dt: f32, limit: f32) -> f32 {
+        let mut t = 0.0;
+        while t < limit {
+            game.tick_play_sim(dt);
+            t += dt;
+            if game.toast_title == "The cloud sea carried you back." && game.rescue_wait.is_none() {
+                return t;
+            }
+        }
+        t
+    }
+
+    fn settle(game: &mut Game, secs: f32) {
+        let dt = 0.05;
+        let mut t = 0.0;
+        while t < secs {
+            if game.rescue_wait.is_some() {
+                game.stream_tick(None);
+            }
+            game.tick_play_sim(dt);
+            t += dt;
+        }
+    }
+
+    fn restore_until_ready(game: &mut Game) {
+        for _ in 0..80 {
+            game.stream_tick(None);
+            game.tick_void_rescue(0.05);
+            if game.rescue_wait.is_none() && game.player.y > tidewake_core::rescue::RESCUE_Y {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn fast_fall_with_clamped_dt_rescues() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        start_fall(&mut game);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        assert!(t < 2.5, "rescue took {t}s");
+        assert!(game.player.y > 20.0 * LAYER, "y {}", game.player.y);
+        settle(&mut game, 1.0);
+        assert!(game.player.y > 20.0 * LAYER, "fell again to {}", game.player.y);
+    }
+
+    #[test]
+    fn fall_from_layer_700_triggers_quickly() {
+        let mut game = Game::boot();
+        load_island(&mut game, 700);
+        start_fall(&mut game);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        assert!(t < 2.5, "layer-700 fall rescued in {t}s");
+        assert!(game.player.y > 700.0 * LAYER, "y {}", game.player.y);
+    }
+
+    #[test]
+    fn walking_dev_mode_is_rescued() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        game.set_dev(true);
+        game.toggle_fly();
+        assert!(game.dev && !game.player.drifting);
+        start_fall(&mut game);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        assert!(t < 2.5, "dev walk rescue took {t}s");
+        assert!(game.player.y > 20.0 * LAYER);
+    }
+
+    #[test]
+    fn dev_resets_on_world_switch() {
+        let mut game = Game::boot();
+        game.set_dev(true);
+        assert!(game.dev);
+        game.begin(false, 11);
+        assert!(!game.dev, "begin clears F4");
+        game.set_dev(true);
+        game.forget_world();
+        assert!(!game.dev, "forget_world clears F4");
+        game.set_dev(true);
+        let dir = std::env::temp_dir().join(format!("tidewake-dev-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        game.begin(false, 7);
+        game.screen = Screen::Play;
+        game.write_save_in(&dir);
+        let name = game.save.name.clone();
+        game.set_dev(true);
+        game.load_named_in(&dir, &name);
+        assert!(!game.dev, "load_named clears F4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_world_seeds_the_safe_ring() {
+        let mut game = Game::boot();
+        game.begin(false, 7);
+        assert!(!game.last_safe.is_empty(), "spawn is recorded when a sky begins");
+        load_island(&mut game, 20);
+        game.last_safe.clear();
+        start_fall(&mut game);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        assert!(t < 2.5, "empty ring still rescued in {t}s");
+        assert!(game.player.y > 20.0 * LAYER);
+    }
+
+    #[test]
+    fn mined_out_last_safe_falls_back() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                game.insert_ready((cq, cr), island_chunk(cq, cr, 20));
+            }
+        }
+        let (q, r) = cell_at(game.player.x, game.player.z);
+        game.set_cell(q, r, 20, 0, 0);
+        start_fall(&mut game);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        assert!(t < 2.5);
+        let (rq, rr) = cell_at(game.player.x, game.player.z);
+        assert_ne!((rq, rr), (q, r), "did not land on the mined cell");
+        assert!(game.get(rq, rr, 20) == id::STONE || game.player.y > 20.0 * LAYER);
+    }
+
+    #[test]
+    fn unloaded_cached_target_waits_and_keeps_the_pad() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        for q in -5..=5 {
+            for r in -5..=5 {
+                if tidewake_core::hex::hex_distance(q, r, 0, 0) <= 4 {
+                    game.set_cell(q, r, 20, 0, 0);
+                }
+            }
+        }
+        let keys: Vec<(i32, i32)> = game.chunks.keys().copied().collect();
+        for key in keys {
+            game.unload_column(key, None);
+        }
+        start_fall(&mut game);
+        game.tick_void_rescue(0.05);
+        game.player.y = 4.0;
+        game.player.on_ground = false;
+        game.tick_void_rescue(0.05);
+        restore_until_ready(&mut game);
+        assert!(game.player.y > 8.0, "rescued y {}", game.player.y);
+        let (q, r) = cell_at(game.spawn.0, game.spawn.2);
+        let pad_y = (game.player.y / LAYER).floor() as i32 - 1;
+        assert_eq!(game.get(q, r, pad_y.max(1)), id::STONE, "pad exists after cached restore");
+        settle(&mut game, 1.2);
+        assert!(game.player.y > 8.0, "fell through after pad rescue, y {}", game.player.y);
+    }
+
+    #[test]
+    fn unloaded_uncached_target_waits_for_terrain() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        game.chunks.clear();
+        game.cache.clear();
+        start_fall(&mut game);
+        game.player.y = 4.0;
+        game.tick_void_rescue(0.05);
+        assert!(game.rescue_wait.is_some() || game.player.y > 8.0);
+        restore_until_ready(&mut game);
+        assert!(game.player.y > 8.0, "y {}", game.player.y);
+        settle(&mut game, 1.0);
+        assert!(game.player.y > 8.0, "fell again y {}", game.player.y);
+    }
+
+    #[test]
+    fn lowering_render_distance_mid_fall_still_rescues() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        game.prefs.view_distance = 8;
+        game.prefs.far_distance = 8;
+        start_fall(&mut game);
+        game.prefs.view_distance = 3;
+        game.prefs.far_distance = 3;
+        game.stream_tick(None);
+        let t = fall_until_rescued(&mut game, 0.05, 3.0);
+        if game.rescue_wait.is_some() {
+            restore_until_ready(&mut game);
+        }
+        assert!(game.player.y > 20.0 * LAYER, "y {} after {t}s", game.player.y);
+        settle(&mut game, 1.0);
+        assert!(game.player.y > 20.0 * LAYER);
+    }
+
+    #[test]
+    fn save_mid_fall_loads_onto_safe_ground() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        game.save.tutorial = false;
+        game.save.name = format!("fall-{}", std::process::id());
+        start_fall(&mut game);
+        for _ in 0..8 {
+            game.tick_play_sim(0.05);
+        }
+        assert!(game.player.y < game.spawn.1 - 1.0, "should be mid-fall");
+        let dir = std::env::temp_dir().join(format!("tidewake-midfall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        game.write_save_in(&dir);
+        let saved = save::read(&dir, &game.save.name).unwrap();
+        assert!(saved.y > 20.0 * LAYER, "saved y {} should be safe ground", saved.y);
+        let name = game.save.name.clone();
+        game.load_named_in(&dir, &name);
+        for cq in -1..=1 {
+            for cr in -1..=1 {
+                game.insert_ready((cq, cr), island_chunk(cq, cr, 20));
+            }
+        }
+        game.screen = Screen::Play;
+        assert!(game.player.y > 20.0 * LAYER, "loaded y {}", game.player.y);
+        settle(&mut game, 0.8);
+        assert!(game.player.y > 20.0 * LAYER, "loaded into a fall, y {}", game.player.y);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_column_restore_applies_edits() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        let (q, r) = (0, 0);
+        game.set_cell(q, r, 20, id::STONE, 0);
+        let (cq, cr) = chunk_of(q, r);
+        game.unload_column((cq, cr), None);
+        game.set_cell(q, r, 21, id::STONE, 0);
+        game.sync_cam();
+        game.stream_tick(None);
+        assert_eq!(game.get(q, r, 21), id::STONE, "edit applied when the cached column returns");
+        assert_eq!(game.get(q, r, 20), id::STONE);
+    }
+
+    #[test]
+    fn edge_cell_is_not_preferred_over_interior() {
+        let mut game = Game::boot();
+        load_island(&mut game, 20);
+        let y = 21.0 * LAYER + 0.001;
+        assert!(tidewake_core::rescue::is_interior_spot(&game, 0, 0, y));
+        let (ex, ez) = center(4, 0);
+        game.player.x = ex;
+        game.player.z = ez;
+        game.player.y = y;
+        game.player.on_ground = true;
+        game.tick_void_rescue(0.05);
+        start_fall(&mut game);
+        fall_until_rescued(&mut game, 0.05, 3.0);
+        let (q, r) = cell_at(game.player.x, game.player.z);
+        assert!(
+            tidewake_core::rescue::is_interior_spot(&game, q, r, game.player.y),
+            "rescued to edge cell {q},{r}"
+        );
     }
 }
 

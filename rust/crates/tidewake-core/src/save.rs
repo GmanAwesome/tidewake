@@ -54,6 +54,16 @@ pub struct SkySave {
     pub stats: crate::path::Stats,
     #[serde(default)]
     pub dreamer: bool,
+    /// Settled spawn or bedroll. `(0,0,0)` on older saves means "use x/y/z".
+    #[serde(default)]
+    pub spawn_x: f64,
+    #[serde(default)]
+    pub spawn_y: f64,
+    #[serde(default)]
+    pub spawn_z: f64,
+    /// Last grounded rescue spots, newest first.
+    #[serde(default)]
+    pub safe_spots: Vec<crate::rescue::SafeSpot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +105,18 @@ impl SkySave {
             chests: Vec::new(),
             stats: crate::path::Stats::default(),
             dreamer: false,
+            spawn_x: x,
+            spawn_y: y,
+            spawn_z: z,
+            safe_spots: Vec::new(),
+        }
+    }
+
+    pub fn spawn_pose(&self) -> (f64, f64, f64) {
+        if self.spawn_x == 0.0 && self.spawn_y == 0.0 && self.spawn_z == 0.0 {
+            (self.x, self.y, self.z)
+        } else {
+            (self.spawn_x, self.spawn_y, self.spawn_z)
         }
     }
 
@@ -415,6 +437,7 @@ mod tests {
         assert_eq!(back.stats.farmed, 1);
         assert_eq!(back.stats.spires, 3, "Glide, Updraft and Tidecall stay awake");
         assert!(back.stats.achieved.iter().any(|n| n == "harvest"));
+        assert!((back.spawn_y - 50.0).abs() < 1e-9);
         assert!(dir.join("persist.json").exists());
         assert!(!dir.join("persist.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
