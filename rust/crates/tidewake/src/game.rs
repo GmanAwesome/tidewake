@@ -726,6 +726,7 @@ impl Game {
                 held: self.held_id(),
                 dusk,
                 peaceful: self.tutorial,
+                raining: self.raining,
             };
             let mut mobs = std::mem::take(&mut self.mobs);
             mobs.update_all(dt, self, &sense);

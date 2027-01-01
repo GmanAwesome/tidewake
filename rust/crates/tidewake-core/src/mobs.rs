@@ -99,6 +99,11 @@ pub struct Mob {
     pub fidget_hold: f32,
     pub goal_move: Option<crate::mob_ai::goals::GoalId>,
     pub goal_look: Option<crate::mob_ai::goals::GoalId>,
+    pub rest_cd: f32,
+    pub social_cd: f32,
+    pub shelter_cd: f32,
+    pub panic_yaw: f32,
+    pub panic_turn: f32,
 }
 
 /// Interpolated pose the renderer reads. Animation phases travel with xyz so
@@ -225,6 +230,27 @@ impl Mob {
             persona: crate::mob_ai::Persona::from_seed(0, 0, species),
             fidget: None, fidget_timer: 2.0, fidget_hold: 0.0,
             goal_move: None, goal_look: None,
+            rest_cd: 0.0, social_cd: 0.0, shelter_cd: 0.0,
+            panic_yaw: yaw, panic_turn: 0.0,
+        }
+    }
+
+    /// Apply a hit: soak shell-hide, start a 3–5 s panic, and drop at 0 hp.
+    pub fn hurt(&mut self, amount: f32) {
+        if !self.alive {
+            return;
+        }
+        self.hp -= amount * mob_ai::damage_scale(self);
+        let span = 3.0 + crate::mob_ai::rand_seeded(self.world_seed, self.id, self.tick, 70) * 2.0;
+        self.panic = self.panic.max(span);
+        self.behavior_state = BehaviorState::Flee;
+        self.state_timer = span;
+        if self.species == Species::Mossturtle {
+            self.behavior_state = BehaviorState::ShellHide;
+            self.state_timer = 1.8;
+        }
+        if self.hp <= 0.0 {
+            self.alive = false;
         }
     }
 
@@ -909,7 +935,7 @@ mod tests {
         m.on_ground = true;
         let sense = MobSense {
             px: 1.4, py: surface, pz: 0.0, player_speed: 4.6, crouching: false,
-            sprinting: false, held: 0, dusk: 0.0, peaceful: true,
+            sprinting: false, held: 0, dusk: 0.0, peaceful: true, raining: false,
         };
         for _ in 0..20 {
             m.update_with(1.0 / 60.0, &world, &sense, &[]);
@@ -1443,6 +1469,356 @@ mod tests {
         assert!(m.y < low + 0.35, "woolhop climbed a two-layer wall to y {}", m.y);
         let (q, _) = cell_at(m.x, m.z);
         assert!(q < 2, "woolhop entered the two-layer wall at q={q} y={}", m.y);
+    }
+
+    fn first_id(world_seed: u64, species: Species, follower: bool) -> u64 {
+        for id in 1..20_000 {
+            let p = crate::mob_ai::Persona::from_seed(world_seed, id, species);
+            if species != Species::Woolhop {
+                assert!(!p.follows_player, "{species:?} id {id} rolled follower");
+                return id;
+            }
+            if p.follows_player == follower {
+                return id;
+            }
+        }
+        panic!("no woolhop id with follows_player={follower}");
+    }
+
+    fn spawn_kind(kind: &'static str, id: u64, x: f64, y: f64, z: f64, seed: u64) -> Mob {
+        let mut m = Mob::new(kind, x, y, z, 0.2);
+        m.id = id;
+        m.on_ground = !m.is_flying();
+        m.world_seed = seed;
+        m.persona = crate::mob_ai::Persona::from_seed(seed, id, m.species);
+        m.home = (x, y, z);
+        m.cruise_y = y;
+        m
+    }
+
+    fn dist_xz(m: &Mob, px: f64, pz: f64) -> f64 {
+        (m.x - px).hypot(m.z - pz)
+    }
+
+    #[test]
+    fn follower_trait_is_rare_and_woolhop_only() {
+        let seed = 42u64;
+        let n = 10_000u64;
+        let mut wool = 0u32;
+        for id in 1..=n {
+            if crate::mob_ai::Persona::from_seed(seed, id, Species::Woolhop).follows_player {
+                wool += 1;
+            }
+            for kind in [
+                "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit", "gloomling",
+                "brute", "skywhale", "cloudray", "skyjelly", "fairy", "guide",
+            ] {
+                let s = Species::from_kind(kind);
+                assert!(
+                    !crate::mob_ai::Persona::from_seed(seed, id, s).follows_player,
+                    "{kind} id {id} rolled follower"
+                );
+            }
+        }
+        let share = wool as f32 / n as f32;
+        assert!((share - 0.05).abs() <= 0.01, "woolhop follower share {share} ({wool}/{n})");
+        let again = crate::mob_ai::Persona::from_seed(seed, 17, Species::Woolhop);
+        let replay = crate::mob_ai::Persona::from_seed(seed, 17, Species::Woolhop);
+        assert_eq!(again.follows_player, replay.follows_player);
+    }
+
+    fn no_approach_run(kind: &'static str, id: u64, treat: bool) {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let y = if matches!(kind, "skywhale" | "cloudray" | "skyjelly" | "fairy") {
+            surface + 8.0
+        } else {
+            surface + 0.001
+        };
+        let mut m = spawn_kind(kind, id, 0.0, y, 0.0, 11);
+        let px = 6.0;
+        let pz = 0.0;
+        let start = dist_xz(&m, px, pz);
+        let mut sense = MobSense::at(px, surface, pz, 0.12, true);
+        if treat {
+            sense.held = crate::mob_ai::ITEM_BERRIES;
+        }
+        let dt = 1.0 / 20.0;
+        let steps = (60.0 / dt) as i32;
+        let mut min_d = start;
+        let mut ang_acc = 0.0f64;
+        let mut prev_ang = (m.z - pz).atan2(m.x - px);
+        let mut dist_sum = 0.0;
+        let mut dist_sq = 0.0;
+        for _ in 0..steps {
+            m.update_with(dt, &world, &sense, &[]);
+            let d = dist_xz(&m, px, pz);
+            min_d = min_d.min(d);
+            dist_sum += d;
+            dist_sq += d * d;
+            let ang = (m.z - pz).atan2(m.x - px);
+            let mut da = ang - prev_ang;
+            if da > std::f64::consts::PI {
+                da -= std::f64::consts::TAU;
+            } else if da < -std::f64::consts::PI {
+                da += std::f64::consts::TAU;
+            }
+            ang_acc += da.abs();
+            prev_ang = ang;
+        }
+        let end = dist_xz(&m, px, pz);
+        let mean = dist_sum / steps as f64;
+        let var = (dist_sq / steps as f64 - mean * mean).max(0.0);
+        let std = var.sqrt();
+        assert!(
+            end + 0.55 >= start,
+            "{kind} id {id} treat={treat} ended closer: start {start:.2} end {end:.2} min {min_d:.2}"
+        );
+        assert!(
+            min_d + 0.55 >= start || start < 2.6,
+            "{kind} id {id} treat={treat} closed in: start {start:.2} min {min_d:.2}"
+        );
+        let circled = ang_acc > 4.0 * std::f64::consts::PI && std < 1.35 && mean > 3.0 && mean < 9.5;
+        assert!(!circled, "{kind} id {id} circled the player (arc {ang_acc:.2} std {std:.2} mean {mean:.2})");
+    }
+
+    #[test]
+    fn non_followers_never_approach_or_circle_the_player() {
+        let seed = 11u64;
+        let wool = first_id(seed, Species::Woolhop, false);
+        no_approach_run("woolhop", wool, false);
+        no_approach_run("woolhop", wool, true);
+        for kind in [
+            "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit", "skywhale",
+            "cloudray", "skyjelly", "fairy", "guide",
+        ] {
+            let id = first_id(seed, Species::from_kind(kind), false);
+            no_approach_run(kind, id, false);
+            no_approach_run(kind, id, true);
+        }
+    }
+
+    #[test]
+    fn follower_woolhop_trails_then_loses_interest_when_player_leaves() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let seed = 11u64;
+        let id = first_id(seed, Species::Woolhop, true);
+        let mut m = spawn_kind("woolhop", id, 0.0, surface + 0.001, 0.0, seed);
+        assert!(m.persona.follows_player);
+        let mut px = 6.0;
+        let pz = 0.0;
+        let dt = 1.0 / 20.0;
+        let mut held = false;
+        let mut hold_ok = 0u32;
+        for _ in 0..((45.0 / dt) as i32) {
+            let sense = MobSense::at(px, surface, pz, 0.12, true);
+            m.update_with(dt, &world, &sense, &[]);
+            let d = dist_xz(&m, px, pz);
+            if d <= 5.15 && d >= 2.35 {
+                hold_ok += 1;
+                held = true;
+            }
+        }
+        assert!(held, "follower never reached the 2.5-5 m band, dist {}", dist_xz(&m, px, pz));
+        assert!(hold_ok > 8, "follower did not hold the band, ticks {hold_ok}");
+        px = 28.0;
+        let leave = dist_xz(&m, px, pz);
+        for _ in 0..((20.0 / dt) as i32) {
+            let sense = MobSense::at(px, surface, pz, 0.12, true);
+            m.update_with(dt, &world, &sense, &[]);
+        }
+        let after = dist_xz(&m, px, pz);
+        assert!(
+            after + 0.4 >= leave.min(12.0) || after > 10.0,
+            "follower kept chasing after the player left: leave {leave:.2} after {after:.2}"
+        );
+        assert!(after > 8.0, "follower closed back in after the player moved far, dist {after:.2}");
+    }
+
+    struct Habitat;
+    impl Cells for Habitat {
+        fn get(&self, q: i64, r: i64, y: i32) -> u8 {
+            if y == 47 {
+                if q == 6 && r == 0 { id::WATER } else { id::TURF }
+            } else if y == 48 && q == 6 && r == 0 {
+                id::WATER
+            } else if (q == -3 && r == 1) && (48..=51).contains(&y) {
+                id::HEARTWOOD
+            } else if (q == -3 && r == 1) && (y == 52 || y == 53) {
+                id::CANOPY
+            } else if y == 48 && q == 2 && r == 0 {
+                id::BLOOM
+            } else {
+                0
+            }
+        }
+    }
+
+    fn fly_y(kind: &str, surface: f64) -> f64 {
+        if matches!(kind, "skywhale" | "cloudray" | "skyjelly" | "fairy") { surface + 8.0 } else { surface + 0.001 }
+    }
+
+    #[test]
+    fn each_species_shows_four_states_in_five_minutes() {
+        let world = Habitat;
+        let surface = 48.0 * LAYER;
+        let kinds = [
+            "woolhop", "pebblebeak", "mossback", "mossturtle", "crystalbeetle", "islekit",
+            "gloomling", "brute", "skywhale", "cloudray", "skyjelly", "fairy", "guide",
+        ];
+        let dt = 1.0 / 10.0;
+        let steps = (300.0 / dt) as i32;
+        for (i, kind) in kinds.iter().enumerate() {
+            let y = fly_y(kind, surface);
+            let mut m = spawn_kind(kind, 20 + i as u64, 0.0, y, 0.0, 5);
+            let mut seen = std::collections::BTreeSet::new();
+            for s in 0..steps {
+                let t = s as f32 * dt;
+                let dusk = if *kind == "gloomling" {
+                    if t < 150.0 { 0.48 } else { 0.88 }
+                } else if t < 120.0 {
+                    0.12
+                } else if t < 180.0 {
+                    0.62
+                } else {
+                    0.88
+                };
+                let peaceful = !matches!(*kind, "gloomling" | "brute");
+                let (px, pz) = if matches!(*kind, "gloomling" | "brute") && t > 180.0 {
+                    (12.0, 0.0)
+                } else {
+                    (40.0, 40.0)
+                };
+                let sense = MobSense {
+                    px, py: surface, pz, player_speed: 0.0, crouching: false,
+                    sprinting: false, held: 0, dusk, peaceful, raining: t > 200.0 && t < 230.0,
+                };
+                m.update_with(dt, &world, &sense, &[]);
+                seen.insert(m.behavior_state);
+            }
+            assert!(
+                seen.len() >= 4,
+                "{kind} only showed {} states: {seen:?}",
+                seen.len()
+            );
+        }
+    }
+
+    #[test]
+    fn eight_woolhops_diverge_in_time_in_state() {
+        let world = Habitat;
+        let surface = 48.0 * LAYER;
+        let mut store = MobStore::new();
+        store.world_seed = 42;
+        for i in 0..8 {
+            let mut m = Mob::new("woolhop", (i as f64) * 1.5, surface + 0.001, 0.2, 0.0);
+            m.on_ground = true;
+            store.push(m);
+        }
+        let dt = 1.0 / 10.0;
+        let steps = (180.0 / dt) as i32;
+        let mut times = vec![std::collections::HashMap::<BehaviorState, f32>::new(); 8];
+        for s in 0..steps {
+            let dusk = if s < steps / 2 { 0.15 } else { 0.86 };
+            store.update_all(dt, &world, &MobSense {
+                px: 50.0, py: surface, pz: 50.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk, peaceful: true, raining: false,
+            });
+            for (i, mob) in store.iter().enumerate() {
+                *times[i].entry(mob.behavior_state).or_insert(0.0) += dt;
+            }
+        }
+        let mut states = std::collections::BTreeSet::new();
+        for row in &times {
+            states.extend(row.keys().copied());
+        }
+        let mut best: f32 = 0.0;
+        for st in states {
+            let vals: Vec<f32> = times.iter().map(|row| *row.get(&st).unwrap_or(&0.0)).collect();
+            let mean = vals.iter().sum::<f32>() / 8.0;
+            if mean < 1.0 {
+                continue;
+            }
+            best = best.max(coeff_var(&vals));
+        }
+        assert!(best >= 0.2, "time-in-state CV {best}");
+    }
+
+    #[test]
+    fn panic_runs_in_changing_directions_for_three_to_five_seconds() {
+        let world = Floor;
+        let surface = 48.0 * LAYER;
+        let mut m = spawn_kind("woolhop", 11, 0.0, surface + 0.001, 0.0, 3);
+        m.hurt(1.0);
+        assert!(m.panic >= 3.0 && m.panic <= 5.0, "panic duration {}", m.panic);
+        let dt = 1.0 / 20.0;
+        let mut headings = Vec::new();
+        let mut t = 0.0f32;
+        let mut last = m.desired_yaw;
+        while m.panic > 0.05 && t < 6.0 {
+            let sense = MobSense {
+                px: 30.0, py: surface, pz: 30.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk: 0.1, peaceful: false, raining: false,
+            };
+            m.update_with(dt, &world, &sense, &[]);
+            if mob_ai::ang_delta(last, m.desired_yaw).abs() > 0.45 {
+                headings.push(m.desired_yaw);
+                last = m.desired_yaw;
+            }
+            t += dt;
+        }
+        assert!(t >= 2.8 && t <= 5.3, "panic lasted {t}s");
+        assert!(headings.len() >= 2, "panic heading changes {}", headings.len());
+    }
+
+    #[test]
+    fn sleep_follows_day_and_night() {
+        let world = Habitat;
+        let surface = 48.0 * LAYER;
+        let dt = 1.0 / 10.0;
+        let mut wool = spawn_kind("woolhop", first_id(11, Species::Woolhop, false), 0.0, surface + 0.001, 0.0, 11);
+        let mut kit = spawn_kind("islekit", 8, 1.0, surface + 0.001, 0.0, 11);
+        let mut wool_slept_night = false;
+        let mut wool_slept_day = false;
+        let mut kit_slept_day = false;
+        let mut kit_slept_night = false;
+        for _ in 0..80 {
+            wool.update_with(dt, &world, &MobSense {
+                px: 40.0, py: surface, pz: 40.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk: 0.9, peaceful: true, raining: false,
+            }, &[]);
+            kit.update_with(dt, &world, &MobSense {
+                px: 40.0, py: surface, pz: 40.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk: 0.1, peaceful: true, raining: false,
+            }, &[]);
+            wool_slept_night |= wool.behavior_state == BehaviorState::Sleep;
+            kit_slept_day |= kit.behavior_state == BehaviorState::Sleep;
+        }
+        wool.rest_cd = 0.0;
+        kit.rest_cd = 0.0;
+        for _ in 0..80 {
+            wool.update_with(dt, &world, &MobSense {
+                px: 40.0, py: surface, pz: 40.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk: 0.1, peaceful: true, raining: false,
+            }, &[]);
+            kit.update_with(dt, &world, &MobSense {
+                px: 40.0, py: surface, pz: 40.0, player_speed: 0.0, crouching: false,
+                sprinting: false, held: 0, dusk: 0.9, peaceful: true, raining: false,
+            }, &[]);
+            wool_slept_day |= wool.behavior_state == BehaviorState::Sleep;
+            kit_slept_night |= kit.behavior_state == BehaviorState::Sleep;
+        }
+        assert!(wool_slept_night, "diurnal woolhop never slept at Dusktide");
+        assert!(!wool_slept_day, "diurnal woolhop slept at Lighttide");
+        assert!(kit_slept_day, "nocturnal islekit never slept at Lighttide");
+        assert!(!kit_slept_night, "nocturnal islekit slept at Dusktide");
+        wool.behavior_state = BehaviorState::Sleep;
+        wool.update_with(dt, &world, &MobSense {
+            px: wool.x + 1.0, py: surface, pz: wool.z, player_speed: 5.0, crouching: false,
+            sprinting: true, held: 0, dusk: 0.9, peaceful: true, raining: false,
+        }, &[]);
+        assert_ne!(wool.behavior_state, BehaviorState::Sleep, "startled woolhop stayed asleep");
     }
 
 }

@@ -88,12 +88,16 @@ impl Species {
         !self.flying() && self != Self::Guide
     }
 
+    pub fn hostile(self) -> bool {
+        matches!(self, Self::Gloomling | Self::Brute)
+    }
+
     pub fn params(self) -> AiParams {
         params(self)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BehaviorState {
     Idle,
     Graze,
@@ -111,6 +115,12 @@ pub enum BehaviorState {
     Orbit,
     Cruise,
     Pulse,
+    Sleep,
+    Sit,
+    Shelter,
+    Social,
+    Bask,
+    Swim,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +204,7 @@ pub struct MobSense {
     pub held: u16,
     pub dusk: f32,
     pub peaceful: bool,
+    pub raining: bool,
 }
 
 impl MobSense {
@@ -206,6 +217,7 @@ impl MobSense {
             held: 0,
             dusk,
             peaceful,
+            raining: false,
         }
     }
 
@@ -326,6 +338,9 @@ pub fn think<W: Cells + ?Sized>(
     decay_tells(mob, dt);
     tick_fidget(mob, dt);
 
+    if mob.species.ground() && nav::in_water(world, mob) {
+        enter(mob, BehaviorState::Swim, 1.2);
+    }
     let mut drive = goals::select_and_tick(mob, dt, world, sense, herd);
 
     if mob.species.ground() && !drive.freeze {
@@ -343,6 +358,7 @@ pub fn think<W: Cells + ?Sized>(
     }
     paint_tells(mob, dt, &drive);
     apply_fidget_tells(mob, &mut drive);
+    hold_if_closing_on_player(mob, sense, &mut drive);
     mob.desired_yaw = drive.yaw;
     mob.look_yaw = drive.look;
     drive
@@ -413,6 +429,10 @@ pub(crate) fn decay_tells(mob: &mut Mob, dt: f32) {
     mob.flock_hold = (mob.flock_hold - dt).max(0.0);
     mob.jump_cd = (mob.jump_cd - dt).max(0.0);
     mob.hop_cd = (mob.hop_cd - dt).max(0.0);
+    mob.rest_cd = (mob.rest_cd - dt).max(0.0);
+    mob.social_cd = (mob.social_cd - dt).max(0.0);
+    mob.shelter_cd = (mob.shelter_cd - dt).max(0.0);
+    mob.panic_turn = (mob.panic_turn - dt).max(0.0);
 }
 
 pub(crate) fn set_dest(mob: &mut Mob, x: f64, z: f64) {
@@ -473,6 +493,8 @@ pub(crate) fn paint_tells(mob: &mut Mob, dt: f32, drive: &Drive) {
                 mob.squash = if mob.vy > 0.4 { 1.18 } else { 1.06 };
             } else if mob.behavior_state == BehaviorState::Graze {
                 mob.squash = 0.94;
+            } else if matches!(mob.behavior_state, BehaviorState::Sleep | BehaviorState::Sit) {
+                mob.squash = 0.78;
             }
         }
         Species::Pebblebeak => {
@@ -520,10 +542,57 @@ pub(crate) fn paint_tells(mob: &mut Mob, dt: f32, drive: &Drive) {
         }
         _ => {}
     }
+    if mob.species != Species::Woolhop
+        && matches!(mob.behavior_state, BehaviorState::Sleep | BehaviorState::Sit | BehaviorState::Bask)
+    {
+        mob.squash = if mob.behavior_state == BehaviorState::Sleep { 0.80 } else { 0.90 };
+    }
 }
 
 pub(crate) fn player_dist(mob: &Mob, sense: &MobSense) -> f64 {
     (sense.px - mob.x).hypot(sense.pz - mob.z)
+}
+
+/// True when this individual is allowed to close distance on the player.
+pub(crate) fn may_approach_player(mob: &Mob) -> bool {
+    mob.species.hostile() || (mob.species == Species::Woolhop && mob.persona.follows_player)
+}
+
+/// If `(tx, tz)` is closer to the player than the mob is now, mirror it away.
+pub(crate) fn dest_not_toward_player(mob: &Mob, sense: &MobSense, tx: f64, tz: f64) -> (f64, f64) {
+    if may_approach_player(mob) {
+        return (tx, tz);
+    }
+    let now = player_dist(mob, sense);
+    if now > 14.0 {
+        return (tx, tz);
+    }
+    let next = (sense.px - tx).hypot(sense.pz - tz);
+    if next + 0.12 >= now {
+        return (tx, tz);
+    }
+    let dx = mob.x - sense.px;
+    let dz = mob.z - sense.pz;
+    let len = dx.hypot(dz).max(0.2);
+    let reach = (tx - mob.x).hypot(tz - mob.z).max(1.2);
+    (mob.x + dx / len * reach, mob.z + dz / len * reach)
+}
+
+/// Drop speed when a non-follower heading would walk toward a nearby player.
+pub(crate) fn hold_if_closing_on_player(mob: &Mob, sense: &MobSense, drive: &mut Drive) {
+    if may_approach_player(mob) || drive.speed <= 0.05 || drive.freeze {
+        return;
+    }
+    let now = player_dist(mob, sense);
+    if now > 14.0 || now < 0.4 {
+        return;
+    }
+    let (fx, fz) = facing(drive.yaw);
+    let step = 0.45;
+    let next = (sense.px - (mob.x + fx * step)).hypot(sense.pz - (mob.z + fz * step));
+    if next + 0.03 < now {
+        drive.speed = 0.0;
+    }
 }
 
 pub(crate) fn tether_yaw(mob: &mut Mob) {
@@ -556,35 +625,6 @@ pub(crate) fn herd_centroid(mob: &Mob, herd: &[HerdMate], species: Species, radi
     }
 }
 
-pub(crate) fn orbit_yaw(mob: &mut Mob, px: f64, pz: f64, radius: f64, dt: f32) -> f32 {
-    let dx = mob.x - px;
-    let dz = mob.z - pz;
-    let dist = dx.hypot(dz).max(0.2);
-    if dist < radius - 0.85 {
-        mob.orbit_mode = 3;
-    } else if dist > radius + 0.85 {
-        mob.orbit_mode = 2;
-    } else if mob.orbit_mode != 2 && mob.orbit_mode != 3 {
-        mob.orbit_mode = 1;
-    } else if (dist - radius).abs() < 0.35 {
-        mob.orbit_mode = 1;
-    }
-    let (tx, tz) = match mob.orbit_mode {
-        3 => (mob.x + dx / dist, mob.z + dz / dist),
-        2 => (px + dx / dist * radius, pz + dz / dist * radius),
-        _ => {
-            let side = mob.persona.handedness as f64;
-            (-dz / dist * side, dx / dist * side)
-        }
-    };
-    let _ = dt;
-    if mob.orbit_mode == 1 {
-        yaw_toward(mob.x, mob.z, mob.x + tx, mob.z + tz)
-    } else {
-        yaw_toward(mob.x, mob.z, tx, tz)
-    }
-}
-
 pub(crate) fn flank_point(mob: &Mob, sense: &MobSense, side: f64) -> (f64, f64) {
     let dx = sense.px - mob.x;
     let dz = sense.pz - mob.z;
@@ -595,7 +635,8 @@ pub(crate) fn flank_point(mob: &Mob, sense: &MobSense, side: f64) -> (f64, f64) 
 
 
 pub(crate) use nav::{
-    committed_interest, island_top, near_crystal_or_ore, near_flower, near_light, on_graze,
+    committed_interest, in_water, island_top, near_crystal_or_ore, near_flower, near_light,
+    near_tree, on_graze,
     on_moss_or_water,
 };
 
@@ -625,6 +666,10 @@ mod tests {
         assert!(Species::Skywhale.flying());
         assert!(Species::Woolhop.ground());
         assert!(!Species::Guide.ground());
+        assert!(!Species::Guide.flying());
+        assert!(Species::Gloomling.hostile());
+        assert!(Species::Brute.hostile());
+        assert!(!Species::Woolhop.hostile());
     }
 
     #[test]

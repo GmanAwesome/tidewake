@@ -272,6 +272,101 @@ pub(crate) fn nearest_interest<W: Cells + ?Sized>(world: &W, mob: &Mob, want: In
     best.map(|(_, x, z)| (x, z))
 }
 
+pub(crate) fn in_water<W: Cells + ?Sized>(world: &W, mob: &Mob) -> bool {
+    let (q, r) = cell_at(mob.x, mob.z);
+    let ly = (mob.y / LAYER).floor() as i32;
+    world.get(q, r, ly) == id::WATER || world.get(q, r, ly - 1) == id::WATER
+}
+
+pub(crate) fn near_tree<W: Cells + ?Sized>(world: &W, mob: &Mob) -> bool {
+    scan_near(world, mob, 3, |m| {
+        matches!(
+            m,
+            id::HEARTWOOD | id::CEDAR_HEARTWOOD | id::PALE_HEARTWOOD | id::DARK_HEARTWOOD
+                | id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY
+                | id::VIOLET_CANOPY | id::GOLDEN_CANOPY
+        )
+    })
+}
+
+pub(crate) fn under_shelter<W: Cells + ?Sized>(world: &W, mob: &Mob) -> bool {
+    let (q, r) = cell_at(mob.x, mob.z);
+    let ly = (mob.y / LAYER).floor() as i32;
+    for dy in 2..=4 {
+        let m = world.get(q, r, ly + dy);
+        if materials::is_solid(m) || matches!(m, id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY | id::VIOLET_CANOPY | id::GOLDEN_CANOPY) {
+            return true;
+        }
+    }
+    near_tree(world, mob) && {
+        for dy in 2..=5 {
+            if world.get(q, r, ly + dy) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn nearest_shelter<W: Cells + ?Sized>(world: &W, mob: &Mob) -> Option<(f64, f64)> {
+    let (q, r) = cell_at(mob.x, mob.z);
+    let ly = (mob.y / LAYER).floor() as i32;
+    let mut best: Option<(i64, f64, f64)> = None;
+    for rad in 0..=6 {
+        for (cq, cr) in crate::hex::ring(q, r, rad) {
+            if !world.column_loaded(cq, cr) {
+                continue;
+            }
+            let mut hit = false;
+            for dy in 1..=5 {
+                let m = world.get(cq, cr, ly + dy);
+                hit |= materials::is_solid(m)
+                    || matches!(
+                        m,
+                        id::CANOPY | id::BLOSSOM_CANOPY | id::AUTUMN_CANOPY | id::FROST_CANOPY
+                            | id::VIOLET_CANOPY | id::GOLDEN_CANOPY | id::HEARTWOOD
+                    );
+            }
+            if hit {
+                let (cx, cz) = crate::hex::center(cq, cr);
+                let d = hex_distance(q, r, cq, cr);
+                if best.map(|(bd, _, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, cx, cz));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(_, x, z)| (x, z))
+}
+
+pub(crate) fn nearest_dry<W: Cells + ?Sized>(world: &W, mob: &Mob) -> Option<(f64, f64)> {
+    let (q, r) = cell_at(mob.x, mob.z);
+    for rad in 1..=6 {
+        for (cq, cr) in crate::hex::ring(q, r, rad) {
+            if !world.column_loaded(cq, cr) {
+                continue;
+            }
+            let (cx, cz) = crate::hex::center(cq, cr);
+            if let Some(top) = support_y(world, cx, cz, mob.y + 1.2) {
+                let ly = (top / LAYER).floor() as i32;
+                if world.get(cq, cr, ly) != id::WATER && world.get(cq, cr, ly + 1) != id::WATER {
+                    return Some((cx, cz));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn water_at<W: Cells + ?Sized>(world: &W, x: f64, z: f64, y: f64) -> bool {
+    let (q, r) = cell_at(x, z);
+    let ly = (y / LAYER).floor() as i32;
+    world.get(q, r, ly) == id::WATER || world.get(q, r, ly - 1) == id::WATER
+}
+
 pub(crate) fn scan_near<W: Cells + ?Sized, F: Fn(u8) -> bool>(world: &W, mob: &Mob, rad: i64, pred: F) -> bool {
     let (q, r) = cell_at(mob.x, mob.z);
     let ly = (mob.y / LAYER).floor() as i32;

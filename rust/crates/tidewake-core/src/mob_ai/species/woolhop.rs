@@ -27,8 +27,15 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
     }
 
     if mob.behavior_state == BehaviorState::Flee {
-        let away = yaw_toward(sense.px, sense.pz, mob.x, mob.z)
-            + (mob.ai_roll - 0.5) * 0.7;
+        let away = if mob.panic > 2.0 {
+            if mob.panic_turn <= 0.0 {
+                mob.panic_yaw = rng(mob, 86) * TAU;
+                mob.panic_turn = 0.55;
+            }
+            mob.panic_yaw
+        } else {
+            yaw_toward(sense.px, sense.pz, mob.x, mob.z) + (mob.ai_roll - 0.5) * 0.7
+        };
         let (dx, dz) = dest_along(mob, away, 6.0);
         set_dest(mob, dx, dz);
         if mob.state_timer <= 0.0 {
@@ -44,7 +51,13 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
         return drive;
     }
 
-    if sense.holds_treat() && dist < 9.0 {
+    if mob.persona.follows_player {
+        if let Some(drive) = follower_tick(mob, sense, dist, p.cruise_speed) {
+            return drive;
+        }
+    }
+
+    if mob.persona.follows_player && sense.holds_treat() && dist < 9.0 {
         let toward = yaw_toward(mob.x, mob.z, sense.px, sense.pz);
         if dist > 1.6 {
             enter(mob, BehaviorState::Cruise, 0.6);
@@ -54,6 +67,15 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
         mob.dest = None;
         enter(mob, BehaviorState::Graze, 0.7);
         return Drive::ground(toward, 0.0).with_look(toward);
+    }
+
+    if sense.raining && mob.behavior_state != BehaviorState::Flee && rng(mob, 87) < 0.01 {
+        enter(mob, BehaviorState::Sit, 0.7);
+        mob.wing_phase += 1.4;
+        return Drive::ground(mob.desired_yaw, 0.0);
+    }
+    if !sense.raining && mob.fidget == Some(crate::mob_ai::Fidget::HeadShake) && mob.behavior_state == BehaviorState::Idle {
+        mob.wing_phase += 0.8;
     }
 
     let herd_near = herd_centroid(mob, herd, Species::Woolhop, 11.0);
@@ -73,7 +95,8 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
                 mob.dest = None;
             }
             if mob.behavior_state == BehaviorState::Flock {
-                set_dest(mob, mob.flock_x, mob.flock_z);
+                let (fx, fz) = dest_not_toward_player(mob, sense, mob.flock_x, mob.flock_z);
+                set_dest(mob, fx, fz);
                 if mob.state_timer <= 0.0 {
                     enter(mob, BehaviorState::Cruise, 1.2);
                 }
@@ -123,6 +146,7 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
                 enter(mob, BehaviorState::Cruise, cruise);
                 let reach = if wander { 5.5 } else { 1.6 } + mob.persona.wander_radius as f64 * 0.25;
                 let (dx, dz) = dest_along(mob, mob.desired_yaw, reach + rng(mob, 44) as f64 * 1.4);
+                let (dx, dz) = dest_not_toward_player(mob, sense, dx, dz);
                 set_dest(mob, dx, dz);
             }
             let _ = dt;
@@ -131,9 +155,48 @@ pub(crate) fn woolhop<W: Cells + ?Sized>(
         _ => {
             enter(mob, BehaviorState::Cruise, 1.8);
             let (dx, dz) = dest_along(mob, mob.desired_yaw, 3.0);
+            let (dx, dz) = dest_not_toward_player(mob, sense, dx, dz);
             set_dest(mob, dx, dz);
             Drive::ground(mob.desired_yaw, p.cruise_speed)
         }
+    }
+}
+
+/// Rare follower woolhops trail now and then, hold 2.5–5 m, then lose interest.
+fn follower_tick(mob: &mut Mob, sense: &MobSense, dist: f64, cruise: f32) -> Option<Drive> {
+    let look = yaw_toward(mob.x, mob.z, sense.px, sense.pz);
+    if dist > 13.5 {
+        mob.interest_hold = 0.0;
+        return None;
+    }
+    if mob.interest_hold <= 0.0 {
+        let ready = mob.tick % 47 == (mob.id % 47) as u32;
+        if dist < 11.0 && dist > 2.2 && ready && rng(mob, 61) < 0.18 {
+            mob.interest_hold = 6.5 + rng(mob, 62) * 4.0;
+        } else {
+            return None;
+        }
+    }
+    if dist > 5.0 {
+        let dx = mob.x - sense.px;
+        let dz = mob.z - sense.pz;
+        let len = dx.hypot(dz).max(0.2);
+        let hold = 3.6;
+        let tx = sense.px + dx / len * hold;
+        let tz = sense.pz + dz / len * hold;
+        enter(mob, BehaviorState::Cruise, 0.7);
+        set_dest(mob, tx, tz);
+        Some(Drive::ground(look, cruise * 0.95).with_look(look))
+    } else if dist < 2.5 {
+        mob.dest = None;
+        enter(mob, BehaviorState::Idle, 0.6);
+        Some(Drive::ground(mob.desired_yaw, 0.0).with_look(look))
+    } else {
+        mob.dest = None;
+        if mob.behavior_state != BehaviorState::Graze {
+            enter(mob, BehaviorState::Graze, 1.1);
+        }
+        Some(Drive::ground(mob.desired_yaw, 0.0).with_look(look))
     }
 }
 

@@ -26,16 +26,22 @@ pub(crate) fn crystalbeetle<W: Cells + ?Sized>(mob: &mut Mob, dt: f32, world: &W
     }
     let shine = near_crystal_or_ore(world, mob);
     match mob.behavior_state {
-        BehaviorState::Idle | BehaviorState::Perch => {
+        BehaviorState::Idle | BehaviorState::Perch | BehaviorState::Sit => {
             if shine {
                 mob.wing_phase += dt * 6.0;
+            } else {
+                mob.wing_phase += dt * 3.0;
             }
             if mob.state_timer <= 0.0 {
-                enter(mob, BehaviorState::Dart, 0.70 + rng(mob, 19) * 0.45);
-                let step = if mob.persona.handedness < 0.0 { -HEX60 } else { HEX60 };
-                let turn = if rng(mob, 21) < 0.35 { 0.0 } else { step };
-                face(mob, snap_hex_yaw(mob.desired_yaw + turn));
-                tether_yaw(mob);
+                if near_crystal_or_ore(world, mob) && rng(mob, 93) < 0.35 {
+                    enter(mob, BehaviorState::Sit, 0.8);
+                } else {
+                    enter(mob, BehaviorState::Dart, 0.70 + rng(mob, 19) * 0.45);
+                    let step = if mob.persona.handedness < 0.0 { -HEX60 } else { HEX60 };
+                    let turn = if rng(mob, 21) < 0.35 { 0.0 } else { step };
+                    face(mob, snap_hex_yaw(mob.desired_yaw + turn));
+                    tether_yaw(mob);
+                }
             }
             Drive::ground(mob.desired_yaw, 0.0)
         }
