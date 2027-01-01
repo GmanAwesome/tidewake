@@ -1,15 +1,11 @@
 //! Loop-proof void-fall rescue.
 //!
-//! Remembers the last few safe grounded spots and, when the wanderer drops
-//! off an island with nothing solid beneath them, puts them back without
-//! fall damage or item loss.
+//! Remembers the last few safe grounded spots and, when the wanderer falls
+//! through the bottom of the world, puts them back without fall damage or
+//! item loss.
 //!
-//! Trigger (walking, including F4 with flight off):
-//! - about 14 m below the last grounded feet y, or
-//! - 1.5 s of continuous free-fall with no solid support in loaded columns
-//!   within that same 14 m drop.
-//! Hard backstops, including flight / noclip / Dreamer: feet y below
-//! [`RESCUE_Y`], or a non-finite position.
+//! Trigger, in every mode (walking, F4 walking, flight, noclip, Dreamer):
+//! feet y below [`RESCUE_Y`], or a non-finite position.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,14 +15,12 @@ use crate::materials::{self, id};
 use crate::player::Cells;
 
 pub const SAFE_RING: usize = 5;
-/// Drop below the last grounded feet y that starts a walking rescue.
-pub const DROP_RESCUE_M: f64 = 14.0;
-/// Continuous free-fall with nothing solid beneath before a walking rescue.
-pub const FREEFALL_RESCUE_SECS: f32 = 1.5;
+/// How far below the feet a mid-fall save looks for solid ground.
+pub const FALL_SAVE_DROP_M: f64 = 14.0;
 pub const SLOW_FALL_SECS: f32 = 1.5;
 pub const IMMUNE_SECS: f32 = 1.5;
 pub const MOVE_SUPPRESS_SECS: f32 = 0.4;
-/// Cloud-sea plane. Walking rescue also uses the drop / free-fall rules above.
+/// Cloud-sea rescue plane. Every mode is rescued when feet y is below this.
 pub const RESCUE_Y: f64 = CLOUD_SEA as f64 * LAYER - 2.0;
 /// Interior cells have at least this many solid hex neighbours.
 pub const INTERIOR_NEIGHBORS: i32 = 5;
@@ -172,23 +166,6 @@ pub fn nothing_solid_within<W: Cells + ?Sized>(world: &W, x: f64, y: f64, z: f64
         }
     }
     true
-}
-
-pub fn walking_should_rescue(
-    last_ground_y: Option<f64>,
-    y: f64,
-    freefall_t: f32,
-    nothing_below: bool,
-) -> bool {
-    if !nothing_below {
-        return false;
-    }
-    if let Some(ground) = last_ground_y {
-        if y < ground - DROP_RESCUE_M {
-            return true;
-        }
-    }
-    freefall_t >= FREEFALL_RESCUE_SECS
 }
 
 fn support_top_of(idn: u8, layer: i32) -> f64 {
@@ -614,13 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn drop_and_freefall_triggers() {
-        assert!(walking_should_rescue(Some(40.0), 25.0, 0.2, true));
-        assert!(!walking_should_rescue(Some(40.0), 30.0, 0.2, true));
-        assert!(walking_should_rescue(Some(40.0), 39.0, 1.5, true));
-        assert!(!walking_should_rescue(Some(40.0), 25.0, 2.0, false));
+    fn rescue_triggers_only_below_the_cloud_sea_or_non_finite() {
+        assert!(!hard_backstop(0.0, RESCUE_Y, 0.0));
+        assert!(!hard_backstop(0.0, RESCUE_Y + 0.01, 0.0));
+        assert!(!hard_backstop(0.0, 40.0, 0.0));
+        assert!(hard_backstop(0.0, RESCUE_Y - 0.01, 0.0));
+        assert!(hard_backstop(f64::NAN, 40.0, 0.0));
+        assert!(hard_backstop(0.0, f64::INFINITY, 0.0));
+        assert!(hard_backstop(0.0, 40.0, f64::NEG_INFINITY));
         let world = pad();
-        assert!(!nothing_solid_within(&world, 0.0, 21.0 * LAYER + 0.01, 0.0, DROP_RESCUE_M));
-        assert!(nothing_solid_within(&world, 0.0, 21.0 * LAYER + 20.0, 0.0, DROP_RESCUE_M));
+        assert!(!nothing_solid_within(&world, 0.0, 21.0 * LAYER + 0.01, 0.0, FALL_SAVE_DROP_M));
+        assert!(nothing_solid_within(&world, 0.0, 21.0 * LAYER + 20.0, 0.0, FALL_SAVE_DROP_M));
     }
 }
