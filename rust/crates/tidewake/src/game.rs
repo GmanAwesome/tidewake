@@ -3856,15 +3856,53 @@ mod far_lod {
         game
     }
 
-    fn stream_until(game: &mut Game, secs: f32, done: impl Fn(&Game) -> bool) {
-        let t0 = std::time::Instant::now();
-        while t0.elapsed().as_secs_f32() < secs {
+    /// Pump the streamer until every wanted column is loaded and meshed.
+    /// Each step waits for the worker pool, so slow 2-core runners finish by
+    /// iteration count rather than a wall-clock cutoff.
+    fn stream_until_idle(game: &mut Game, view: i32, far: i32) {
+        const MAX_STEPS: usize = 20_000;
+        for step in 0..MAX_STEPS {
             game.stream_tick(None);
-            if done(game) {
-                return;
+            wait_for_pool(game);
+            if stream_settled(game, view, far) {
+                // One more tick so the last finished jobs upload.
+                game.stream_tick(None);
+                wait_for_pool(game);
+                game.stream_tick(None);
+                if stream_settled(game, view, far) {
+                    return;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let _ = step;
         }
+        let (want_lod, loaded_lod, meshed_lod, drawn_lod, loaded) = lod_counts(game, view, far);
+        panic!(
+            "stream did not settle in {MAX_STEPS} steps: loaded {loaded}, lod {loaded_lod}/{want_lod}, meshed {meshed_lod}, drawn {drawn_lod}, queued {}",
+            game.queued.len()
+        );
+    }
+
+    fn wait_for_pool(game: &Game) {
+        let mut spins = 0usize;
+        while !game.pool.is_idle() {
+            // Yield the core so a 2-thread runner can finish generate/remesh jobs.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            spins += 1;
+            if spins > 600_000 {
+                panic!("chunk pool stayed busy");
+            }
+        }
+    }
+
+    fn stream_settled(game: &Game, view: i32, far: i32) -> bool {
+        if !game.queued.is_empty() || !game.pool.is_idle() {
+            return false;
+        }
+        let want = columns_in_view(0, 0, game.cam.x, game.cam.z, view, far);
+        if want.iter().any(|key| !game.chunks.contains_key(key)) {
+            return false;
+        }
+        game.chunks.values().all(|slot| !slot.dirty && slot.ready.is_none() && slot.pending.is_empty())
     }
 
     fn lod_counts(game: &Game, view: i32, far: i32) -> (usize, usize, usize, usize, usize) {
@@ -3909,13 +3947,10 @@ mod far_lod {
     #[test]
     fn far_lod_columns_mesh_and_draw_at_view8_far16() {
         let mut game = boot_stream(8, 16);
-        stream_until(&mut game, 25.0, |g| {
-            let (_, loaded_lod, meshed_lod, drawn_lod, _) = lod_counts(g, 8, 16);
-            loaded_lod >= 450 && meshed_lod >= 800 && drawn_lod > 0
-        });
+        stream_until_idle(&mut game, 8, 16);
         let (want_lod, loaded_lod, meshed_lod, drawn_lod, loaded) = lod_counts(&game, 8, 16);
-        assert!(
-            loaded_lod >= 450 && loaded_lod * 2 >= want_lod,
+        assert_eq!(
+            loaded_lod, want_lod,
             "LOD columns loaded {loaded_lod}/{want_lod} (total loaded {loaded}, meshed {meshed_lod}, drawn {drawn_lod})"
         );
         assert!(
@@ -3937,19 +3972,16 @@ mod far_lod {
     fn raising_far_distance_loads_and_meshes_more_lod() {
         let mut near = boot_stream(8, 16);
         let mut wide = boot_stream(8, 32);
-        stream_until(&mut near, 18.0, |g| {
-            let (_, loaded_lod, meshed, _, _) = lod_counts(g, 8, 16);
-            loaded_lod >= 450 && meshed >= 800
-        });
-        stream_until(&mut wide, 22.0, |g| g.chunks.len() > near.chunks.len() + 200);
+        stream_until_idle(&mut near, 8, 16);
+        stream_until_idle(&mut wide, 8, 32);
         let (_, _, meshed16, drawn16, loaded16) = lod_counts(&near, 8, 16);
         let (want32, loaded_lod32, meshed32, drawn32, loaded32) = lod_counts(&wide, 8, 32);
         assert!(
             loaded32 > loaded16,
             "far 32 should keep more columns than far 16: {loaded32} vs {loaded16}"
         );
-        assert!(
-            loaded_lod32 > 400,
+        assert_eq!(
+            loaded_lod32, want32,
             "far 32 LOD columns loaded {loaded_lod32}/{want32}"
         );
         assert!(

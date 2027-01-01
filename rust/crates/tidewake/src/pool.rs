@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atom};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as Atom};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -67,6 +67,7 @@ struct Shared {
     world: AtomicU64,
     edit: AtomicU64,
     done: Mutex<Vec<Finished>>,
+    inflight: AtomicUsize,
 }
 
 pub struct Pool {
@@ -84,6 +85,7 @@ impl Pool {
             world: AtomicU64::new(1),
             edit: AtomicU64::new(0),
             done: Mutex::new(Vec::new()),
+            inflight: AtomicUsize::new(0),
         });
         let mut threads = Vec::with_capacity(n);
         for _ in 0..n {
@@ -128,6 +130,13 @@ impl Pool {
         std::mem::take(&mut *self.shared.done.lock().unwrap())
     }
 
+    /// True when no generate or remesh job is queued or running.
+    /// Finished jobs may still sit in the drain list until `drain`.
+    pub fn is_idle(&self) -> bool {
+        let queue = self.shared.queue.lock().unwrap();
+        queue.is_empty() && self.shared.inflight.load(Atom::SeqCst) == 0
+    }
+
     /// Drop queued work the streamer no longer wants. In-flight jobs still finish
     /// and are ignored later if their column is out of range.
     pub fn retain_queued(&self, keep: impl Fn((i32, i32)) -> bool) {
@@ -156,6 +165,7 @@ fn worker(shared: Arc<Shared>) {
                     return;
                 }
                 if let Some(order) = q.pop() {
+                    shared.inflight.fetch_add(1, Atom::SeqCst);
                     break order;
                 }
                 q = shared.cv.wait(q).unwrap();
@@ -169,6 +179,7 @@ fn worker(shared: Arc<Shared>) {
             shared.done.lock().unwrap().push(Finished {
                 key, version, edit, started, skipped: true, result: Err("stale".into()),
             });
+            shared.inflight.fetch_sub(1, Atom::SeqCst);
             continue;
         }
         let lod = order.lod;
@@ -200,5 +211,6 @@ fn worker(shared: Arc<Shared>) {
             Err(_) => Err("This sky failed to grow.".into()),
         };
         shared.done.lock().unwrap().push(Finished { key, version, edit, started, skipped, result });
+        shared.inflight.fetch_sub(1, Atom::SeqCst);
     }
 }
