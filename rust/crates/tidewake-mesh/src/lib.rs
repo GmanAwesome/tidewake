@@ -101,7 +101,7 @@ pub fn pack_coord(v: f64) -> i32 {
 ///  7       1    ao              0..3
 ///  8       1    sky             sky light 0..15
 ///  9       1    emit            block light 0..15
-/// 10       1    uv_corner       face corner 0..3
+/// 10       1    uv_corner       side corner 0..3, cap corner 0..5
 /// 11       1    sway            1 if the material sways
 /// 12       2    mat_id          low byte = material id, high byte reserved for biome/tint
 /// 14       2    reserved        keeps the vertex 16 bytes
@@ -370,6 +370,26 @@ mod winding {
         let mid_z = (corners[i0].1 + corners[i1].1) as f32 * 0.5;
         assert!(nx * mid_x + nz * mid_z > 0.0, "side faces out ({nx}, {nz}) vs ({mid_x}, {mid_z})");
     }
+
+    #[test]
+    fn hex_cap_uv_matches_geometric_corners() {
+        let corners = hex::corners();
+        let expect = [
+            [1.0, 0.75],
+            [0.5, 1.0],
+            [0.0, 0.75],
+            [0.0, 0.25],
+            [0.5, 0.0],
+            [1.0, 0.25],
+        ];
+        for i in 0..6 {
+            let uv = hex_cap_uv(i as u8);
+            let from_xz = hex_uv(corners[i].0 as f32, corners[i].1 as f32);
+            assert!((uv[0] - from_xz[0]).abs() < 1e-6 && (uv[1] - from_xz[1]).abs() < 1e-6);
+            assert!((uv[0] - expect[i][0]).abs() < 1e-5, "corner {i} u {}", uv[0]);
+            assert!((uv[1] - expect[i][1]).abs() < 1e-5, "corner {i} v {}", uv[1]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +511,16 @@ pub fn mesh_snapshot(snap: &tidewake_core::stream::PaddedSnapshot, lod: bool) ->
 
 fn hex_uv(dx: f32, dz: f32) -> [f32; 2] {
     [0.5 + dx / 1.7320508, 0.5 + dz * 0.5]
+}
+
+/// Atlas UV of hex-cap corner `i` from `hex::corners()`.
+///
+/// Caps store this index in `uv_corner`. The packed shader looks the same
+/// table up from that index so a quantized vertex cannot land in a neighbour.
+pub fn hex_cap_uv(corner: u8) -> [f32; 2] {
+    let corners = hex::corners();
+    let i = usize::from(corner.min(5));
+    hex_uv(corners[i].0 as f32, corners[i].1 as f32)
 }
 
 fn cap(verts: &mut Vec<Vert>, idx: &mut Vec<u32>, corners: &[(f64, f64); 6], dx: f32, dz: f32, y: f32, up: bool, col: [f32; 3], mat: u8, side_flag: f32) {

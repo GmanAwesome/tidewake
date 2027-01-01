@@ -229,6 +229,34 @@ mod shader_ok {
             panic!("{err:?}");
         }
     }
+
+    #[test]
+    fn cap_uv_reads_the_corner_table_and_water_keeps_world_uv() {
+        let src = super::source();
+        assert!(src.contains("fn hex_cap_uv(c: u32)"), "caps index the hex UV table");
+        assert!(src.contains("uv = hex_cap_uv(i.light.z)"), "cap UV comes from uv_corner");
+        assert!(!src.contains("hex_uv(world.xz)"), "caps must not cube-round the vertex");
+        assert!(
+            src.contains("uv = fract(i.world.xz * 0.18 + vec2<f32>(u.sun.w * 0.05, u.sun.w * 0.031))"),
+            "water keeps the continuous world-space UV path"
+        );
+        let corners = tidewake_core::hex::corners();
+        for (i, (x, z)) in corners.iter().enumerate() {
+            let u = 0.5 + *x as f32 / 1.7320508;
+            let v = 0.5 + *z as f32 * 0.5;
+            let needle = match i {
+                0 => "vec2<f32>(1.0, 0.75)",
+                1 => "vec2<f32>(0.5, 1.0)",
+                2 => "vec2<f32>(0.0, 0.75)",
+                3 => "vec2<f32>(0.0, 0.25)",
+                4 => "vec2<f32>(0.5, 0.0)",
+                _ => "vec2<f32>(1.0, 0.25)",
+            };
+            assert!(src.contains(needle), "corner {i} UV {u},{v} missing from shader");
+            assert!((u - [1.0, 0.5, 0.0, 0.0, 0.5, 1.0][i]).abs() < 1e-5, "u {u}");
+            assert!((v - [0.75, 1.0, 0.75, 0.25, 0.0, 0.25][i]).abs() < 1e-5, "v {v}");
+        }
+    }
 }
 
 pub fn source() -> String {
@@ -301,20 +329,19 @@ fn corner_uv(c: u32) -> vec2<f32> {
     return vec2<f32>(uu, vv);
 }
 
-fn hex_uv(wp: vec2<f32>) -> vec2<f32> {
-    let rf = wp.y / 1.5;
-    let qf = wp.x * 0.57735026919 - rf * 0.5;
-    let xf = qf;
-    let zf = rf;
-    let yf = -qf - rf;
-    var cr = round(vec3<f32>(xf, yf, zf));
-    let ad = abs(cr - vec3<f32>(xf, yf, zf));
-    if (ad.x > ad.y && ad.x > ad.z) { cr.x = -cr.y - cr.z; }
-    else if (ad.y > ad.z) { cr.y = -cr.x - cr.z; }
-    else { cr.z = -cr.x - cr.y; }
-    let origin = vec2<f32>(1.73205080757 * (cr.x + cr.z * 0.5), 1.5 * cr.z);
-    let loc = wp - origin;
-    return vec2<f32>(loc.x / 1.73205080757 + 0.5, loc.y * 0.5 + 0.5);
+// Cap UVs come from the packed corner index, not from cube-rounding the
+// vertex. Every hex corner sits where three cells meet, so 1/256 packing
+// plus the camera-relative rebuild would otherwise pick a neighbour.
+// Table matches tidewake_core::hex::corners() as u = 0.5 + x/√3, v = 0.5 + z/2.
+fn hex_cap_uv(c: u32) -> vec2<f32> {
+    switch c {
+        case 0u: { return vec2<f32>(1.0, 0.75); }
+        case 1u: { return vec2<f32>(0.5, 1.0); }
+        case 2u: { return vec2<f32>(0.0, 0.75); }
+        case 3u: { return vec2<f32>(0.0, 0.25); }
+        case 4u: { return vec2<f32>(0.5, 0.0); }
+        default: { return vec2<f32>(1.0, 0.25); }
+    }
 }
 
 fn hash3(p: vec3<f32>) -> f32 {
@@ -338,7 +365,7 @@ fn vs(i: Vin) -> Vout {
     let nidx = u32(i.pos_z_na.y) & 0xffu;
     let n = face_n(nidx);
     var uv = corner_uv(i.light.z);
-    if (abs(n.y) > 0.5) { uv = hex_uv(world.xz); }
+    if (abs(n.y) > 0.5) { uv = hex_cap_uv(i.light.z); }
     var o: Vout;
     o.clip = u.vp * vec4<f32>(p, 1.0);
     o.rel = p;

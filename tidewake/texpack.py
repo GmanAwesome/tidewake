@@ -374,8 +374,16 @@ def tile(mat, side):
         return np.where(furrow, 0.72, tone) * n(5, 2, 0.07) * speck(rng, 0.06, 0.9, 1.08)
     if style == 'patterned':
         # hex-friendly geometric tile: a centred rosette and a frame
-        r = np.sqrt((X - 0.5) ** 2 + (Y - 0.5) ** 2)
-        ring = (np.abs(r - 0.28) < 0.05) | (np.abs(r - 0.12) < 0.035)
+        # Tops use world-space radius so the rings stay round on the hex.
+        # The square tile maps across √3 by 2, so a UV circle would squash.
+        # Sides keep the old UV circle; they are not stretched by that mapping.
+        if side:
+            r = np.sqrt((X - 0.5) ** 2 + (Y - 0.5) ** 2)
+            ring = (np.abs(r - 0.28) < 0.05) | (np.abs(r - 0.12) < 0.035)
+        else:
+            r = hex_r()
+            # Old UV radii sat at world radius ~2R along Z. Keep that size.
+            ring = (np.abs(r - 0.56) < 0.10) | (np.abs(r - 0.24) < 0.07)
         frame = (X < 0.08) | (X > 0.92) | (Y < 0.08) | (Y > 0.92)
         star = (np.abs(X - 0.5) < 0.04) | (np.abs(Y - 0.5) < 0.04)
         return np.where(frame | ring | star, 0.72, 1.08) * n(4, 2, 0.04) * bevel(0.05)

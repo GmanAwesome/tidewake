@@ -226,6 +226,41 @@ def test_heartwood_rings_are_centered_on_the_hex():
     assert abs(com_x - 0.5) < 0.08 and abs(com_y - 0.5) < 0.08, (com_x, com_y, disc.mean(), np.std(ring))
 
 
+def test_patterned_rings_are_round_on_the_hex_top():
+    import numpy as np
+    from tidewake.materials import NAMES
+    from tidewake.texpack import tile, T
+    mat = NAMES.index('Honey Patterned Tile')
+    top = np.asarray(tile(mat, False), dtype=np.float64)
+    side = np.asarray(tile(mat, True), dtype=np.float64)
+    if top.ndim == 3:
+        top = top[..., 0]
+    if side.ndim == 3:
+        side = side[..., 0]
+
+    def sample_world_ring(tex, radius):
+        vals = []
+        for a in range(0, 360, 15):
+            rad = np.radians(a)
+            x = int(round((0.5 + radius / np.sqrt(3.0) * np.cos(rad)) * T))
+            y = int(round((0.5 + radius / 2.0 * np.sin(rad)) * T))
+            x = min(T - 1, max(0, x))
+            y = min(T - 1, max(0, y))
+            vals.append(tex[y, x])
+        return np.asarray(vals)
+
+    # A world-space circle through the outer rosette should stay dark all the
+    # way around. The old UV circle made that sample bright on the X axis.
+    outer = sample_world_ring(top, 0.56)
+    inner = sample_world_ring(top, 0.24)
+    assert outer.mean() < 0.90, outer
+    assert inner.mean() < 0.90, inner
+    assert outer.std() < 0.12, outer
+    assert inner.std() < 0.12, inner
+    # Side tiles keep the previous UV-space rings.
+    assert not np.array_equal(top, side)
+
+
 
 def _mesh_door(face, opened, q=2, r=2, y=10):
     import numpy as np
