@@ -178,9 +178,12 @@ fn worker(shared: Arc<Shared>) {
                     tidewake_core::lesson::generate(key.0, key.1)
                 } else {
                     let gen = Generator::new(seed, settings);
-                    chunk::generate(&gen, key.0, key.1)
+                    if lod {
+                        chunk::generate_lod(&gen, key.0, key.1)
+                    } else {
+                        chunk::generate(&gen, key.0, key.1)
+                    }
                 };
-                let _ = lod;
                 Built::Column { chunk }
             }
             Work::Remesh { snaps } => {

@@ -74,6 +74,8 @@ pub struct Chunk {
     /// Min/max non-empty section index. Meshing, skylight sweeps, and culling
     /// skip air outside this range. `None` means the column is empty air.
     pub solid_sy_range: Option<(u8, u8)>,
+    /// Far columns skip caves, ores, trees, and structures so the LOD ring can fill quickly.
+    pub coarse: bool,
 }
 
 impl Chunk {
@@ -263,6 +265,7 @@ impl Chunk {
             sections: std::array::from_fn(|_| None),
             realm: vec![0; (CHUNK * CHUNK) as usize],
             solid_sy_range: None,
+            coarse: false,
         }
     }
 }
@@ -588,6 +591,16 @@ pub fn settle_spawn(chunks: &std::collections::HashMap<(i32, i32), Chunk>, site:
 }
 
 pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
+    generate_inner(gen, cq, cr, false)
+}
+
+/// Far-terrain column: island masses and sky tiers only. Close walking upgrades
+/// the column with `generate` so caves, trees, and builds appear inside the detail radius.
+pub fn generate_lod(gen: &Generator, cq: i32, cr: i32) -> Chunk {
+    generate_inner(gen, cq, cr, true)
+}
+
+fn generate_inner(gen: &Generator, cq: i32, cr: i32, lod: bool) -> Chunk {
     let side = CHUNK + PAD * 2;
     let q0 = cq as i64 * CHUNK as i64;
     let r0 = cr as i64 * CHUNK as i64;
@@ -708,51 +721,56 @@ pub fn generate(gen: &Generator, cq: i32, cr: i32) -> Chunk {
         }
     }
 
-    decorate_v2(gen, &mut chunk, &cols, &bottom, q0, r0, side);
+    if !lod {
+        decorate_v2(gen, &mut chunk, &cols, &bottom, q0, r0, side);
 
-    // Python `generate` plants trees after caves. Carving first keeps cave
-    // `top` on the terrain, so a later trunk is never eaten into a floating canopy.
-    place_ores(gen, &mut chunk, q0, r0);
-    carve_caves(gen, &mut chunk, q0, r0);
+        // Python `generate` plants trees after caves. Carving first keeps cave
+        // `top` on the terrain, so a later trunk is never eaten into a floating canopy.
+        place_ores(gen, &mut chunk, q0, r0);
+        carve_caves(gen, &mut chunk, q0, r0);
 
-    // Trees may be rooted in the padded margin and spill into this chunk.
-    // Nothing grows within 14 axial steps of a spire (`abs dq+dr+d(q+r) < 14`).
-    let spires = chunk_spires(gen, cq, cr);
-    for i in 0..side {
-        for k in 0..side {
-            let c = at(&cols, i, k);
-            if !c.land || c.pool || c.fall || c.skerry || c.e <= 0.035 {
-                continue;
+        // Trees may be rooted in the padded margin and spill into this chunk.
+        // Nothing grows within 14 axial steps of a spire (`abs dq+dr+d(q+r) < 14`).
+        let spires = chunk_spires(gen, cq, cr);
+        for i in 0..side {
+            for k in 0..side {
+                let c = at(&cols, i, k);
+                if !c.land || c.pool || c.fall || c.skerry || c.e <= 0.035 {
+                    continue;
+                }
+                let q = q0 - PAD as i64 + i as i64;
+                let r = r0 - PAD as i64 + k as i64;
+                if spires.iter().any(|s| {
+                    let dq = q - s.q;
+                    let dr = r - s.r;
+                    dq.abs() + dr.abs() + (dq + dr).abs() < 14
+                }) {
+                    continue;
+                }
+                let rate = TREE_RATE[c.realm as usize] * gen.tree_mul;
+                if rand01(q, r, gen.h.wrapping_add(7)) >= rate {
+                    continue;
+                }
+                let lq = (q - q0) as i32;
+                let lr = (r - r0) as i32;
+                if !(-3..CHUNK + 3).contains(&lq) || !(-3..CHUNK + 3).contains(&lr) {
+                    continue;
+                }
+                let hsh = hash_ints(gen.h, &[q, r, 9]);
+                let mut rng = PyRng::seed_u64(hsh);
+                plant_tree(&mut chunk, lq, lr, c.top, c.realm as i64, &mut rng);
             }
-            let q = q0 - PAD as i64 + i as i64;
-            let r = r0 - PAD as i64 + k as i64;
-            if spires.iter().any(|s| {
-                let dq = q - s.q;
-                let dr = r - s.r;
-                dq.abs() + dr.abs() + (dq + dr).abs() < 14
-            }) {
-                continue;
-            }
-            let rate = TREE_RATE[c.realm as usize] * gen.tree_mul;
-            if rand01(q, r, gen.h.wrapping_add(7)) >= rate {
-                continue;
-            }
-            let lq = (q - q0) as i32;
-            let lr = (r - r0) as i32;
-            if !(-3..CHUNK + 3).contains(&lq) || !(-3..CHUNK + 3).contains(&lr) {
-                continue;
-            }
-            let hsh = hash_ints(gen.h, &[q, r, 9]);
-            let mut rng = PyRng::seed_u64(hsh);
-            plant_tree(&mut chunk, lq, lr, c.top, c.realm as i64, &mut rng);
         }
-    }
 
-    stamp_spires(gen, &mut chunk);
+        stamp_spires(gen, &mut chunk);
+    }
     tiers::stamp(gen, cq, cr, &mut chunk);
-    crate::trees::stamp(gen, &mut chunk);
-    crate::structures::stamp(gen, &mut chunk);
-    crate::strata::stamp(gen, cq, cr, &mut chunk);
+    if !lod {
+        crate::trees::stamp(gen, &mut chunk);
+        crate::structures::stamp(gen, &mut chunk);
+        crate::strata::stamp(gen, cq, cr, &mut chunk);
+    }
+    chunk.coarse = lod;
     chunk.recompute_solid_sy_range();
     chunk
 }
@@ -2166,6 +2184,35 @@ mod tests {
         assert_eq!(blank.occupied_sections(), 0);
         assert!(blank.solid_sy_range.is_none());
         assert!(blank.solid_sections().is_empty());
+    }
+
+    #[test]
+    fn lod_generate_keeps_island_masses_without_detail_cost() {
+        let g = Generator::new(7, Settings::default());
+        let full = generate(&g, 10, 0);
+        let lod = generate_lod(&g, 10, 0);
+        assert!(!full.coarse);
+        assert!(lod.coarse);
+        assert!(!lod.solid_sections().is_empty(), "LOD column lost its island mass");
+        assert!(
+            lod.solid_sections().iter().any(|sy| *sy >= 20),
+            "LOD column lost high sky sections: {:?}",
+            lod.solid_sections()
+        );
+        let t0 = std::time::Instant::now();
+        for cq in 0..6 {
+            let _ = generate(&g, cq, 2);
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        for cq in 0..6 {
+            let _ = generate_lod(&g, cq, 2);
+        }
+        let lod_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            lod_ms < full_ms,
+            "coarse LOD generate should beat full detail: lod {lod_ms:.1} ms full {full_ms:.1} ms"
+        );
     }
 }
 
