@@ -79,6 +79,8 @@ pub struct RenderWorld {
     /// Last inverse view-projection. The live shader does not read it yet.
     inv_vp: [[f32; 4]; 4],
     clouds: bool,
+    /// Overhead sky shadows and the extra turf shade. There is no shadow-map pass.
+    shadows: bool,
     /// World-space fog end. Python uses `max(detail, far) * CHUNK_SPAN * 0.98`.
     fog_end: f32,
     /// Sections that survived the frustum this frame, in draw order.
@@ -112,6 +114,7 @@ impl RenderWorld {
             sky: Atmosphere::default(),
             inv_vp: [[0.0; 4]; 4],
             clouds: true,
+            shadows: false,
             fog_end: 384.0 * 0.98,
             drawn: Vec::new(),
             uniform_bytes: 0,
@@ -134,6 +137,10 @@ impl RenderWorld {
 
     pub fn set_clouds(&mut self, on: bool) {
         self.clouds = on;
+    }
+
+    pub fn set_shadows(&mut self, on: bool) {
+        self.shadows = on;
     }
 
     /// Fog start stays at 45% of this distance, matching `renderer.draw`.
@@ -372,7 +379,8 @@ impl RenderWorld {
         let cloud_y = crate::atmo::cloud_y(cam[1]);
         let fog_end = self.fog_end;
         let (lights, nlights) = gather_lights(&self.sections, cam, lit.dusk);
-        let frame = packed_frame(vp, cam, sky, &lit, fog_end, cloud_y, &lights, nlights);
+        let mut frame = packed_frame(vp, cam, sky, &lit, fog_end, cloud_y, &lights, nlights);
+        frame.stage[0] = if self.shadows { 1.0 } else { 0.0 };
         gpu.write_packed_frame(&frame);
         let mut bytes = std::mem::size_of::<PackedFrame>();
         self.drawn.clear();

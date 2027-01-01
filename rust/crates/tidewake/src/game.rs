@@ -2418,6 +2418,7 @@ impl Game {
             12 => p.motes = !p.motes,
             13 => p.creatures = !p.creatures,
             14 => p.dusk_critters = !p.dusk_critters,
+            16 => p.shadows = !p.shadows,
             _ => {}
         }
         save_prefs(p);
@@ -2916,8 +2917,12 @@ fn prefs_path() -> std::path::PathBuf {
 }
 
 fn load_prefs() -> PlayPrefs {
+    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return PlayPrefs::default() };
+    parse_prefs(&text)
+}
+
+fn parse_prefs(text: &str) -> PlayPrefs {
     let mut prefs = PlayPrefs::default();
-    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return prefs };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let k = k.trim();
@@ -2939,6 +2944,7 @@ fn load_prefs() -> PlayPrefs {
             "creatures" => prefs.creatures = v == "1",
             "dusk_critters" => prefs.dusk_critters = v == "1",
             "fov" => prefs.fov = v.parse().unwrap_or(prefs.fov),
+            "shadows" => prefs.shadows = v == "1",
             _ => {}
         }
     }
@@ -2948,9 +2954,9 @@ fn load_prefs() -> PlayPrefs {
     prefs
 }
 
-fn save_prefs(p: &PlayPrefs) {
-    let text = format!(
-        "view_distance={}\nfar_distance={}\nsensitivity={}\ninvert_y={}\nmusic={}\nsounds={}\nui_scale={}\nfps_limit={}\nfullscreen={}\nvsync={}\nclouds={}\nhead_bob={}\nmotes={}\ncreatures={}\ndusk_critters={}\nfov={}\n",
+fn prefs_text(p: &PlayPrefs) -> String {
+    format!(
+        "view_distance={}\nfar_distance={}\nsensitivity={}\ninvert_y={}\nmusic={}\nsounds={}\nui_scale={}\nfps_limit={}\nfullscreen={}\nvsync={}\nclouds={}\nhead_bob={}\nmotes={}\ncreatures={}\ndusk_critters={}\nfov={}\nshadows={}\n",
         p.view_distance,
         p.far_distance,
         p.sensitivity,
@@ -2967,8 +2973,12 @@ fn save_prefs(p: &PlayPrefs) {
         u8::from(p.creatures),
         u8::from(p.dusk_critters),
         p.fov,
-    );
-    let _ = std::fs::write(prefs_path(), text);
+        u8::from(p.shadows),
+    )
+}
+
+fn save_prefs(p: &PlayPrefs) {
+    let _ = std::fs::write(prefs_path(), prefs_text(p));
 }
 
 fn seed_from_text(text: &str) -> Option<i64> {
@@ -3273,6 +3283,34 @@ mod music_world {
         game.set_pref(1, 45);
         assert_eq!(game.prefs.view_distance, 45);
         assert!(game.prefs.far_distance >= 45);
+    }
+
+    #[test]
+    fn missing_shadows_key_defaults_off() {
+        assert!(!tidewake_ui::PlayPrefs::default().shadows);
+        let prefs = super::parse_prefs("view_distance=8\nclouds=1\nfov=70\n");
+        assert!(!prefs.shadows, "existing prefs without a shadows key stay off");
+        let on = super::parse_prefs("shadows=1\n");
+        assert!(on.shadows);
+        let off = super::parse_prefs("shadows=0\n");
+        assert!(!off.shadows);
+    }
+
+    #[test]
+    fn shadows_pref_round_trips_through_the_settings_file() {
+        let mut prefs = tidewake_ui::PlayPrefs::default();
+        assert!(!prefs.shadows);
+        let saved_off = super::prefs_text(&prefs);
+        assert!(saved_off.contains("shadows=0\n"));
+        assert!(!super::parse_prefs(&saved_off).shadows);
+
+        prefs.shadows = true;
+        let saved_on = super::prefs_text(&prefs);
+        assert!(saved_on.contains("shadows=1\n"));
+        let loaded = super::parse_prefs(&saved_on);
+        assert!(loaded.shadows);
+        assert_eq!(loaded.fov, prefs.fov);
+        assert_eq!(loaded.clouds, prefs.clouds);
     }
 
     fn head_bob(phase: f32) -> f64 {

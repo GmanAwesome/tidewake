@@ -257,6 +257,8 @@ pub struct PlayPrefs {
     pub creatures: bool,
     pub dusk_critters: bool,
     pub fov: i32,
+    /// Cast/sun and overhead sky shadows. Off until the player turns them on.
+    pub shadows: bool,
 }
 
 impl Default for PlayPrefs {
@@ -278,6 +280,7 @@ impl Default for PlayPrefs {
             creatures: true,
             dusk_critters: true,
             fov: 70,
+            shadows: false,
         }
     }
 }
@@ -1450,7 +1453,7 @@ fn journal_close(fw: f32, fh: f32) -> Button {
     Button { x: panel.x + panel.w - 170.0, y: panel.y + panel.h - 60.0, w: 140.0, h: 38.0 }
 }
 
-fn settings_controls(panel: Button) -> [Button; 16] {
+fn settings_controls(panel: Button) -> [Button; 17] {
     let cw = (panel.w - 78.0) / 2.0;
     let rh = 32.0;
     let gap = 6.0;
@@ -1467,13 +1470,14 @@ fn settings_controls(panel: Button) -> [Button; 16] {
 }
 
 fn pref_toggle(i: usize) -> bool {
-    matches!(i, 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14)
+    matches!(i, 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 16)
 }
 
 fn pref_name(i: usize) -> &'static str {
     [
         "Detail distance", "Far distance", "Look speed", "Invert look", "Music", "Sounds", "Interface size", "Frame limit",
         "Fullscreen", "VSync", "Cloud sea", "Gentle head bob", "Floating motes", "Friendly creatures", "Gloomlings at dusk", "Field of view",
+        "Shadows",
     ][i]
 }
 
@@ -1487,6 +1491,7 @@ fn pref_on(p: &PlayPrefs, i: usize) -> bool {
         12 => p.motes,
         13 => p.creatures,
         14 => p.dusk_critters,
+        16 => p.shadows,
         _ => false,
     }
 }
@@ -1824,6 +1829,19 @@ mod tests {
         let (view, shown) = pref_slider(&prefs, 0);
         assert_eq!(view, 45);
         assert_eq!(shown, "45 chunks");
+    }
+
+    #[test]
+    fn shadows_toggle_defaults_off_and_sits_on_the_settings_grid() {
+        assert!(!PlayPrefs::default().shadows);
+        assert!(pref_toggle(16));
+        assert_eq!(pref_name(16), "Shadows");
+        assert!(!pref_on(&PlayPrefs::default(), 16));
+        let panel = Button { x: 0.0, y: 0.0, w: 860.0, h: 640.0 };
+        let rows = settings_controls(panel);
+        assert_eq!(rows.len(), 17);
+        assert!(rows[16].y > rows[15].y);
+        assert!((rows[16].x - rows[14].x).abs() < 0.1);
     }
 
     #[test]
