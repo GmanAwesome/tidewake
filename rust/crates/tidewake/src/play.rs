@@ -1419,15 +1419,7 @@ impl Game {
     }
 
     fn place_feet(&mut self, x: f64, y: f64, z: f64) {
-        self.player.x = x;
-        self.player.y = y;
-        self.player.z = z;
-        self.player.vx = 0.0;
-        self.player.vy = 0.0;
-        self.player.vz = 0.0;
-        self.prev_feet = (x, y, z);
-        self.render_feet = (x, y, z);
-        self.sync_cam();
+        self.teleport_to(x, y, z);
     }
 }
 
